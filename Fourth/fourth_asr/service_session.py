@@ -8,10 +8,10 @@ import time
 
 import numpy as np
 
-from .runtime.streaming import StreamOptions, StreamSession
+from .runtime.streaming import GenerationTruncated, SAMPLE_RATE, StreamOptions, StreamSession
 from .packet_punctuation import DEFAULT_PACKET_PERIOD_THRESHOLD_MS, edit_packet_period, join_after_packet_period
-from .protocol import SPK_CHANGE, WAIT, get_protocol
-from .recovery import VoicedWaitRecovery
+from .protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
+from .recovery import VoicedWaitRecovery, novel_continuation
 
 
 # Fourth disallows literal angle brackets in transcript text. Keep a speaker
@@ -27,6 +27,7 @@ class FourthStreamOptions(StreamOptions):
     number_format: str = "normalized"
     protocol: str = "speaker"
     enable_recovery: bool = False
+    recovery_wait_turns: int = 5
     recovery_voiced_seconds: float = 2.4
     recovery_overlap_seconds: float = .8
     recovery_window_seconds: float = 6.4
@@ -34,14 +35,16 @@ class FourthStreamOptions(StreamOptions):
     def __post_init__(self):
         super().__post_init__()
         get_protocol(self.protocol)
+        if type(self.recovery_wait_turns) is not int or self.recovery_wait_turns < 1:
+            raise ValueError("recovery_wait_turns must be a positive integer")
         for name in ("recovery_voiced_seconds", "recovery_overlap_seconds", "recovery_window_seconds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be nonnegative and finite")
         if round(self.recovery_voiced_seconds * 16000) < 1:
             raise ValueError("recovery_voiced_seconds must be positive")
-        if self.recovery_voiced_seconds + self.recovery_overlap_seconds > self.recovery_window_seconds + 1e-8:
-            raise ValueError("recovery_window_seconds must cover the voiced threshold and overlap")
+        if self.recovery_voiced_seconds > self.recovery_window_seconds + 1e-8:
+            raise ValueError("recovery_window_seconds must cover the voiced threshold")
 
 
 class FourthStreamSession(StreamSession):
@@ -84,7 +87,7 @@ class FourthStreamSession(StreamSession):
 
     def _decode_audio_turn(self, history, pcm, source_samples, final_chunk):
         if self.silence_detector is None:
-            return super()._decode_audio_turn(history, pcm, source_samples, final_chunk)
+            return self._decode_live_audio(history, pcm, source_samples)
         started = time.perf_counter()
         try:
             observation = self.silence_detector.observe(pcm[:source_samples], final=final_chunk)
@@ -108,8 +111,50 @@ class FourthStreamSession(StreamSession):
             parsed = self._model_reply(WAIT, False)
             parsed["silence_gate"] = gate
             return None, parsed, history
-        generated, parsed, history = super()._decode_audio_turn(history, pcm, source_samples, final_chunk)
+        generated, parsed, history = self._decode_live_audio(history, pcm, source_samples)
         parsed["silence_gate"] = gate
+        return generated, parsed, history
+
+    def _decode_live_audio(self, history, pcm, source_samples):
+        end = self.heard_seconds + source_samples / SAMPLE_RATE
+        start = (self.recovery.select_start(history, end, verified_through=self.verified_commit_seconds)
+                 if self.recovery else None)
+        if start is None:
+            return self._decode_turn(history, pcm, False)
+
+        # All audio slots stay in chronological order, with stable original waveforms.
+        # Only the assistant WAIT messages in the selected suffix disappear.
+        messages, audios = self._context(history, pcm, omit_wait_from=start)
+        stats = {"mode": "inline", "start_seconds": history[start].start, "end_seconds": end,
+                 "start_turn": self.turn_count - (len(history) - start) + 1, "end_turn": self.turn_count + 1}
+        generated = None
+        try:
+            generated = self.backend.generate_with_prefix(messages, audios, DIRECT)
+            raw = generated["text"] if isinstance(generated, dict) else generated
+            stats["raw_text"] = raw
+            parsed = self._model_reply(raw, end_of_audio=False)
+            candidate = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
+            _, reason = novel_continuation(candidate, self.committed_tail, has_overlap=False)
+            if reason:
+                stats.update(status="rejected", reason=reason)
+            else:
+                stats["status"] = "accepted"
+                parsed["recovery"] = stats
+                for item in history[start:]:
+                    item.omit_wait_in_prompt = True
+                return generated, parsed, history
+        except GenerationTruncated as exc:
+            stats.update(status="truncated", **exc.as_dict())
+        except (ValueError, TypeError, KeyError) as exc:
+            stats.update(status="rejected", reason=str(exc))
+        except Exception as exc:
+            if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
+                raise
+            stats.update(status="error", reason=str(exc))
+        # There was no primary decode on this turn. Keep its audio pending and keep
+        # earlier WAITs intact so the next request uses the last committed history.
+        parsed = self._model_reply(WAIT, end_of_audio=False)
+        parsed["recovery"] = stats
         return generated, parsed, history
 
     def _decode_turn(self, history, pcm, end_of_audio):
@@ -142,11 +187,6 @@ class FourthStreamSession(StreamSession):
                 self.recovery.on_gap()  # Separate voiced WAIT streaks across a pause.
         elif self.recovery is not None and not end_of_audio:
             self.recovery.observe(self, result)
-            seconds = result.get("recovery", {}).get("seconds", 0.)
-            if seconds:
-                result["generation_seconds"] += seconds
-                result["realtime_factor"] = result["generation_seconds"] / (
-                    result["end_seconds"] - result["start_seconds"])
         self.last_gated_turn = self.history[-1] if skipped else None
         if result["action"] == "DIRECT":
             marked = result["text"].removeprefix(self.protocol.prefix)

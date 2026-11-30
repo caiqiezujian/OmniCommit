@@ -124,6 +124,13 @@ def turn_fields(result):
         action = "跳过收尾（缺口已记录）" if result.get("end_reason") == "gap_already_reported" else "解码缺口"
     row = {"轮": result["turn"], "动作": action,
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
+    recovery = result.get("recovery")
+    if recovery and recovery.get("mode") == "inline":
+        row["单路恢复"] = recovery["status"]
+        row["恢复音频轮次"] = [recovery["start_turn"], recovery["end_turn"]]
+        row["待提交音频_s"] = [round(recovery["start_seconds"], 7), round(recovery["end_seconds"], 7)]
+        if recovery.get("reason"):
+            row["恢复原因"] = recovery["reason"]
     gap = result.get("truncation", {})
     if "error_type" in gap:
         row["缺口原因"] = f"{gap['error_type']}: {gap['error']}"

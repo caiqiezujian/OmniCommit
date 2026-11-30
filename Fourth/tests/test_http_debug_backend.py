@@ -1,4 +1,4 @@
-"""Check the recorded primary, retry and recovery decodes of one stream turn."""
+"""Check the detailed logs of a regular retry and a later single forced decode."""
 import json
 from pathlib import Path
 import sys
@@ -13,7 +13,7 @@ from fourth_asr.runtime.streaming import GenerationTruncated
 from fourth_asr.service_session import FourthStreamOptions, FourthStreamSession
 
 
-def test_retry_and_forced_decode_share_source_turn_and_preserve_backend_inputs():
+def test_retry_and_next_turn_forced_decode_preserve_backend_inputs():
     records = []
 
     def record(event, **fields):
@@ -37,21 +37,23 @@ def test_retry_and_forced_decode_share_source_turn_and_preserve_backend_inputs()
             return prefix + " Two."
 
     options = FourthStreamOptions(protocol="explicit", chunk_seconds=.5, enable_recovery=True, recovery_voiced_seconds=.5,
-                                 recovery_overlap_seconds=0)
+                                 recovery_overlap_seconds=0, recovery_wait_turns=1)
     engine = Engine()
     session = FourthStreamSession(engine, options, activity=AllVoiced())
     pcm = np.full(8000, .1, dtype=np.float32)
     session.step(pcm)
     session.backend = DebugBackend(engine, record)
+    assert session.step(pcm)["text"] == WAIT
+    session.backend = DebugBackend(engine, record)
     result = session.step(pcm)
-    assert result["primary_text"] == WAIT and result["text"] == DIRECT + " Two."
+    assert "primary_text" not in result and result["text"] == DIRECT + " Two."
     assert [r["event"] for r in records] == ["model_call", "model_error", "model_call", "model_reply",
                                               "model_call", "model_reply"]
     calls = records[::2]
     assert [r["kind"] for r in calls] == ["primary", "retry", "recovery"]
     assert len(set(r["call_id"] for r in calls)) == 3
     assert [r["call_id"] for r in calls] == [r["call_id"] for r in records[1::2]]
-    assert [r["audio_samples"] for r in calls] == [[8000, 8000], [8000], [8000]]
+    assert [r["audio_samples"] for r in calls] == [[8000, 8000], [8000], [8000, 8000]]
     assert [r["prefix"] for r in calls] == ["", "", DIRECT]
     assert calls[0]["messages"][-2] == {"role": "assistant", "content": DIRECT + "One."}
     assert len(calls[1]["messages"]) == 2

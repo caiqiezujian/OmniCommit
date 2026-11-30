@@ -1,12 +1,15 @@
-"""A voiced WAIT streak can trigger a single local decode of already heard audio."""
+"""Speech evidence for forcing the next Fourth audio turn after consecutive WAITs."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
 import logging
-import time
 import unicodedata
 
 import numpy as np
 
-from .runtime.streaming import GenerationTruncated, SAMPLE_RATE
-from .protocol import DIRECT, SPK_CHANGE
+from .runtime.streaming import SAMPLE_RATE
+from .protocol import SPK_CHANGE, WAIT
 
 
 def check_recovery_dependencies():
@@ -97,17 +100,33 @@ def novel_continuation(candidate, previous, *, has_overlap):
     return candidate, None
 
 
+@dataclass(frozen=True)
+class WaitEvidence:
+    start: int
+    end: int
+    onset: int | None
+    voiced: int
+
+
 class VoicedWaitRecovery:
+    """Track VAD evidence for real WAITs. Selection consumes it before the next decode."""
+
     def __init__(self, options, activity=None):
         self.options = options
         self.activity = activity if activity is not None else SpeechActivity()
         self.reset()
 
     def reset(self):
-        self.first_voice = None
-        self.voiced_samples = 0
-        self.attempted = False
-        self.window_voice = []
+        self.wait_count = 0
+        self.evidence = deque()
+
+    @property
+    def first_voice(self):
+        return next((e.onset / SAMPLE_RATE for e in self.evidence if e.voiced), None)
+
+    @property
+    def voiced_samples(self):
+        return sum(e.voiced for e in self.evidence)
 
     def on_gap(self):
         self.reset()
@@ -128,10 +147,9 @@ class VoicedWaitRecovery:
         if self.activity is None:
             return
         turn = session.history[-1]
-        length = round((turn.end - turn.start) * SAMPLE_RATE)
-        # The model may have seen padding on a short final chunk. It is never
-        # evidence of speech or a reason to extend the recovery audio interval.
-        audio = turn.audio[:length]
+        start, end = round(turn.start * SAMPLE_RATE), round(turn.end * SAMPLE_RATE)
+        # The padding on a final short turn supplies no speech evidence.
+        audio = turn.audio[:end - start]
         try:
             first, count = self.activity.observe(audio)
         except Exception as exc:
@@ -139,105 +157,44 @@ class VoicedWaitRecovery:
             result["recovery_activity_error"] = type(exc).__name__
             return
         if (self.options.context_policy == "rolling" and result["action"] == "WAIT"
-                and not count and length >= SpeechActivity.frame_samples):
-            # Require both low RMS (-60 dBFS) and low peak before using VAD
-            # silence for eviction. Broadband noise or uncertain speech stays.
+                and not count and len(audio) >= SpeechActivity.frame_samples):
             if np.max(np.abs(audio)) <= .005 and np.mean(np.square(audio)) <= 1e-6:
                 session.quiet_waits.add(turn.start)
-        if result["action"] == "DIRECT":
+        if (result["action"] != "WAIT" or result.get("recovery") or result.get("reply_normalization")
+                or result.get("truncation", {}).get("status") == "gap"):
             self.reset()
             return
-        window_start = result.get("window_start_seconds")
-        if result.get("discarded_seconds", 0) and self.window_voice and not self.attempted:
-            # VAD counts belong to the audio that supplied them. Keep the
-            # evidence in the overlap without evaluating the same frames twice.
-            kept = []
-            for end, onset, samples in self.window_voice:
-                if end > window_start:
-                    samples -= max(0, round((window_start - onset) * SAMPLE_RATE))
-                    if samples > 0:
-                        kept.append((end, max(onset, window_start), samples))
-            self.window_voice = kept
-            self.first_voice = kept[0][1] if kept else None
-            self.voiced_samples = sum(item[2] for item in kept)
-        if not count or self.attempted:
-            return
-        onset = max(turn.start + first / SAMPLE_RATE, 0.)
-        if window_start is not None:
-            # A 10 ms VAD frame can span two chunks; ignore any samples
-            # preceding this window's left edge, even on the first kept turn.
-            count -= max(0, round((window_start - onset) * SAMPLE_RATE))
-            if count <= 0:
-                return
-            onset = max(onset, window_start)
-            self.window_voice.append((turn.end, onset, count))
-        if self.first_voice is None:
-            self.first_voice = onset
-        self.voiced_samples += count
-        if self.voiced_samples < round(self.options.recovery_voiced_seconds * SAMPLE_RATE):
-            return
-        self.attempted = True
-        start = max(self.first_voice - self.options.recovery_overlap_seconds,
-                    session.verified_commit_seconds, window_start or 0.)
-        stats = result["recovery"] = {"start_seconds": start, "end_seconds": turn.end,
-                                     "voiced_seconds": self.voiced_samples / SAMPLE_RATE}
-        if turn.end - start > self.options.recovery_window_seconds + 1e-8:
-            stats["status"] = "window_exceeded"
-            return
-        pieces = []
-        position = start
-        for item in session.history:
-            if item.end <= start:
-                continue
-            if item.start > position + .5 / SAMPLE_RATE:
-                # Zero-valued WAITs can have been compacted after a long pause.
-                # Only shorten the pre-roll, never skip the pending voiced region.
-                if pieces or item.start > self.first_voice + .5 / SAMPLE_RATE:
-                    stats["status"] = "audio_unavailable"
-                    return
-                stats["start_seconds"] = item.start
-            low = round(max(0., start - item.start) * SAMPLE_RATE)
-            high = round((item.end - item.start) * SAMPLE_RATE)
-            pieces.append(item.audio[low:high])
-            position = item.end
-        if not pieces:
-            stats["status"] = "audio_unavailable"
-            return
-        messages = [{"role": "system", "content": session._context_system_prompt()},
-                    {"role": "user", "content": "<audio>"}]
-        began = time.perf_counter()
-        try:
-            reply = session.backend.generate_with_prefix(messages, [np.concatenate(pieces)], DIRECT)
-            raw = reply["text"] if isinstance(reply, dict) else reply
-            stats["raw_text"] = raw
-            try:
-                candidate = session.protocol.parse_reply(raw)
-            except ValueError:
-                stats.update(status="rejected", reason="invalid_reply")
-                return
-            continuation, reason = novel_continuation(
-                candidate, session.committed_tail, has_overlap=stats["start_seconds"] < session.last_text_end)
-            if reason:
-                stats.update(status="rejected", reason=reason)
-                return
-            committed = DIRECT + continuation
-            result.update(session._model_reply(committed, end_of_audio=False), primary_text=turn.reply)
-            turn.reply = committed
-            stats["status"] = "accepted"
-            # The shadow transcript gives no precise word-level consumption
-            # time. Bound rolling eviction by the PREVIOUS text turn, its tail
-            # guard, and this window's start. Keep the whole newly decoded
-            # interval; verified consumption always requires a trusted client.
-            if self.options.context_policy == "rolling":
-                cutoff = min(session.last_text_end - self.options.rolling_tail_seconds,
-                             stats["start_seconds"])
-                session.inferred_commit_seconds = max(session.inferred_commit_seconds, cutoff)
-                result["inferred_commit_seconds"] = session.inferred_commit_seconds
+        if self.evidence and self.evidence[-1].end != start:
             self.reset()
-        except GenerationTruncated as exc:
-            stats.update(status="truncated", reason=str(exc), **exc.as_dict())
-        except Exception as exc:
-            # Failure of an optional shadow decode preserves the primary WAIT.
-            stats.update(status="error", reason=str(exc))
-        finally:
-            stats["seconds"] = time.perf_counter() - began
+        # VAD frames can straddle turns. Never credit samples from a
+        # preceding DIRECT or an evicted turn to this turn's speech.
+        if count:
+            count = min(end - start, max(0, int(count) + min(0, int(first))))
+        onset = start + max(0, int(first)) if count else None
+        self.wait_count += 1
+        self.evidence.append(WaitEvidence(start, end, onset, count))
+        cutoff = max(end - round(self.options.recovery_window_seconds * SAMPLE_RATE),
+                     round(session.history[0].start * SAMPLE_RATE))
+        while self.evidence and self.evidence[0].start < cutoff:
+            self.evidence.popleft()
+
+    def select_start(self, history, end_seconds, *, verified_through=0.0):
+        """Return the first complete pending audio turn to include in a forced decode."""
+        if (self.wait_count < self.options.recovery_wait_turns or not history or not self.evidence
+                or not self.evidence[-1].voiced):
+            return None
+        cutoff = max(round(verified_through * SAMPLE_RATE),
+                     round(end_seconds * SAMPLE_RATE) - round(self.options.recovery_window_seconds * SAMPLE_RATE))
+        start_index = len(history)
+        voiced = 0
+        for item, evidence in zip(reversed(history), reversed(self.evidence)):
+            if (item.reply != WAIT or item.omit_wait_in_prompt or evidence.start < cutoff
+                    or round(item.start * SAMPLE_RATE) != evidence.start
+                    or round(item.end * SAMPLE_RATE) != evidence.end):
+                break
+            start_index -= 1
+            voiced += evidence.voiced
+        if voiced < round(self.options.recovery_voiced_seconds * SAMPLE_RATE) or start_index == len(history):
+            return None
+        self.reset()
+        return start_index

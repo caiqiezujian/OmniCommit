@@ -18,8 +18,7 @@ from fourth_asr.service_session import FourthStreamOptions
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_runtime_arguments(parser, include_legacy_policies=False)
-    parser.set_defaults(backend="vllm", number_format="normalized",
-                        recovery_window_seconds=FourthStreamOptions.recovery_window_seconds)
+    parser.set_defaults(backend="vllm", number_format="normalized")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18892)
     parser.add_argument("--request-log", type=Path, default=DEFAULT_REQUEST_LOG, metavar="FILE",
@@ -35,7 +34,13 @@ def main(argv=None):
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
-                        help="Run the optional second decode on voiced WAITs of explicit checkpoints")
+                        help="After sustained voiced WAITs, prefill DIRECT on the next audio turn's only decode")
+    parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
+                        help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
+    parser.add_argument("--recovery-voiced-seconds", type=float, default=FourthStreamOptions.recovery_voiced_seconds,
+                        help="Minimum detected speech in the pending WAIT audio")
+    parser.add_argument("--recovery-window-seconds", type=float, default=FourthStreamOptions.recovery_window_seconds,
+                        help="Maximum duration of pending audio to group, including the new turn")
     parser.add_argument("--packet-period-to-comma", action=argparse.BooleanOptionalAction, default=False,
                         help="Edit the last committed sentence period once per measured HTTP packet (default off)")
     parser.add_argument("--packet-period-threshold-ms", type=float, default=DEFAULT_PACKET_PERIOD_THRESHOLD_MS,

@@ -72,3 +72,11 @@ test('old text stays readable when audio is unavailable and an end event has no 
   assert.equal(context.logEntry({...row, event: 'end_of_audio'}, review, 'archived').childElementCount, 1);
   assert.equal(context.logEntry({type: 'file_wait'}, review, 'archived').childElementCount, 1);
 });
+
+test('one inline recovery row shows its source turns and result', () => {
+  const row = {type: 'result', event: 'audio', turn: 9, action: 'DIRECT', display_text: 'Nine.',
+    recovery: {mode: 'inline', start_turn: 4, end_turn: 9, status: 'accepted'}};
+  const [details] = context.logEntry(row, null, 'live').children;
+  assert.match(details.textContent, /单路恢复 · 第 4–9 轮 · 已提交/);
+  assert.match(details.textContent, /Nine\./);
+});

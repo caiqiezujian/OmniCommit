@@ -49,7 +49,4 @@ def validate_manifest(tokenizer, manifest):
 
 def build_backend(args):
     from .runtime.stream_cli import build_backend as load_backend
-    options = {}
-    if getattr(args, "protocol", None) in ("speaker", "explicit") and getattr(args, "enable_recovery", False):
-        options["max_audio_item_seconds"] = args.recovery_window_seconds
-    return load_backend(args, manifest_validator=validate_manifest, **options)
+    return load_backend(args, manifest_validator=validate_manifest)

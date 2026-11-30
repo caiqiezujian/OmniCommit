@@ -35,10 +35,14 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
                         help="Auto-detect the trained action format from the merged checkpoint")
     parser.add_argument("--recovery", dest="enable_recovery", action=argparse.BooleanOptionalAction,
                         default=FourthStreamOptions.enable_recovery,
-                        help="Opt in to replaying sustained voiced WAITs on supported checkpoints")
-    parser.add_argument("--recovery-voiced-seconds", type=float, default=2.4)
+                        help="After sustained voiced WAITs, prefill DIRECT on the next audio turn's only decode")
+    parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
+                        help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
+    parser.add_argument("--recovery-voiced-seconds", type=float, default=FourthStreamOptions.recovery_voiced_seconds,
+                        help="Minimum detected speech in the pending WAIT audio")
     parser.add_argument("--recovery-overlap-seconds", type=float, default=.8)
-    parser.add_argument("--recovery-window-seconds", type=float, default=6.4)
+    parser.add_argument("--recovery-window-seconds", type=float, default=FourthStreamOptions.recovery_window_seconds,
+                        help="Maximum duration of pending audio to group, including the new turn")
     parser.set_defaults(backend="vllm", port=18891, number_format="normalized")
     args = parser.parse_args(argv)
     if path_base is not None:
@@ -155,7 +159,7 @@ def load_web_settings(config_path=DEFAULT_WEB_CONFIG, *, model_path=None, gpu_id
     if model_path is not None:
         argv.extend(["--model", str(Path(model_path).resolve())])
     if disable_recovery:
-        # Override older Web configs before parsing triggers any recovery dependency checks.
+        # File evaluation disables recovery before runtime dependency checks.
         argv.append("--no-recovery")
     _, args, options = parse_web_settings(argv, path_base=config.parent)
     if args.silero_vad_model is not None and not args.silero_vad_model.is_file():

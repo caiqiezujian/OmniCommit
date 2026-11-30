@@ -29,7 +29,8 @@ HTTP_ARGS=(
   --max-context-tokens 4352
   --max-new-tokens 512
   --prefix-caching
-  --no-recovery
+  --recovery
+  --recovery-wait-turns 5
   --max-meetings 16
   --max-in-flight 8
   --batch-size 4

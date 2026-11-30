@@ -96,6 +96,7 @@ class AudioTurn:
     end: float
     audio: np.ndarray
     reply: str
+    omit_wait_in_prompt: bool = False
 
 
 class StreamSession:
@@ -142,12 +143,14 @@ class StreamSession:
     def _model_reply(self, reply, end_of_audio):
         raise NotImplementedError
 
-    def _context(self, history, current_audio=None, end_of_audio=False):
+    def _context(self, history, current_audio=None, end_of_audio=False, *, omit_wait_from=None):
         messages = [{"role": "system", "content": self._context_system_prompt()}]
         audios = []
-        for turn in history:
-            messages.extend([{"role": "user", "content": "<audio>"},
-                             {"role": "assistant", "content": turn.reply}])
+        for i, turn in enumerate(history):
+            messages.append({"role": "user", "content": "<audio>"})
+            omit = turn.omit_wait_in_prompt or (omit_wait_from is not None and i >= omit_wait_from)
+            if not omit or turn.reply != WAIT:
+                messages.append({"role": "assistant", "content": turn.reply})
             audios.append(turn.audio)
         messages.append({"role": "user", "content": EOS if end_of_audio else "<audio>"})
         if current_audio is not None:
@@ -294,8 +297,12 @@ class StreamSession:
         if parsed["action"] == "DIRECT" and self.options.context_policy == "rolling":
             # Explicit experimental heuristic, not evidence that all earlier
             # speech was emitted. A long-held entity can exceed this guard.
-            self.inferred_commit_seconds = max(self.inferred_commit_seconds,
-                self.heard_seconds - self.options.rolling_tail_seconds)
+            cutoff = self.heard_seconds - self.options.rolling_tail_seconds
+            if parsed.get("recovery", {}).get("status") == "accepted":
+                # Recovered words may cover any part of the pending window.
+                cutoff = min(self.last_text_end - self.options.rolling_tail_seconds,
+                             parsed["recovery"]["start_seconds"])
+            self.inferred_commit_seconds = max(self.inferred_commit_seconds, cutoff)
         if parsed.get("truncation", {}).get("status") == "gap":
             parsed["truncation"]["end_seconds"] = self.heard_seconds
             self._last_gap_end = self.heard_seconds

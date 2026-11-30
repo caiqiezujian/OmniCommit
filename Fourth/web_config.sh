@@ -16,7 +16,8 @@ WEB_ARGS=(
   --discard-seconds 50
   --max-context-tokens 4352
   --max-new-tokens 512
-  --no-recovery
+  --recovery
+  --recovery-wait-turns 5
   --host 0.0.0.0
   --port 18895
   --https-host 10.185.1.71

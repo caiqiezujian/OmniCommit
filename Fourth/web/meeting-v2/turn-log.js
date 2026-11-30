@@ -50,6 +50,10 @@ function logHeading(row) {
     fields.push(audioLabel + '会话 ' + row.start_seconds.toFixed(3) + '–' + row.end_seconds.toFixed(3) + ' s');
   }
   if (row.event === 'end_of_audio') fields.push('音频结束');
+  if (row.recovery?.mode === 'inline') {
+    const status = {accepted: '已提交', rejected: '未采纳', truncated: '达到输出上限', error: '解码异常'};
+    fields.push(`单路恢复 · 第 ${row.recovery.start_turn}–${row.recovery.end_turn} 轮 · ${status[row.recovery.status] || row.recovery.status}`);
+  }
   const vad = row.silence_gate?.decision;
   if (vad === 'skip' || vad === 'end_quiet') fields.push('静音跳过解码');
   if (vad === 'tail') fields.push('停顿首轮，允许提交句尾');

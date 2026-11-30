@@ -328,7 +328,8 @@ class Meeting:
         change = window_change_fields(result)
         if change:
             trace.note("窗口裁剪", include_id=False, **change)
-        model_wait = result["action"] == "WAIT" and result.get("silence_gate", {}).get("decision") != "skip"
+        model_wait = (result["action"] == "WAIT" and "recovery" not in result
+                      and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
         row.update(self.record_turn_audio(trace, turn, model_wait=model_wait))
         if "音频文件" in row:
@@ -500,6 +501,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "action_protocol": options.protocol, "context_policy": options.context_policy,
+                "gap_recovery": options.enable_recovery and options.protocol in ("speaker", "explicit"),
+                "recovery_wait_turns": options.recovery_wait_turns,
+                "recovery_voiced_seconds": options.recovery_voiced_seconds,
                 "chunk_seconds": options.chunk_seconds, "window_seconds": options.window_seconds,
                 "discard_seconds": options.discard_seconds,
                 "max_meetings": max_meetings, "active_meetings": len(active),

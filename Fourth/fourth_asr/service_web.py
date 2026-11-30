@@ -41,6 +41,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     protocol_settings = {"action_protocol": options.protocol, "gap_recovery": recovery,
                          "gap_asr": "omni" if recovery else "disabled",
                          "recovery_voiced_seconds": options.recovery_voiced_seconds,
+                         "recovery_wait_turns": options.recovery_wait_turns,
                          "silence_gate": "silero" if silero_vad_model is not None else "off"}
     if silero_vad_model is not None:
         protocol_settings["silero_quiet_threshold"] = silero_quiet_threshold

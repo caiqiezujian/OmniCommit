@@ -19,7 +19,7 @@ import pytest
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--packet-period-to-comma", "--packet-period-threshold-ms", "500",
                   "--packet-period-remove-threshold-ms", "100", "--event-log-mode", "detailed",
-                  "--save-wait-audio"], (768, 4608), 500, 100),
+                  "--save-wait-audio", "--recovery-wait-turns", "3"], (768, 4608), 500, 100),
 ])
 def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         tmp_path, monkeypatch, protocol, extra, expected_budgets, threshold_ms, remove_ms):
@@ -50,6 +50,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
 
     def inspect(factory, options, **limits):
         assert options.protocol == protocol and options.enable_recovery
+        assert options.recovery_wait_turns == (3 if "--recovery-wait-turns" in extra else 5)
         assert options.chunk_seconds == 1 and options.context_policy == "window"
         assert (options.window_seconds, options.discard_seconds) == (60, 50)
         assert limits["max_in_flight"] == 8 and "response_timeout_ms" not in limits
@@ -73,7 +74,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     assert Path(engine.call_args.args[0]) == tmp_path
     assert engine.call_args.kwargs["manifest_validator"] is service_backend.validate_manifest
     assert engine.call_args.kwargs["max_audio_turns"] == 60
-    assert engine.call_args.kwargs["max_audio_seconds"] == launcher.FourthStreamOptions.recovery_window_seconds
+    assert engine.call_args.kwargs["max_audio_seconds"] == 1
     assert engine.call_args.kwargs["max_batch_size"] == 6
     run.assert_called_once_with("app", host="127.0.0.1", port=18892, workers=1)
     assert json.loads(request_log.read_text(encoding="utf-8"))["event"] == "test_event"
@@ -122,6 +123,8 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert args[args.index("--model") + 1].endswith("sft-checkpoint-2721")
     assert args[args.index("--port") + 1] == "18892"
     assert args[args.index("--chunk-ms") + 1] == "1000"
+    assert "--recovery" in args and "--no-recovery" not in args
+    assert args[args.index("--recovery-wait-turns") + 1] == "5"
     assert args[args.index("--debug-dir") + 1] == "logs/http-debug"
     assert "--packet-period-to-comma" not in args
     assert args[args.index("--packet-period-threshold-ms") + 1] == "150"

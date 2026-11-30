@@ -45,8 +45,8 @@ def test_websocket_silence_then_voiced_wait_recovery():
     tone = (.20 * np.sin(2*np.pi*155*t + .8*np.sin(2*np.pi*7*t))
             + .07 * np.sin(2*np.pi*680*t) + .04 * np.sin(2*np.pi*1100*t))
     tone = np.rint(tone * 32768).astype("<i2").tobytes()
-    # Script primary replies for each packet, the shadow candidate, then EOS.
-    backend = ReplayBackend([DIRECT + "你好。", WAIT, WAIT, WAIT, WAIT, DIRECT + " Guten Morgen.", WAIT])
+    # One backend reply per packet, including the forced DIRECT, plus text-only EOS.
+    backend = ReplayBackend([DIRECT + "你好。"] + [WAIT] * 5 + [DIRECT + " Guten Morgen.", WAIT])
     app = create_app(lambda: backend, FourthStreamOptions(protocol="explicit", chunk_seconds=.8, enable_recovery=True))
     with TestClient(app) as client:
         health = client.get("/health").json()
@@ -55,12 +55,12 @@ def test_websocket_silence_then_voiced_wait_recovery():
             ws.send_json({"type": "start", "sample_rate": 16000})
             assert ws.receive_json()["action_protocol"] == "explicit"
             events = []
-            for packet in [rest, rest, tone, tone, tone]:
+            for packet in [rest] + [tone] * 6:
                 ws.send_bytes(packet)
                 events.append(ws.receive_json())
             assert all("recovery" not in e for e in events[:-1])
             recovered = events[-1]
-            assert recovered["primary_text"] == WAIT and recovered["text"] == DIRECT + " Guten Morgen."
+            assert "primary_text" not in recovered and recovered["text"] == DIRECT + " Guten Morgen."
             assert recovered["recovery"]["status"] == "accepted"
             assert "".join(e["display_text"] for e in events) == "你好。 Guten Morgen."
             ws.send_json({"type": "end"})

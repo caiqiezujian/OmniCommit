@@ -288,7 +288,9 @@ cd /data/yb/Code/OmniCommit
 bash Fourth/start_server.sh
 ~~~
 
-打开 `https://10.185.1.71:18895`，状态栏分别显示「静音过滤」和「有声等待补识别」。默认采用 Omni 的逐块输出，收到 `WAIT` 后继续处理下一块。`/health` 中的 `gap_recovery: false` 表示有声等待补识别已关闭。需要在网页上启用局部重听时，在 `WEB_ARGS` 中设置 `--recovery` 并重启服务。`silence_gate` 单独报告解码前的静音过滤状态，取值为 `off` 或 `silero`。显式传入模型路径和参数启动网页时，以该次命令行设置为准。
+打开 `https://10.185.1.71:18895`，状态栏分别显示「静音过滤」和「有声等待补识别」。仓库的 `WEB_ARGS` 已启用 `--recovery`。默认连续 5 个已完成的模型 `WAIT`，最近一次等待轮含人声，且符合条件的待提交音频累计至少 2.4 秒人声时，下一音频轮直接预填 `DIRECT`，和本轮音频一起解码一次。待提交音频及本轮音频最多覆盖 6.4 秒。将 `--recovery-wait-turns` 改为其他正整数可调整轮数门槛。改成 `--no-recovery` 并重启可关闭恢复。显式传入模型路径和参数启动网页时，以该次命令行设置为准。恢复使用随 `requirements-web.txt` 安装的 WebRTC VAD。
+
+例如第 4～8 轮都在等待，第 9 轮补出正文。逐轮日志中第 4～8 轮仍各自显示 `WAIT`，正文只出现在第 9 轮。恢复成功后，第 10 轮沿用第 9 轮实际使用的音频和文字排列，包括第 4～9 轮音频以及第 9 轮正文。展开第 9 轮原始记录可查看 `recovery.status`，成功时为 `accepted`。网页 `/health` 中的 `gap_recovery` 报告是否启用恢复，`silence_gate` 单独报告解码前的静音过滤状态，取值为 `off` 或 `silero`。
 
 #### 逐轮回听和下载
 
@@ -333,7 +335,7 @@ python3 ASR-GSPO/repair_tokenizer.py "$MODEL" --apply
 
 ## 5. 多语种测试集批量推理
 
-全量覆盖入口为 `tools/transcribe_manifests.py`，只补缺失或空结果的入口为 `tools/transcribe_missing_manifests.py`。两者都使用 Fourth 网页的文件推理流程，并固定关闭有声 WAIT 补识别，即使旧版 `web_config.sh` 中仍有 `--recovery`。模型、精度、GPU、协议、音频步长、窗口和 Silero 设置仍从该配置读取。脚本在推理容器内直接加载模型，需要 FFmpeg，以及可读取的 WAV、合并模型和已启用的 Silero ONNX。对照网页时，请使用同一配置和窗口，确认网页的有声等待补识别已关闭，再播放完整文件。
+全量覆盖入口为 `tools/transcribe_manifests.py`，只补缺失或空结果的入口为 `tools/transcribe_missing_manifests.py`。两者都使用 Fourth 网页的文件推理流程，清单评测会显式关闭有声 WAIT 补识别。模型、精度、GPU、协议、音频步长、窗口和 Silero 设置仍从网页配置读取。脚本在推理容器内直接加载模型，需要 FFmpeg，以及可读取的 WAV、合并模型和已启用的 Silero ONNX。对照网页时，请使用同一配置和窗口，确认网页的有声等待补识别已关闭，再播放完整文件。
 
 ~~~bash
 cd /data/yb/Code/OmniCommit/Fourth

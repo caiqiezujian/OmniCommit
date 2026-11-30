@@ -107,22 +107,22 @@ def semantic_event(row):
 
 
 def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_path, monkeypatch):
-    path = make_wav(tmp_path, 6)
-    replies = [WAIT, WAIT, DIRECT + "First.", DIRECT + SPK_CHANGE + "Next", DIRECT + " again."]
-    kinds = ["quiet", "speech", "speech", "speech", "quiet", "quiet", "quiet"]
+    path = make_wav(tmp_path, 10)
+    replies = [WAIT] * 5 + [DIRECT + "First.", DIRECT + SPK_CHANGE + "Next", DIRECT + " again."]
+    kinds = ["quiet"] + ["speech"] * 7 + ["quiet"] * 3
     web_model, batch_model = ScriptedBackend(replies), ScriptedBackend(replies)
     web_gate, batch_gate = ScriptedSilero(kinds), ScriptedSilero(kinds)
     monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel",
                         lambda *args, **kwargs: SimpleNamespace(new_stream=lambda: web_gate))
     monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Voiced)
-    options = FourthStreamOptions(enable_recovery=True, window_seconds=4, discard_seconds=2, recovery_voiced_seconds=2)
+    options = FourthStreamOptions(enable_recovery=True, window_seconds=8, discard_seconds=2, recovery_voiced_seconds=2)
     app = create_app(lambda: web_model, options, silero_vad_model="fixture.onnx")
     web = upload_and_transcribe(app, path)
     batch = list(iter_web_file_turns(path, batch_model, options, silence_detector=batch_gate, activity=Voiced()))
 
     assert [semantic_event(row) for row in batch] == [semantic_event(row) for row in web]
     assert batch_model.requests == web_model.requests
-    assert [prefix for prefix, _, _ in batch_model.requests] == ["", "", DIRECT, "", ""]
+    assert [prefix for prefix, _, _ in batch_model.requests] == [""] * 5 + [DIRECT, "", ""]
     assert web_gate.frames == batch_gate.frames
     assert len(batch_gate.frames) == len(web) - 1
     for (samples, final), row in zip(batch_gate.frames, web[:-1]):
@@ -130,15 +130,15 @@ def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_p
         assert samples == fingerprint(np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.)
         assert final == row["file_complete"]
 
-    assert [row["silence_gate"]["decision"] for row in batch] == [
-        "skip", "speech", "speech", "speech", "tail", "skip", "skip", "end_quiet"]
-    assert batch[2]["primary_text"] == WAIT and batch[2]["recovery"]["status"] == "accepted"
-    assert batch[2]["text"] == DIRECT + "First."
-    assert batch[3]["transcript_parts"] == [{"text": "Next", "speaker_change": True}]
-    assert batch[4]["transcript_parts"] == [{"text": " again.", "speaker_change": False}]
+    assert [row["silence_gate"]["decision"] for row in batch] == (
+        ["skip"] + ["speech"] * 7 + ["tail", "skip", "skip", "end_quiet"])
+    assert "primary_text" not in batch[6] and batch[6]["recovery"]["status"] == "accepted"
+    assert batch[6]["text"] == DIRECT + "First."
+    assert batch[7]["transcript_parts"] == [{"text": "Next", "speaker_change": True}]
+    assert batch[8]["transcript_parts"] == [{"text": " again.", "speaker_change": False}]
     assert "".join(row["display_text"] for row in batch) == "First.Next again."
     assert any(row["discarded_seconds"] > 0 for row in batch)
-    assert batch[-2]["source_end_seconds"] == 6 + 223 / 22050
+    assert batch[-2]["source_end_seconds"] == 10 + 223 / 22050
     assert len(base64.b64decode(web[-2]["audio_pcm16_b64"])) < 2 * 8000
     assert batch[-1]["text"] == WAIT
 

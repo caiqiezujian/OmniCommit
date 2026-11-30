@@ -32,6 +32,31 @@ def make_app(root, replies):
     return create_app(lambda: ReplayBackend(replies), options, debug_dir=root, event_log_mode="detailed")
 
 
+@pytest.mark.parametrize("forced, status", [(DIRECT + "nine", "accepted"), (DIRECT, "rejected")])
+def test_inline_recovery_journal_and_next_http_prompt(tmp_path, monkeypatch, forced, status):
+    activity = SimpleNamespace(observe=lambda audio: (0, len(audio)))
+    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", lambda: activity)
+    replies = [DIRECT + word for word in ("one", "two", "three")] + [WAIT] * 5 + [forced, DIRECT + "ten"]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True)
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
+    with TestClient(app) as client:
+        for i in range(1, 11):
+            response = post_samples(client, np.full(16000, i / 16, dtype=np.float32))
+            assert response.status_code == 200
+        assert response.json() == {"src": "ten"}
+    rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
+    assert [r["动作"] for r in rows[3:8]] == ["WAIT"] * 5
+    assert [r["轮"] for r in rows if "单路恢复" in r] == [9]
+    assert (rows[8]["单路恢复"], rows[8]["恢复音频轮次"], rows[8]["待提交音频_s"]) == (
+        status, [4, 9], [3., 9.])
+    calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]
+    assert [r["turn"] for r in calls] == list(range(1, 11))
+    assert calls[8]["prefix"] == DIRECT and len(calls[8]["audio_samples"]) == 9
+    assert len(calls[9]["audio_samples"]) == 10
+    previous = [m["content"] for m in calls[9]["messages"] if m["role"] == "assistant"]
+    assert previous == replies[:3] + ([forced] if status == "accepted" else [WAIT] * 6)
+
+
 def post_samples(client, samples, **metadata):
     encoded = base64.b64encode(samples.astype("<f4").tobytes()).decode("ascii")
     return client.post(URL + "/chunks", json={"data": encoded, **metadata})

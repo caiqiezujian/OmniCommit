@@ -1,4 +1,4 @@
-"""A failed local decode retains the primary WAIT, audio and commit state."""
+"""Verify one decode per input and stable history after an inline forced DIRECT."""
 from pathlib import Path
 import sys
 
@@ -24,17 +24,21 @@ class Backend:
         self.replies = iter(replies)
         self.recoveries = iter(recoveries)
         self.calls = []
+        self.requests = []
         self.history = None
 
-    def generate(self, messages, audios):
+    def record(self, messages, audios, prefix):
         self.history = [m["content"] for m in messages]
+        self.requests.append((prefix, [(m["role"], m["content"]) for m in messages], list(audios)))
+
+    def generate(self, messages, audios):
+        self.record(messages, audios, "")
         return {"text": next(self.replies)}
 
     def generate_with_prefix(self, messages, audios, prefix):
-        assert [m["role"] for m in messages] == ["system", "user"]
-        assert messages[1]["content"] == "<audio>" and len(audios) == 1
         assert prefix == DIRECT
-        self.calls.append(audios[0])
+        self.record(messages, audios, prefix)
+        self.calls.append(list(audios))
         raw = next(self.recoveries)
         if isinstance(raw, Exception):
             raise raw
@@ -99,101 +103,87 @@ def test_gap_reset_failure_disables_only_optional_speech_activity(caplog):
     assert sum("speech activity reset failed" in record.getMessage() for record in caplog.records) == 1
 
 
-def test_crossing_recovery_updates_model_history_and_never_duplicates_prefix():
-    session, backend = make_session([DIRECT + "こんにちは。", WAIT, WAIT, WAIT, WAIT],
-                                    [DIRECT + "こんにちは。Guten Morgen zusammen."])
-    assert session.step(block(.04))["display_text"] == "こんにちは。"
-    for value in [.12, .25]:
-        assert session.step(block(value))["text"] == WAIT
-    result = session.step(block(.35))
-    assert result["primary_text"] == WAIT and result["action"] == "DIRECT"
-    assert result["text"] == DIRECT + "Guten Morgen zusammen."
-    assert result["display_text"] == "Guten Morgen zusammen."
-    assert result["recovery"]["raw_text"].startswith(DIRECT + "こんにちは。")
-    np.testing.assert_array_equal(backend.calls[0], np.concatenate([block(v) for v in [.04,.12,.25,.35]]))
-    assert session.verified_commit_seconds == session.inferred_commit_seconds == 0
-    assert session.step(end_of_audio=True)["text"] == WAIT
-    assert backend.history[-2] == result["text"] and len(backend.calls) == 1
+def test_ten_audio_inputs_use_ten_calls_and_extend_the_recovered_prompt():
+    confirmed = [DIRECT + word for word in ("one", " two", " three")]
+    recovered = DIRECT + " nine"
+    normal = confirmed + [WAIT] * 5 + [DIRECT + " ten"]
+    session, backend = make_session(normal, [recovered], chunk_seconds=1.)
+    waves = [block(i / 16, 1.) for i in range(1, 11)]
+    rows = [session.step(wave) for wave in waves]
+    assert [r["turn"] for r in rows] == list(range(1, 11))
+    assert [r["text"] for r in rows] == normal[:-1] + [recovered, normal[-1]]
+    assert [prefix for prefix, _, _ in backend.requests] == [""] * 8 + [DIRECT, ""]
+    messages, audios = backend.requests[8][1:]
+    prefix = [item for text in confirmed for item in [("user", "<audio>"), ("assistant", text)]]
+    assert messages[1:] == prefix + [("user", "<audio>")] * 6
+    assert backend.requests[9][1] == messages + [("assistant", recovered), ("user", "<audio>")]
+    assert len(audios) == 9 and len(backend.requests[9][2]) == 10
+    for expected, actual in zip(waves[:9], audios):
+        np.testing.assert_array_equal(expected, actual)
+    for expected, actual in zip(waves, backend.requests[9][2]):
+        np.testing.assert_array_equal(expected, actual)
+    assert all("recovery" not in row for row in rows[:8])
+    assert "primary_text" not in rows[8]
+    stats = rows[8]["recovery"]
+    assert (stats["mode"], stats["status"], stats["start_seconds"], stats["end_seconds"]) == (
+        "inline", "accepted", 3, 9)
 
 
 @pytest.mark.parametrize("candidate,status", [
     (DIRECT, "rejected"), (WAIT, "rejected"), (DIRECT + "!", "rejected"),
-    (DIRECT + "Thank you!", "rejected"), (RuntimeError("retry failed"), "error"),
+    (DIRECT + "Thank you!", "rejected"), (RuntimeError("inference failed"), "error"),
     (GenerationTruncated("vLLM", 256, 400, 256, 4096), "truncated")])
-def test_rejection_keeps_primary_and_does_not_retry_per_chunk(candidate, status):
-    session, backend = make_session([DIRECT + "Thank you.", WAIT, WAIT, WAIT, WAIT],
-                                    [candidate], recovery_voiced_seconds=.8)
-    session.step(block(.1))
-    result = session.step(block(.5))
-    assert result["recovery"]["status"] == status and result["text"] == WAIT
-    if status == "truncated":
-        assert result["recovery"]["generated_tokens"] == 256 and "truncation" not in result
-    assert session.history[-1].reply == WAIT and session.inferred_commit_seconds == 0
-    assert "recovery" not in session.step(block(.5))
-    assert "recovery" not in session.step(end_of_audio=True)
-    assert len(backend.calls) == 1
+def test_failed_force_preserves_history_and_retries_only_after_new_voiced_waits(candidate, status):
+    first = DIRECT + "Thank you."
+    session, backend = make_session([first] + [WAIT] * 10, [candidate, DIRECT + "Recovered."],
+                                    chunk_seconds=1.)
+    for _ in range(6):
+        session.step(block(.2, 1.))
+    row = session.step(block(.3, 1.))
+    assert row["recovery"]["status"] == status and row["text"] == WAIT
+    assert len(backend.requests) == 7 and backend.requests[-1][0] == DIRECT
+    for _ in range(5):
+        assert session.step(block(.2, 1.))["text"] == WAIT
+    assert [text for role, text in backend.requests[7][1] if role == "assistant"] == [first] + [WAIT] * 6
+    assert session.step(block(.2, 1.))["text"] == DIRECT + "Recovered."
+    assert [p for p, _, _ in backend.requests] == [""] * 6 + [DIRECT] + [""] * 5 + [DIRECT]
 
 
-def test_background_pause_compacts_and_short_voice_is_not_lost():
-    count = 65
-    session, backend = make_session([WAIT] * (count + 3), [DIRECT + "Bonjour."],
-                                    context_policy="rolling", recovery_voiced_seconds=1.2, max_pending_seconds=3.2,
+def test_background_pause_compacts_without_forcing_speech():
+    session, backend = make_session([WAIT] * 65, [], context_policy="rolling", max_pending_seconds=3.2,
                                     recent_seconds=1.6, max_context_seconds=3.2)
-    for _ in range(count):
+    for _ in range(65):
         result = session.step(block(.0002))
     assert result["vad_quiet_evicted_seconds"] > 0 and not backend.calls
     assert result["retained_audio_seconds"] <= 3.2 + 1e-8
     assert len(session.quiet_waits) <= 4
-    assert session.step(block(.1))["text"] == WAIT
-    final = session.step(block(.12, .4), final_chunk=True)
-    assert final["text"] == DIRECT + "Bonjour."
-    np.testing.assert_array_equal(backend.calls[0], np.concatenate([block(.0002), block(.1), block(.12, .4)]))
-    assert session.step(end_of_audio=True)["text"] == WAIT
 
 
-def test_overlong_window_preserves_pending_without_tail_only_decode():
-    session, backend = make_session([WAIT] * 4, [], recovery_voiced_seconds=1.6,
-                                    recovery_overlap_seconds=0., recovery_window_seconds=1.6)
-    session.step(block(.1))
-    session.step(block(0))
-    result = session.step(block(.1))
-    assert result["recovery"]["status"] == "window_exceeded"
-    assert not backend.calls and result["text"] == WAIT
-    assert len(session.history) == 3 and session.verified_commit_seconds == 0
-
-
-def test_consecutive_successes_keep_new_interval_but_allow_long_rolling_sessions():
-    count = 60
-    session, _ = make_session([WAIT] * count, [DIRECT + " "+str(i) for i in range(count)],
-                              context_policy="rolling", recovery_voiced_seconds=.8, recent_seconds=1.6,
-                              max_context_seconds=4.8, max_pending_seconds=4.8)
-    for _ in range(count):
-        result = session.step(block(.1))
-        assert result["recovery"]["status"] == "accepted"
-        assert result["inferred_commit_seconds"] <= result["recovery"]["start_seconds"] + 1e-8
-    assert session.verified_commit_seconds == 0 and session.heard_seconds > 45
+def test_eos_is_not_a_sixth_audio_input():
+    session, backend = make_session([WAIT] * 6, [])
+    for _ in range(5):
+        session.step(block(.1))
+    assert session.step(end_of_audio=True)["action"] == "WAIT"
+    assert backend.requests[-1][1][-1] == ("user", "<end_of_audio>") and not backend.calls
 
 
 def test_no_recovery_when_disabled():
-    session, backend = make_session([WAIT] * 6, [], enable_recovery=False)
-    for _ in range(6):
+    session, backend = make_session([WAIT] * 10, [], enable_recovery=False)
+    for _ in range(10):
         assert "recovery" not in session.step(block(.1))
     assert not backend.calls
 
 
-def test_recovery_after_slice_uses_only_retained_voiced_evidence():
-    session, backend = make_session([WAIT] * 5 + [WAIT], [DIRECT + "Hallo"],
-                                    chunk_seconds=1., window_seconds=3., discard_seconds=2.,
-                                    recovery_voiced_seconds=2., recovery_overlap_seconds=1.)
-    for v in (.2, 0., 0.):
-        assert session.step(block(v, 1.))["text"] == WAIT
-    # Voice from the discarded first second must not trigger recovery here.
-    row = session.step(block(.3, 1.))
-    assert row["window_start_seconds"] == 2 and "recovery" not in row
-    row = session.step(block(.4, 1.))
-    assert row["primary_text"] == WAIT and row["text"] == DIRECT + "Hallo"
-    assert (row["recovery"]["start_seconds"], row["recovery"]["end_seconds"]) == (2, 5)
-    np.testing.assert_array_equal(backend.calls[0], np.concatenate([block(v, 1.) for v in (0, .3, .4)]))
+def test_only_retained_voiced_waits_can_trigger_after_window_eviction():
+    session, backend = make_session([WAIT] * 8, [DIRECT + "Hallo"], chunk_seconds=1.,
+                                    window_seconds=6., discard_seconds=3., recovery_voiced_seconds=2.4)
+    for value in (.3, .3, 0., 0., 0., .3, .3, .3):
+        row = session.step(block(value, 1.))
+        assert row["text"] == WAIT
+    assert row["window_start_seconds"] == 3
+    result = session.step(block(.3, 1.))
+    assert result["text"] == DIRECT + "Hallo" and len(backend.calls) == 1
+    assert result["recovery"]["start_seconds"] >= 3
 
 
 def test_carry_vad_frames_across_odd_chunk_and_exclude_literal_silence():
@@ -215,45 +205,23 @@ def test_overlap_is_only_removed_with_acoustic_and_lexical_evidence():
     assert novel_continuation("now, maybe", "End now.", has_overlap=True)[0] == ""
 
 
-def test_speaker_recovery_preserves_only_markers_after_overlap_and_keeps_raw_history():
-    old = "Hello there."
-    change = SPK_CHANGE + "好的。"
-    recovered = DIRECT + old + change
-    session, backend = make_session([DIRECT + old, WAIT, WAIT], [recovered],
-                                    protocol="speaker", recovery_voiced_seconds=.8)
-    session.step(block(.1))
-    result = session.step(block(.3))
-    assert result["primary_text"] == WAIT and result["recovery"]["raw_text"] == recovered
-    assert (result["text"], result["display_text"]) == (DIRECT + change, "好的。")
-    assert result["transcript_parts"] == [{"text": "好的。", "speaker_change": True}]
-    session.step(end_of_audio=True)
-    assert backend.history[-2] == DIRECT + change
-
-
-def test_packet_comma_updates_recovered_text_in_next_prompt():
-    first = "Hello there."
-    recovered = DIRECT + first + SPK_CHANGE + "我知道。"
+def test_packet_comma_updates_inline_speaker_transcript_in_next_prompt():
+    first = DIRECT + "Hello there."
+    recovered = DIRECT + SPK_CHANGE + "我知道。"
     corrected = DIRECT + SPK_CHANGE + "我知道，"
-    session, backend = make_session(
-        [DIRECT + first, WAIT, DIRECT + "下一句。"], [recovered],
-        protocol="speaker", recovery_voiced_seconds=.8,
-    )
-    session.step(block(.1))
+    session, backend = make_session([first] + [WAIT] * 5 + [DIRECT + "下一句。"],
+                                    [recovered], protocol="speaker")
+    for _ in range(6):
+        session.step(block(.1))
     previous_text = session.committed_tail
     result = session.step(block(.3))
     assert session.apply_packet_comma(result, previous_text)
-
     assert result["recovery"]["status"] == "accepted"
-    assert result["recovery"]["raw_text"] == recovered
-    assert result["primary_text"] == WAIT
-    assert result["text"] == session.history[-1].reply == corrected
-    assert result["display_text"] == "我知道，"
+    assert result["text"] == corrected
     assert result["transcript_parts"] == [{"text": "我知道，", "speaker_change": True}]
-    assert session.committed_tail == first + " 我知道，"
-
-    following = session.step(block(.1))
-    assert following["display_text"] == "下一句。"
-    assert backend.history[1:] == ["<audio>", DIRECT + first, "<audio>", corrected, "<audio>"]
+    assert session.committed_tail == "Hello there. 我知道，"
+    assert session.step(block(.1))["display_text"] == "下一句。"
+    assert backend.history[1:] == ["<audio>", first] + ["<audio>"] * 6 + [corrected, "<audio>"]
     assert len(backend.calls) == 1
 
 
