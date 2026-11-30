@@ -288,7 +288,7 @@ cd /data/yb/Code/OmniCommit
 bash Fourth/start_server.sh
 ~~~
 
-打开 `https://10.185.1.71:18895`，状态栏分别显示「静音过滤」和「有声等待补识别」。`/health` 的 `silence_gate` 为 `off` 表示关闭解码前静音过滤，为 `silero` 表示开启。`gap_recovery` 独立控制补识别，开启时用 WebRTC 累计有声 WAIT 时长，关闭时直接采用 Omni 的常规流式输出。要关闭补识别，将 `WEB_ARGS` 中的 `--recovery` 改为 `--no-recovery`。显式传入模型路径和参数启动网页时，以该次命令行设置为准。
+打开 `https://10.185.1.71:18895`，状态栏分别显示「静音过滤」和「有声等待补识别」。默认采用 Omni 的逐块输出，收到 `WAIT` 后继续处理下一块。`/health` 中的 `gap_recovery: false` 表示有声等待补识别已关闭。需要在网页上启用局部重听时，在 `WEB_ARGS` 中设置 `--recovery` 并重启服务。`silence_gate` 单独报告解码前的静音过滤状态，取值为 `off` 或 `silero`。显式传入模型路径和参数启动网页时，以该次命令行设置为准。
 
 #### 逐轮回听和下载
 
@@ -327,13 +327,13 @@ python3 ASR-GSPO/repair_tokenizer.py "$MODEL" --apply
 
 网页中选择「电脑声音」并点击「开始转录」，在浏览器弹窗选中正在播放的标签页或系统支持的屏幕来源，勾选共享音频。声音来自访问网页的电脑，通过同一端口的 WSS 发送。网页也支持麦克风、音视频文件、文件起止时间和会议上下文窗口设置。[Chrome 共享音频说明](https://developer.chrome.com/docs/web-platform/screen-sharing-controls#the_systemaudio_option)
 
-新协议在健康检查中显示 `action_protocol=speaker`。网页按换人标记分段显示，同一人后续提交继续接在已有正文后。标记表示发言人变化，无法判断这一位是否曾经发过言。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文，`--no-recovery` 可关闭有声 WAIT 的局部重听。推荐和训练使用相同步长。
+新协议在健康检查中显示 `action_protocol=speaker`。网页按换人标记分段显示，同一人后续提交继续接在已有正文后。标记表示发言人变化，无法判断这一位是否曾经发过言。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
 
 提供给其他程序的 HTTP 接口仍返回 `{"src":"本包新增正文"}`。服务命令、日志和调用方式见 [HTTP API](HTTP_API.md)。
 
 ## 5. 多语种测试集批量推理
 
-三遍重试入口 `tools/transcribe_manifests.py` 使用 Fourth 网页的文件推理流程。在运行网页的推理环境中执行，容器需能读取 WAV、合并后的模型和网页配置中启用的 Silero ONNX，且可以执行 FFmpeg。脚本在本地加载模型，无需先启动网站。模型、精度、GPU、协议、音频步长、窗口、静音检测和补识别阈值默认读取同目录的 `web_config.sh`。对照网页时，两边使用同一份配置，在网页端播放完整文件并使用配置中的默认窗口。
+全量覆盖入口为 `tools/transcribe_manifests.py`，只补缺失或空结果的入口为 `tools/transcribe_missing_manifests.py`。两者都使用 Fourth 网页的文件推理流程，并固定关闭有声 WAIT 补识别，即使旧版 `web_config.sh` 中仍有 `--recovery`。模型、精度、GPU、协议、音频步长、窗口和 Silero 设置仍从该配置读取。脚本在推理容器内直接加载模型，需要 FFmpeg，以及可读取的 WAV、合并模型和已启用的 Silero ONNX。对照网页时，请使用同一配置和窗口，确认网页的有声等待补识别已关闭，再播放完整文件。
 
 ~~~bash
 cd /data/yb/Code/OmniCommit/Fourth
@@ -344,7 +344,7 @@ python tools/transcribe_manifests.py
 
 每个语种目录包含 `splited_audios/` 和一个 JSON 数组清单 `splited_manifest.json` 或 JSONL 清单 `splited_manifest.jsonl`。若两者都有，设置脚本顶部的 `MANIFEST_NAME`。脚本取记录中 `audio` 的文件名，从本语种的 `splited_audios/` 读取 WAV。
 
-每条 WAV 使用新的网页会话与独立的语音检测状态，处理完整文件后发送结束轮。普通解码、静音跳过、连续有声 WAIT 的补识别和输出截断后的处理均遵循网页配置。清单保存网页已经提交的正文，包括接受的补识别结果。同一说话人的连续输出直接拼接，换人时换行。动作和换人 token 仅保留在模型会话中。缺口位置和错误信息保存在诊断清单。
+每条 WAV 单独建立流式会话，处理完整文件后发送结束轮。模型某轮返回 `WAIT` 时，本轮正文为空，脚本继续处理下一块。清单只保存已提交正文，同一说话人的连续输出直接拼接，换人时换行。动作和换人 token 仅保留在模型会话中。缺口位置和错误信息保存在诊断清单。
 
 默认重新转录并覆盖选中的字段。为对齐网页的单请求推理，三遍均逐条处理 WAV，模型只加载一次。出现解码缺口、读取或解码错误、整条无正文时，下一遍从文件开头建立新会话。优先保存完整的一遍。三遍均未完整时，保留最后一遍实际出过字的正文，诊断清单记作 `partial_transcript` 并注明 `retained_attempt`。三遍均无正文才写空字符串，其他录音继续处理。每累计 20 次结果写入及每遍结束时原子保存清单。`--resume` 只跳过已有非空正文的行。要比较旧版和新版，可使用独立结果字段。
 
@@ -358,9 +358,9 @@ python tools/transcribe_manifests.py --field OmniCommit_Fourth_web
 python tools/transcribe_missing_manifests.py --field OmniCommit_Fourth_web
 ~~~
 
-主脚本加 `--fill-missing` 或原参数 `--resume` 也会执行同样的补跑。要全部重算，使用主脚本的 `--overwrite` 或默认模式。两种入口共享 `--root`、`--web-config`、`--gpu-ids` 和 `--retry-list`，以及同一套网页转录及恢复逻辑。
+主脚本加 `--fill-missing` 或原参数 `--resume` 也会执行同样的补跑。要全部重算，使用主脚本的 `--overwrite` 或默认模式。两种入口共享 `--root`、`--web-config`、`--gpu-ids` 和 `--retry-list`，每条选中的 WAV 最多从头跑三遍。
 
-每次运行会在 `ROOT` 下生成 `failed-<字段>-*.jsonl`。其中 `all_wait` 表示所有实际主解码均返回 WAIT 且最终无正文，`silence_gated` 表示整条都由静音门控跳过，`decode_gap` 表示出现缺口且无正文，`error` 记录异常位置。每遍的进度行给出接受补识别的文件数及轮数。已有 TSV 补跑名单每行依次为语种、清单原行号（从 0 开始）和 WAV 文件名，以制表符分隔：
+每次运行会在 `ROOT` 下生成 `failed-<字段>-*.jsonl`。其中 `all_wait` 表示所有实际主解码均返回 WAIT 且最终无正文，`silence_gated` 表示整条都由静音门控跳过，`decode_gap` 表示出现缺口且无正文，`error` 记录异常位置。每遍进度显示已处理和成功的文件数。已有 TSV 补跑名单每行依次为语种、清单原行号（从 0 开始）和 WAV 文件名，以制表符分隔。
 
 ~~~bash
 python tools/transcribe_manifests.py --retry-list /data/yb/Code/OmniCommit/datasets/retry.tsv

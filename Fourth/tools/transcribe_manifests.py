@@ -229,7 +229,7 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
         workers = min(limit, len(indices))
         print(f"[{lang}] 第 {number}/3 遍，待识别 {len(indices)}，并发 WAV {workers}", flush=True)
         pending = []
-        dirty = succeeded = recovered_files = recovered_turns = 0
+        dirty = succeeded = 0
 
         def attempt(i):
             return transcribe_attempt(rows[i], path.parent, decode_file, number, workers)
@@ -240,9 +240,6 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
                     partials.pop(i, None)
                     rows[i][field] = text
                     succeeded += 1
-                    recovered = trace.get("recovery_accepted", 0)
-                    recovered_files += int(recovered > 0)
-                    recovered_turns += recovered
                     dirty += 1
                     previous = attempts.pop(i, [])
                     if previous:
@@ -275,8 +272,7 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
                     save_manifest(path, rows)
                     dirty = 0
                 if done % SAVE_EVERY == 0 or done == len(indices):
-                    print(f"[{lang}] 第 {number} 遍 {done}/{len(indices)}，成功 {succeeded}，"
-                          f"其中补识别出字 {recovered_files} 条 / {recovered_turns} 轮", flush=True)
+                    print(f"[{lang}] 第 {number} 遍 {done}/{len(indices)}，成功 {succeeded}", flush=True)
         finally:
             if dirty:
                 save_manifest(path, rows)
@@ -472,7 +468,7 @@ def main(argv=None, *, fill_only=False):
     parser.set_defaults(fill_missing=fill_only)
     args = parser.parse_args(argv)
     targets = read_retry_list(args.retry_list) if args.retry_list is not None else None
-    settings = load_web_settings(args.web_config, gpu_ids=args.gpu_ids)
+    settings = load_web_settings(args.web_config, gpu_ids=args.gpu_ids, disable_recovery=True)
     if not shutil.which(settings.ffmpeg):
         parser.error(f"网页文件转录需要 FFmpeg，无法找到 {settings.ffmpeg}")
     opts = settings.options

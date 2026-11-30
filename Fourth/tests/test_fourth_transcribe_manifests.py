@@ -303,7 +303,7 @@ def test_batch_wide_generate_error_can_recover_on_single_wav(tmp_path, monkeypat
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Web file evaluation requires FFmpeg")
-def test_web_cli_writes_recovered_text_and_separates_silence(tmp_path, monkeypatch, capsys):
+def test_web_cli_keeps_primary_text_and_retries_silence_with_explicit_gate(tmp_path, monkeypatch):
     runner_options = ["--backend replay", "--protocol speaker", "--chunk-ms 1000",
                       "--recovery", "--recovery-voiced-seconds 2"]
     config = tmp_path / "web_config.sh"
@@ -330,10 +330,6 @@ def test_web_cli_writes_recovered_text_and_separates_silence(tmp_path, monkeypat
             streams.append(Gate())
             return streams[-1]
 
-    class Activity:
-        def observe(self, pcm):
-            return 0, len(pcm)
-
     class Model:
         replies = iter([WAIT, WAIT, DIRECT + SPK_CHANGE + "C", WAIT])
 
@@ -343,13 +339,11 @@ def test_web_cli_writes_recovered_text_and_separates_silence(tmp_path, monkeypat
             return {"text": next(self.replies)}
 
         def generate_with_prefix(self, messages, audios, prefix):
-            assert [msg["role"] for msg in messages] == ["system", "user"]
-            assert len(audios) == 1 and len(audios[0]) == 32000 and prefix == DIRECT
-            return {"text": DIRECT + "AB"}
+            pytest.fail("A manifest WAIT must not trigger a forced decode")
 
     loads = []
     def load(args):
-        assert args.protocol == "speaker" and args.enable_recovery
+        assert args.protocol == "speaker" and not args.enable_recovery
         loads.append(args.model)
         return Model()
 
@@ -357,26 +351,23 @@ def test_web_cli_writes_recovered_text_and_separates_silence(tmp_path, monkeypat
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setattr("fourth_asr.web_eval_settings.build_backend", load)
     monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel", VadModel)
-    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Activity)
-    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
 
     assert runner.main(["--web-config", str(config), "--root", str(tmp_path), "--field", FIELD]) == 1
     assert loads == [tmp_path / "test model"] and len(streams) == 4
-    assert read_rows(manifest) == [{"audio": "spoken.wav", FIELD: "AB\nC", "text": "REFERENCE"},
+    assert read_rows(manifest) == [{"audio": "spoken.wav", FIELD: "C", "text": "REFERENCE"},
                                   {"audio": "silent.wav", FIELD: ""}]
     failed, = failure_rows(tmp_path)
     assert failed["mode"] == "web_file" and failed["batch_size"] == 1
+    assert failed["enable_recovery"] is False
     assert len(failed["attempts"]) == 3
     assert all(a["status"] == "silence_gated" and a["gated_turns"] == 2 and a["wait_replies"] == 0
                for a in failed["attempts"])
-    assert "补识别出字 1 条 / 1 轮" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Web file evaluation requires FFmpeg")
-@pytest.mark.parametrize("recovery", [False, True])
-def test_cli_with_silero_off_sends_every_chunk_and_respects_recovery(tmp_path, monkeypatch, recovery):
+@pytest.mark.parametrize("flag", ["--recovery", "--no-recovery"])
+def test_cli_with_silero_off_submits_each_chunk_without_forced_decode(tmp_path, monkeypatch, flag):
     config = tmp_path / "web_config.sh"
-    flag = "--recovery" if recovery else "--no-recovery"
     config.write_text("ASR_MODEL=fixture\nSILERO_VAD_MODEL=''\n"
                       f"WEB_ARGS=(--backend replay --protocol speaker {flag} --recovery-voiced-seconds 2)\n")
     manifest = write_manifest(tmp_path, "de", [{"audio": "mixed.wav"}], "json")
@@ -386,13 +377,6 @@ def test_cli_with_silero_off_sends_every_chunk_and_respects_recovery(tmp_path, m
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
         wav.writeframes(bytes(32000) + b"\x01\x00" * 48000)
     primary = []
-    forced = []
-
-    class Activity:
-        def __init__(self):
-            assert recovery
-        def observe(self, pcm):
-            return (0, len(pcm)) if pcm.any() else (None, 0)
 
     class Model:
         def generate(self, messages, audios):
@@ -401,18 +385,18 @@ def test_cli_with_silero_off_sends_every_chunk_and_respects_recovery(tmp_path, m
             primary.append(bool(audios[-1].any()))
             return {"text": DIRECT + "Tail." if len(primary) == 4 else WAIT}
         def generate_with_prefix(self, messages, audios, prefix):
-            forced.append(prefix)
-            return {"text": DIRECT + "Start. "}
+            pytest.fail("A manifest WAIT must not trigger a forced decode")
 
     monkeypatch.setattr(runner, "LANGUAGES", ["de"])
     monkeypatch.setattr("fourth_asr.web_eval_settings.build_backend", lambda args: Model())
     monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel", lambda *a, **kw: pytest.fail("Silero loaded"))
-    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
-    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Activity)
+    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies",
+                        lambda: pytest.fail("Recovery dependencies were requested"))
+    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity",
+                        lambda: pytest.fail("Recovery speech detector was created"))
     assert runner.main(["--web-config", str(config), "--root", str(tmp_path), "--field", FIELD]) == 0
     assert primary == [False, True, True, True]
-    assert forced == ([DIRECT] if recovery else [])
-    assert read_rows(manifest)[0][FIELD] == ("Start. Tail." if recovery else "Tail.")
+    assert read_rows(manifest)[0][FIELD] == "Tail."
 
 
 @pytest.mark.parametrize("complete_last", [True, False])

@@ -34,7 +34,8 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
     parser.add_argument("--protocol", choices=["auto", "speaker", "explicit", "plain"], default="auto",
                         help="Auto-detect the trained action format from the merged checkpoint")
     parser.add_argument("--recovery", dest="enable_recovery", action=argparse.BooleanOptionalAction,
-                        default=True, help="Retry sustained voiced WAITs on explicit checkpoints")
+                        default=FourthStreamOptions.enable_recovery,
+                        help="Opt in to replaying sustained voiced WAITs on supported checkpoints")
     parser.add_argument("--recovery-voiced-seconds", type=float, default=2.4)
     parser.add_argument("--recovery-overlap-seconds", type=float, default=.8)
     parser.add_argument("--recovery-window-seconds", type=float, default=6.4)
@@ -142,7 +143,7 @@ class WebEvalSettings:
         return model.new_stream() if model is not None else None
 
 
-def load_web_settings(config_path=DEFAULT_WEB_CONFIG, *, model_path=None, gpu_ids=None):
+def load_web_settings(config_path=DEFAULT_WEB_CONFIG, *, model_path=None, gpu_ids=None, disable_recovery=False):
     """Read the web launcher configuration without starting a server or loading model weights."""
     config = Path(config_path).resolve(strict=True)
     result = subprocess.run([_bash(), "-c", _READ_CONFIG, "read-web-config", config.name],
@@ -153,6 +154,9 @@ def load_web_settings(config_path=DEFAULT_WEB_CONFIG, *, model_path=None, gpu_id
     has_gpu, configured_gpu, ffmpeg, *argv = (os.fsdecode(item) for item in fields[:-1])
     if model_path is not None:
         argv.extend(["--model", str(Path(model_path).resolve())])
+    if disable_recovery:
+        # Override older Web configs before parsing triggers any recovery dependency checks.
+        argv.append("--no-recovery")
     _, args, options = parse_web_settings(argv, path_base=config.parent)
     if args.silero_vad_model is not None and not args.silero_vad_model.is_file():
         raise FileNotFoundError(f"Silero model configured by {config} is missing: {args.silero_vad_model}")

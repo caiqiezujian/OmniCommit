@@ -59,6 +59,7 @@ def test_no_args_read_config_and_only_pass_silero_when_enabled(launch, gate):
     assert args[args.index("--model") + 1].endswith("sft-checkpoint-2721")
     assert args[args.index("--port") + 1] == "18895"
     assert args[args.index("--https-host") + 1] == "10.185.1.71"
+    assert "--no-recovery" in args and "--recovery" not in args
     if gate:
         assert args[args.index("--silero-vad-model") + 1] == model
         assert float(args[args.index("--silero-quiet-threshold") + 1]) == 0.10

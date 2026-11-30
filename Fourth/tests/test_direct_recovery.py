@@ -47,7 +47,7 @@ def block(value, seconds=.8):
 
 def make_session(replies, recoveries, **opts):
     backend = Backend(replies, recoveries)
-    options = FourthStreamOptions(**{"protocol": "explicit", "chunk_seconds": .8, **opts})
+    options = FourthStreamOptions(**{"protocol": "explicit", "chunk_seconds": .8, "enable_recovery": True, **opts})
     return FourthStreamSession(backend, options, activity=Activity()), backend
 
 

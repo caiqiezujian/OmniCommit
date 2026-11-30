@@ -26,7 +26,7 @@ class FourthStreamOptions(StreamOptions):
     context_policy: str = "window"
     number_format: str = "normalized"
     protocol: str = "speaker"
-    enable_recovery: bool = True
+    enable_recovery: bool = False
     recovery_voiced_seconds: float = 2.4
     recovery_overlap_seconds: float = .8
     recovery_window_seconds: float = 6.4

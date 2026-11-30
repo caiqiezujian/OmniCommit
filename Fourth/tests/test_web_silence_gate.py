@@ -106,7 +106,7 @@ def test_gate_precedes_both_primary_and_voiced_wait_recovery():
         def observe(self, audio):
             return 0, len(audio)
 
-    options = FourthStreamOptions(recovery_voiced_seconds=.1)
+    options = FourthStreamOptions(enable_recovery=True, recovery_voiced_seconds=.1)
     session = FourthStreamSession(Recorder([]), options, activity=AllVoiced(),
                                   silence_detector=Detector(["quiet", "quiet"]))
     for _ in range(2):

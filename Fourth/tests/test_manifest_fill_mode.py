@@ -38,8 +38,10 @@ def web_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(original, "LANGUAGES", ["de"])
     config = tmp_path / "web_config.sh"
     config.write_bytes(b"ASR_MODEL=local-replay\nCUDA_VISIBLE_DEVICES=0\nSILERO_VAD_MODEL=''\n"
-                       b"WEB_ARGS=(--backend replay --protocol speaker --no-recovery)\n")
+                       b"WEB_ARGS=(--backend replay --protocol speaker --recovery)\n")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies",
+                        lambda: pytest.fail("Manifest evaluation requested recovery dependencies"))
     loads, audio_samples, end_turns = [], [], []
 
     class Replay:
@@ -54,6 +56,7 @@ def web_cli(tmp_path, monkeypatch):
             return {"text": DIRECT + f"Transcribed {sample}"}
 
     def make_backend(args):
+        assert not args.enable_recovery
         loads.append(args.model)
         return Replay()
 

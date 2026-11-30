@@ -28,9 +28,9 @@ def test_cli_selects_checkpoint_protocol_before_model_load(tmp_path, monkeypatch
     monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
     main(["--model", str(tmp_path)])
     assert captured[0].protocol == mode
-    assert captured[0].enable_recovery == (mode != "plain")
-    main(["--model", str(tmp_path), "--no-recovery"])
-    assert not captured[1].enable_recovery
+    assert not captured[0].enable_recovery
+    main(["--model", str(tmp_path), "--recovery"])
+    assert captured[1].enable_recovery == (mode != "plain")
     other = "explicit" if mode == "plain" else "plain"
     with pytest.raises(SystemExit):
         main(["--model", str(tmp_path), "--protocol", other])

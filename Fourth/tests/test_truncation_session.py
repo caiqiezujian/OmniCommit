@@ -142,7 +142,7 @@ def test_gap_starts_new_voiced_wait_streak_and_drops_vad_carry():
 
     activity = AlwaysVoiced()
     s = FourthStreamSession(ScriptedBackend([WAIT, WAIT, truncated(), WAIT]),
-                           FourthStreamOptions(chunk_seconds=1, protocol="explicit"), activity=activity)
+                           FourthStreamOptions(chunk_seconds=1, protocol="explicit", enable_recovery=True), activity=activity)
     send(s, 1)
     send(s, 2)
     assert s.recovery.voiced_samples == 2 * SAMPLE_RATE

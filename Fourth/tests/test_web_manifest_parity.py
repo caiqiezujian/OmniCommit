@@ -115,7 +115,7 @@ def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_p
     monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel",
                         lambda *args, **kwargs: SimpleNamespace(new_stream=lambda: web_gate))
     monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Voiced)
-    options = FourthStreamOptions(window_seconds=4, discard_seconds=2, recovery_voiced_seconds=2)
+    options = FourthStreamOptions(enable_recovery=True, window_seconds=4, discard_seconds=2, recovery_voiced_seconds=2)
     app = create_app(lambda: web_model, options, silero_vad_model="fixture.onnx")
     web = upload_and_transcribe(app, path)
     batch = list(iter_web_file_turns(path, batch_model, options, silence_detector=batch_gate, activity=Voiced()))

@@ -36,7 +36,7 @@ def test_retry_and_forced_decode_share_source_turn_and_preserve_backend_inputs()
         def generate_with_prefix(self, messages, audios, prefix):
             return prefix + " Two."
 
-    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.5, recovery_voiced_seconds=.5,
+    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.5, enable_recovery=True, recovery_voiced_seconds=.5,
                                  recovery_overlap_seconds=0)
     engine = Engine()
     session = FourthStreamSession(engine, options, activity=AllVoiced())
