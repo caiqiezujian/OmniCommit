@@ -127,7 +127,10 @@ def turn_fields(result):
         if result.get("discarded_seconds", 0) > 0:
             row["窗口起点_s"] = round(result["window_start_seconds"], 7)
             row["本轮移出窗口_s"] = round(result["discarded_seconds"], 7)
-    if result["display_text"]:
+    if "reply_normalization" in result:
+        row["模型回复修正"] = ("无新增正文，已按 WAIT 处理" if result["reply_normalization"] == "wait"
+                             else "已移除无正文的说话人切换标记")
+    if result["display_text"] or "reply_normalization" in result:
         row["模型正文"] = result["display_text"]
     return row
 

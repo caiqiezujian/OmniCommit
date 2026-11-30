@@ -17,7 +17,8 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import create_app
-from fourth_asr.protocol import DIRECT, EOS, WAIT
+from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT
+from fourth_asr.runtime.audio_identity import audio_uuid
 from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
 
@@ -55,6 +56,72 @@ def check_response(events, response):
     saved, = for_request(events, response, "response")
     assert saved["status_code"] == response.status_code
     assert saved["body"] == response.json()
+
+
+@pytest.mark.parametrize(("protocol", "empty"), [
+    ("speaker", DIRECT), ("explicit", DIRECT + " \t"), ("speaker", DIRECT + SPK_CHANGE),
+    ("explicit", "\n" + DIRECT + "  "), ("speaker", DIRECT + WAIT),
+])
+def test_empty_direct_returns_wait_and_preserves_the_next_http_prefix(tmp_path, protocol, empty):
+    audio_ids = []
+
+    class InspectBackend(ReplayBackend):
+        def generate(self, messages, audios):
+            audio_ids.append([audio_uuid(pcm) for pcm in audios])
+            return super().generate(messages, audios)
+
+    replies = [DIRECT + "甲", WAIT, DIRECT + "乙", empty, DIRECT + "继续", WAIT]
+    options = FourthStreamOptions(protocol=protocol, chunk_seconds=.5, enable_recovery=False)
+    app = create_app(lambda: InspectBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
+    chunks = [np.full(STEP, (i + 1) / 8, dtype="<f4") for i in range(5)]
+    with TestClient(app) as client:
+        for chunk, expected in zip(chunks, ["甲", "", "乙", "", "继续"]):
+            response = post_samples(client, chunk)
+            assert response.status_code == 200, response.text
+            assert response.json() == {"src": expected}
+        assert client.post(URL + "/end").status_code == 200
+
+    trace = read_archive(tmp_path)
+    calls = [row["messages"] for row in trace if row["event"] == "model_call"]
+    assert [m["content"] for m in calls[3] if m["role"] == "assistant"] == replies[:3]
+    assert calls[4] == calls[3] + [{"role": "assistant", "content": WAIT}, {"role": "user", "content": "<audio>"}]
+    expected_ids = [audio_uuid(pcm) for pcm in chunks]
+    assert audio_ids[:5] == [expected_ids[:i] for i in range(1, 6)]
+    assert [r["raw_text"] for r in trace if r["event"] == "model_reply"] == replies
+    turn, = [r for r in read_events(next(tmp_path.rglob("events.jsonl")))
+             if r["事件"] == "逐轮" and r["轮"] == 4]
+    assert (turn["动作"], turn["模型正文"], turn["连续WAIT轮数"]) == ("WAIT", "", 1)
+    assert turn["模型回复修正"]
+
+
+def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
+    valid = DIRECT + "甲说。" + SPK_CHANGE + "乙说。"
+    raw = valid + SPK_CHANGE + " "
+    replies = [WAIT] * 3 + [raw, DIRECT + "继续。", WAIT]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
+    with TestClient(app) as client:
+        packet = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
+        assert packet.status_code == 200 and packet.json() == {"src": "甲说。乙说。"}
+        followup = post_samples(client, np.zeros(STEP, dtype="f4"))
+        assert followup.status_code == 200 and followup.json() == {"src": "继续。"}
+        assert client.post(URL + "/end").status_code == 200
+    trace = read_archive(tmp_path)
+    call, = for_request(trace, followup, "model_call")
+    assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [valid]
+
+
+def test_empty_direct_in_multi_turn_packet_keeps_commits_and_allows_end(tmp_path):
+    replies = [DIRECT + "先", DIRECT, DIRECT + "后", DIRECT]
+    with TestClient(make_app(tmp_path, replies)) as client:
+        packet = post_samples(client, np.zeros(3 * STEP, dtype="f4"))
+        assert packet.status_code == 200
+        assert packet.json() == {"src": "先后"}
+        ended = client.post(URL + "/end")
+        assert ended.status_code == 200
+        assert ended.json() == {"src": ""}
+    turns = [row["turn_result"] for row in read_archive(tmp_path) if row["event"] == "turn_finished"]
+    assert [turn["text"] for turn in turns] == [replies[0], WAIT, replies[2], WAIT]
 
 
 def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_path):

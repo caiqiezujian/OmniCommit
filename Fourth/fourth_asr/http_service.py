@@ -30,6 +30,7 @@ from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields, 
 from .http_logging import request_event
 from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
                                  resolve_remove_threshold)
+from .protocol import SPK_CHANGE, WAIT
 from .runtime.audio_identity import audio_uuid
 from .runtime.streaming import SAMPLE_RATE
 from .service_session import FourthStreamSession
@@ -43,6 +44,28 @@ logger = logging.getLogger(__name__)
 
 class Transcript(BaseModel):
     src: str
+
+
+class HTTPStreamSession(FourthStreamSession):
+    def _model_reply(self, reply, end_of_audio):
+        original = reply
+        if isinstance(reply, str) and reply != WAIT:
+            prefix = self.protocol.prefix
+            # Check for an action without words, including a WAIT stop token after an empty DIRECT.
+            body = reply.strip().removeprefix(prefix).strip()
+            if self.protocol.speaker_changes:
+                body = body.replace(SPK_CHANGE, "").strip()
+            if body in ("", WAIT):
+                reply = WAIT
+            elif self.protocol.speaker_changes and reply.startswith(prefix) and SPK_CHANGE in reply:
+                # Keep the original words and their spacing; a dangling speaker marker has no text to attach to.
+                opening, *changes = reply.split(SPK_CHANGE)
+                reply = opening + "".join(SPK_CHANGE + part for part in changes if part.strip())
+        # Use the same canonical reply for the HTTP result and the next turn's model history.
+        result = super()._model_reply(reply, end_of_audio)
+        if reply != original:
+            result["reply_normalization"] = "wait" if reply == WAIT else "empty_speaker_span"
+        return result
 
 
 def decode_json_audio(body, sample_limit):
@@ -548,7 +571,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                     trace.reject(exc.status_code, exc.detail, "invalid_packet", detail_message=exc.detail)
             meeting = active.get(key)
             if meeting is None:
-                meeting = active[key] = Meeting(key, FourthStreamSession(backend, options), time.monotonic(),
+                meeting = active[key] = Meeting(key, HTTPStreamSession(backend, options), time.monotonic(),
                                                 archive=trace.archive, packet_period_to_comma=packet_period_to_comma,
                                                 packet_period_threshold_ms=packet_period_threshold_ms,
                                                 packet_period_remove_threshold_ms=packet_period_remove_threshold_ms)
