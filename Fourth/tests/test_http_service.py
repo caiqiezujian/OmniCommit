@@ -273,8 +273,14 @@ def test_cancelled_http_waiter_does_not_discard_audio_or_lock_the_meeting(reques
     asyncio.run(exercise())
 
 
-def test_inference_error_preserves_partial_commits_and_capacity(request_records):
-    with TestClient(app(ReplayBackend(["one", "invalid<tag>"]), max_meetings=1)) as client:
+def test_fatal_error_preserves_partial_commits_and_releases_capacity(request_records):
+    class HostFailure(ReplayBackend):
+        def generate(self, messages, audios):
+            if len(audios) == 2:
+                raise MemoryError("host allocation failed")
+            return super().generate(messages, audios)
+
+    with TestClient(app(HostFailure(["one"]), max_meetings=1)) as client:
         failed = audio(client, "failed", 2 * STEP)
         assert failed.status_code == 500
         diagnostic = client.get(BASE+"failed/result").json()

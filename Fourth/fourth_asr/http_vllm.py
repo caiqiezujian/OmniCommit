@@ -67,7 +67,16 @@ class HttpVLLMWorker(BatchBackend):
             else:
                 future.set_result(reply)
             del pending[output.request_id]
-        # This engine is dedicated to HTTP with one completion per request. Never
-        # wait forever for a final reply the engine has already dropped.
-        if engine.get_num_unfinished_requests() != len(pending):
+        # vLLM 0.11.1 with n=1 tracks exactly our IDs in the output processor.
+        # A vanished request without a final result must wake its own caller.
+        unfinished = engine.get_num_unfinished_requests()
+        if unfinished == len(pending):
+            return
+        processor = getattr(engine, "output_processor", None)
+        live = getattr(processor, "request_states", None)
+        if (unfinished != len(pending) - 1 or not isinstance(live, dict)
+                or len(live) != unfinished or not live.keys() <= pending.keys()):
             raise RuntimeError("vLLM unfinished request count disagrees with pending HTTP replies")
+        request_id, = pending.keys() - live.keys()
+        future, _ = pending.pop(request_id)
+        future.set_exception(RuntimeError(f"vLLM request {request_id} ended without a final reply"))

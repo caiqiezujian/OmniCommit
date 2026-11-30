@@ -210,29 +210,23 @@ def test_text_archive_preserves_packet_boundaries_turns_and_http_results(tmp_pat
     assert recovered == [r.json() for r in (buffered, spoken, ended)]
 
 
-def test_malformed_model_reply_keeps_partial_commit_and_failed_response(tmp_path):
-    replies = [DIRECT + "已经提交", "missing action token"]
+def test_malformed_model_reply_keeps_partial_commit_and_journals_gap(tmp_path):
+    replies = [DIRECT + "已经提交", "missing action token", WAIT]
     with TestClient(make_app(tmp_path, replies)) as client:
-        failed = post_samples(client, np.zeros(2 * STEP, dtype="f4"))
-        rejected = client.post(URL + "/end")
-    assert failed.status_code == 500
-    assert failed.json()["text"] == "已经提交"
-    assert rejected.status_code == 409
+        packet = post_samples(client, np.zeros(2 * STEP, dtype="f4"))
+        assert client.post(URL + "/end").status_code == 200
+    assert packet.status_code == 200 and packet.json() == {"src": "已经提交"}
+    assert packet.headers["X-ASR-Gap-Count"] == "1"
     events = read_archive(tmp_path)
-    finished, = for_request(events, failed, "turn_finished")
-    assert finished["turn_result"] == failed.json()["turns"][0]
-    assert len(for_request(events, failed, "model_call")) == 2
-    assert [row["raw_text"] for row in for_request(events, failed, "model_reply")] == replies
-    turn_error, = for_request(events, failed, "turn_error")
-    assert turn_error["turn"] == 2 and turn_error["error"] == failed.json()["error"]
-    check_response(events, failed)
-    conflict, = for_request(events, rejected, "request_rejected")
-    assert conflict["reason"] == "failed"
-    assert conflict["last_request_id"] == failed.headers["X-Request-ID"]
+    _, missing = for_request(events, packet, "turn_finished")
+    assert missing["turn"] == 2 and missing["turn_result"]["truncation"]["status"] == "gap"
+    assert [row["raw_text"] for row in for_request(events, packet, "model_reply")] == replies[:2]
+    check_response(events, packet)
     readable = read_events(next(tmp_path.rglob("events.jsonl")))
-    returned, = [r for r in readable if r["事件"] == "返回"]
-    assert (returned["HTTP"], returned["已提交正文"], returned["原因"]) == (500, "已经提交", failed.json()["error"])
-    assert "src" not in returned and readable[-1]["前次请求号"] == failed.headers["X-Request-ID"]
+    turn, = [r for r in readable if r["事件"] == "逐轮" and r["轮"] == 2]
+    assert turn["动作"] == "解码缺口" and "ValueError" in turn["缺口原因"]
+    returned, = [r for r in readable if r["事件"] == "返回" and r.get("包") == 1]
+    assert returned["解码缺口轮"] == [2] and returned["src"] == "已经提交"
 
 
 def test_invalid_json_logs_size_and_hash_only(tmp_path):

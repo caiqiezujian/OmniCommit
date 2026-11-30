@@ -299,8 +299,13 @@ class StreamSession:
         if parsed.get("truncation", {}).get("status") == "gap":
             parsed["truncation"]["end_seconds"] = self.heard_seconds
             self._last_gap_end = self.heard_seconds
-            self.history.clear()
-            self.evicted_this_turn = True
+            if parsed["truncation"].get("preserve_history"):
+                if not end_of_audio:
+                    # WAIT is the assistant context placeholder; the public turn remains a gap.
+                    self.history.append(AudioTurn(start, self.heard_seconds, pcm, WAIT))
+            else:
+                self.history.clear()
+                self.evicted_this_turn = True
         elif not end_of_audio:
             self.history.append(AudioTurn(start, self.heard_seconds, pcm, parsed["text"]))
         if not end_of_audio:

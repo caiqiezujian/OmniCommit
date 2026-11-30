@@ -232,7 +232,7 @@ def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
         elif termination == "failure":
             data = base64.b64encode(audio).decode("ascii")
             response = client.post(BASE + "healthy/chunks", json={"data": data})
-            assert response.status_code == 500
+            assert response.status_code == 200 and response.headers["X-ASR-Gap-Count"] == "1"
         if termination != "shutdown":
             assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
     assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
@@ -316,10 +316,10 @@ def test_triggered_meeting_records_audio_for_failed_decode_with_interval(tmp_pat
         post(client, "error", np.tile(audio, 5))
         data = base64.b64encode(audio).decode("ascii")
         response = client.post(BASE + "error/chunks", json={"data": data})
-        assert response.status_code == 500
+        assert response.status_code == 200 and response.headers["X-ASR-Gap-Count"] == "1"
     folder = session_folder(tmp_path, "error")
     _, path = assert_recordings(folder, [11, 12])
-    failure, = events(folder, "轮失败")
+    failure, = [row for row in events(folder, "逐轮") if row["动作"] == "解码缺口"]
     assert (failure["包"], failure["轮"], failure["新增音频_s"]) == (3, 12, [11, 12])
     assert failure["音频文件"] == path.relative_to(folder).as_posix()
     assert failure["音频SHA256"] == hashlib.sha256(audio.tobytes()).hexdigest()

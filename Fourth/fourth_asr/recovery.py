@@ -1,4 +1,5 @@
 """A voiced WAIT streak can trigger a single local decode of already heard audio."""
+import logging
 import time
 import unicodedata
 
@@ -110,16 +111,33 @@ class VoicedWaitRecovery:
 
     def on_gap(self):
         self.reset()
-        if hasattr(self.activity, "reset"):
-            self.activity.reset()
+        try:
+            if hasattr(self.activity, "reset"):
+                self.activity.reset()
+        except Exception as exc:
+            self._disable_activity("reset", exc)
+
+    def _disable_activity(self, operation, exc):
+        self.activity = None
+        self.reset()
+        logging.getLogger(__name__).warning(
+            "Disabled optional WAIT recovery for this session after speech activity %s failed: %s",
+            operation, exc, exc_info=True)
 
     def observe(self, session, result):
+        if self.activity is None:
+            return
         turn = session.history[-1]
         length = round((turn.end - turn.start) * SAMPLE_RATE)
         # The model may have seen padding on a short final chunk. It is never
         # evidence of speech or a reason to extend the recovery audio interval.
         audio = turn.audio[:length]
-        first, count = self.activity.observe(audio)
+        try:
+            first, count = self.activity.observe(audio)
+        except Exception as exc:
+            self._disable_activity("observe", exc)
+            result["recovery_activity_error"] = type(exc).__name__
+            return
         if (self.options.context_policy == "rolling" and result["action"] == "WAIT"
                 and not count and length >= SpeechActivity.frame_samples):
             # Require both low RMS (-60 dBFS) and low peak before using VAD

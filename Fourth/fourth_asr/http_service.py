@@ -32,7 +32,7 @@ from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFA
                                  resolve_remove_threshold)
 from .protocol import SPK_CHANGE, WAIT
 from .runtime.audio_identity import audio_uuid
-from .runtime.streaming import SAMPLE_RATE
+from .runtime.streaming import ContextBudgetError, SAMPLE_RATE
 from .service_session import FourthStreamSession
 
 
@@ -47,6 +47,24 @@ class Transcript(BaseModel):
 
 
 class HTTPStreamSession(FourthStreamSession):
+    def _decode_turn(self, history, pcm, end_of_audio):
+        try:
+            return super()._decode_turn(history, pcm, end_of_audio)
+        except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError) as exc:
+            if not getattr(self.backend, "ready", True):
+                raise
+            # The shared worker is still accepting requests. Consume this input once and
+            # report the missing reply without discarding the rest of its HTTP packet.
+            over_budget = isinstance(exc, ContextBudgetError)
+            gap = {"status": "gap", "reason": "context_budget" if over_budget else "turn_decode_error",
+                   "error_type": type(exc).__name__, "error": str(exc)[:512],
+                   "start_seconds": (max(self.last_text_end, self._last_gap_end, self.verified_commit_seconds)
+                                     if over_budget else self.heard_seconds)}
+            if not over_budget:
+                gap["preserve_history"] = True
+            return None, {"action": None, "text": "", "display_text": "", "segments": [],
+                          "truncation": gap}, history
+
     def _model_reply(self, reply, end_of_audio):
         original = reply
         if isinstance(reply, str) and reply != WAIT:
@@ -610,7 +628,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             trace.note("等待响应已取消", 耗时_ms=trace.elapsed_ms())
             trace.log("response_wait_cancelled", level=logging.WARNING, duration_ms=trace.elapsed_ms())
             raise
-        return respond((code, {"src": body["text"]} if code == 200 else body), trace.request_id)
+        response = respond((code, {"src": body["text"]} if code == 200 else body), trace.request_id)
+        if body.get("gaps"):
+            response.headers["X-ASR-Gap-Count"] = str(len(body["gaps"]))
+        return response
 
     @app.post("/v1/meetings/{meeting_id}/chunks", summary="Transcribe one audio packet",
               response_model=Transcript,

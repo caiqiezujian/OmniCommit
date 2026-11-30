@@ -51,6 +51,54 @@ def make_session(replies, recoveries, **opts):
     return FourthStreamSession(backend, options, activity=Activity()), backend
 
 
+@pytest.mark.parametrize("primary", [DIRECT + "primary", WAIT])
+def test_faulty_speech_activity_cannot_lose_successful_primary_turns(primary, caplog):
+    class BrokenActivity:
+        calls = 0
+
+        def observe(self, audio):
+            self.calls += 1
+            raise RuntimeError("voice detector unavailable")
+
+    detector = BrokenActivity()
+    session, backend = make_session([primary, WAIT, DIRECT + "next"], [])
+    session.recovery.activity = detector
+    first = session.step(block(.5))
+    assert first["text"] == primary
+    assert first["recovery_activity_error"] == "RuntimeError"
+    assert session.step(block(.1))["text"] == WAIT
+    assert session.step(block(.1))["display_text"] == "next"
+    assert detector.calls == 1 and not backend.calls
+    assert [t.reply for t in session.history] == [primary, WAIT, DIRECT + "next"]
+    assert sum("speech activity observe failed" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_gap_reset_failure_disables_only_optional_speech_activity(caplog):
+    class BrokenReset(Activity):
+        resets = 0
+
+        def reset(self):
+            self.resets += 1
+            raise OSError("detector reset failed")
+
+    class FirstTurnTruncated(Backend):
+        def generate(self, messages, audios):
+            if self.history is None:
+                self.history = []
+                raise GenerationTruncated("vLLM", 8, 16, 8, 256)
+            return super().generate(messages, audios)
+
+    backend = FirstTurnTruncated([DIRECT + "still here", WAIT], [])
+    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.8, enable_recovery=True)
+    detector = BrokenReset()
+    session = FourthStreamSession(backend, options, activity=detector)
+    assert session.step(block(.1))["truncation"]["status"] == "gap"
+    assert session.step(block(.4))["display_text"] == "still here"
+    assert session.step(end_of_audio=True)["action"] == "WAIT"
+    assert detector.resets == 1 and session.recovery.activity is None
+    assert sum("speech activity reset failed" in record.getMessage() for record in caplog.records) == 1
+
+
 def test_crossing_recovery_updates_model_history_and_never_duplicates_prefix():
     session, backend = make_session([DIRECT + "こんにちは。", WAIT, WAIT, WAIT, WAIT],
                                     [DIRECT + "こんにちは。Guten Morgen zusammen."])

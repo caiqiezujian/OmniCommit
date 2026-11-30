@@ -103,6 +103,8 @@ def window_change_fields(result):
     truncation = result.get("truncation", {})
     reason = {"recovered": "解码重试后缩短历史", "gap": "解码缺口清空历史"}.get(
         truncation.get("status"), "窗口达到上限")
+    if truncation.get("preserve_history"):
+        reason = "窗口达到上限"
 
     def interval(begin, stop):
         return [round(begin, 7), round(stop, 7)] if begin < stop else None
@@ -122,6 +124,9 @@ def turn_fields(result):
         action = "跳过收尾（缺口已记录）" if result.get("end_reason") == "gap_already_reported" else "解码缺口"
     row = {"轮": result["turn"], "动作": action,
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
+    gap = result.get("truncation", {})
+    if "error_type" in gap:
+        row["缺口原因"] = f"{gap['error_type']}: {gap['error']}"
     if result["event"] == "audio":
         row["新增音频_s"] = [round(result["start_seconds"], 7), round(result["end_seconds"], 7)]
         if result.get("discarded_seconds", 0) > 0:

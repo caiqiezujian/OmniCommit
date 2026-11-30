@@ -1,5 +1,5 @@
 """Cross-meeting batching with the real Fourth prompt/decoder path and a fake engine."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import sys
 import threading
@@ -331,3 +331,43 @@ def test_dropped_final_reply_fails_the_waiter_instead_of_stepping_an_idle_engine
     finally:
         worker.close()
     assert not worker.ready
+
+
+def test_identified_dropped_final_does_not_stop_other_meetings():
+    backend, engine = stepped_backend()
+    engine.output_processor = SimpleNamespace(request_states=engine.requests)
+    started, release = engine.hold(1)
+    step = engine.step
+
+    def lose_one_reply():
+        return [out for out in step() if not out.finished or out.outputs[0].token_ids[0] != 4]
+
+    engine.step = lose_one_reply
+    worker = HttpVLLMWorker(lambda: backend, max_batch_size=2, batch_wait_ms=0)
+
+    def decode(marker):
+        return worker.generate(MESSAGES, [np.array([marker / 32768], dtype=np.float32)])["text"]
+
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        long = callers.submit(decode, 1)
+        try:
+            assert started.wait(3)
+            with pytest.raises(RuntimeError, match="ended without a final reply"):
+                callers.submit(decode, 4).result(timeout=3)
+            assert worker.ready and not long.done()
+            assert callers.submit(decode, 2).result(timeout=3) == DIRECT + "new meeting"
+        finally:
+            release.set()
+            worker.close()
+        assert long.result(timeout=3) == DIRECT + "long reply"
+
+
+@pytest.mark.parametrize("live", [{}, {"untracked": object()}])
+def test_out_of_sync_engine_cannot_be_treated_as_one_failed_meeting(live):
+    _, engine = stepped_backend()
+    engine.requests = live.copy()
+    engine.output_processor = SimpleNamespace(request_states=engine.requests)
+    engine.step = lambda: []
+    pending = {"a": (Future(), None), "b": (Future(), None)}
+    with pytest.raises(RuntimeError, match="unfinished request count"):
+        HttpVLLMWorker._step(engine, pending)
