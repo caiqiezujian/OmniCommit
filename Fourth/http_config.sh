@@ -12,9 +12,10 @@ PACKET_PERIOD_REMOVE_THRESHOLD_MS=100
 # readable writes one events.jsonl per meeting session.
 # detailed also records model inputs, raw replies and diagnostics in trace.jsonl.
 # With --debug-dir, both modes log window cuts and per-turn PCM hashes.
-# Save WAVs in audios/ starting at the 11th consecutive model WAIT, including
-# that turn and all later audio turns in the session (also DIRECT).
 HTTP_EVENT_LOG_MODE=readable
+# With --debug-dir, set true to save WAVs in audios/ from the 11th consecutive
+# model WAIT through the end of that meeting, including later DIRECT turns.
+HTTP_SAVE_WAIT_AUDIO=false
 
 # Relative paths in this configuration start in Fourth/.
 HTTP_ARGS=(

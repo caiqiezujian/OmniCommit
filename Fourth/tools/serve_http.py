@@ -28,6 +28,8 @@ def main(argv=None):
                         help="Directory for per-session meeting logs")
     parser.add_argument("--event-log-mode", choices=("readable", "detailed"), default="readable",
                         help="Write a readable events.jsonl, optionally adding a full model trace in trace.jsonl")
+    parser.add_argument("--save-wait-audio", action="store_true",
+                        help="Save per-turn WAVs under --debug-dir from the 11th consecutive WAIT until meeting end")
     parser.add_argument("--chunk-ms", type=int, default=1000, help="Model audio step in milliseconds (default: 1000)")
     parser.add_argument("--window-seconds", type=float, default=FourthStreamOptions.window_seconds)
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
@@ -114,7 +116,7 @@ def main(argv=None):
                          idle_timeout_seconds=args.idle_timeout_seconds,
                          max_packet_seconds=args.max_packet_seconds, upload_timeout_seconds=args.upload_timeout_seconds,
                          debug_dir=args.debug_dir, debug_model=str(args.model) if args.model is not None else None,
-                         event_log_mode=args.event_log_mode)
+                         event_log_mode=args.event_log_mode, save_wait_audio=args.save_wait_audio)
         uvicorn.run(app, host=args.host, port=args.port, workers=1)
 
 

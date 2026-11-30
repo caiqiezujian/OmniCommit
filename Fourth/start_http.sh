@@ -24,6 +24,11 @@ if (( $# == 0 )); then
   if [[ -v HTTP_EVENT_LOG_MODE ]]; then
     HTTP_ARGS+=(--event-log-mode "$HTTP_EVENT_LOG_MODE")
   fi
+  case "${HTTP_SAVE_WAIT_AUDIO:-false}" in
+    true) HTTP_ARGS+=(--save-wait-audio) ;;
+    false) ;;
+    *) echo 'HTTP_SAVE_WAIT_AUDIO must be true or false' >&2; exit 2 ;;
+  esac
   server=("${PYTHON:-python3}" tools/serve_http.py --model "$ASR_MODEL" "${HTTP_ARGS[@]}")
   if [[ $foreground == true ]]; then
     exec "${server[@]}"

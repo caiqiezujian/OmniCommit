@@ -198,7 +198,9 @@ tail -n 20 -f "$file"
 
 ### 排查连续 WAIT
 
-配置 `--debug-dir` 后，`readable` 和 `detailed` 都按会议场次累计连续的模型 `WAIT`，可以跨 HTTP 包。**第 11 个连续 `WAIT` 是保存的第一轮，包含这一轮的音频。** 此前只写文本日志和逐轮音频摘要。触发前遇到 `DIRECT` 或解码缺口会重新计数。触发后逐轮保存到本场结束，包含恢复出字的 `DIRECT`。计数以包末标点修正前的模型动作为准。
+默认配置 `HTTP_SAVE_WAIT_AUDIO=false` 只写日志，包括逐轮音频哈希和连续 `WAIT` 次数。需要回听时，在 `Fourth/http_config.sh` 中改为 `HTTP_SAVE_WAIT_AUDIO=true` 并重启 HTTP 服务。显式启动时使用 `--save-wait-audio --debug-dir <目录>`。`GET /health` 中的 `save_wait_audio` 显示当前是否已启用音频留档。
+
+启用后，`readable` 和 `detailed` 都从**本场会议连续第 11 个模型 `WAIT`** 开始写 WAV，可跨 HTTP 包累计。触发前遇到 `DIRECT` 或解码缺口会重新计数。触发后逐轮保存到本场结束，包含恢复出字的 `DIRECT`。计数以包末标点修正前的模型动作为准。
 
 例如第 1–70 轮正常出字，第 71–81 轮都是 `WAIT`，第 82 轮恢复 `DIRECT`。本场 `audios/` 里的第一份文件是 `turn-000081.wav`，第二份是 `turn-000082.wav`。按默认 1 秒步长，这两份文件分别对应录音的 80–81 秒和 81–82 秒。
 

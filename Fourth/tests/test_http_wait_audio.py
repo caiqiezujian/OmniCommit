@@ -60,6 +60,27 @@ def assert_recordings(folder, turns):
 
 
 @pytest.mark.parametrize("mode", ["readable", "detailed"])
+def test_default_keeps_journal_without_writing_audio_after_threshold(tmp_path, mode):
+    model = ReplayBackend([WAIT] * 12 + [DIRECT + "继续", WAIT])
+    samples = np.linspace(-.5, .5, RATE, dtype="<f4")
+    with client_for(tmp_path, model, event_log_mode=mode) as client:
+        assert client.get("/health").json()["save_wait_audio"] is False
+        post(client, "no-save", np.tile(samples, 6))
+        post(client, "no-save", np.tile(samples, 6))
+        post(client, "no-save", samples, expected="继续")
+        end(client, "no-save")
+
+    folder = session_folder(tmp_path, "no-save")
+    assert {p.name for p in folder.iterdir()} == ({"events.jsonl", "trace.jsonl"} if mode == "detailed" else {"events.jsonl"})
+    rows = events(folder, "逐轮")
+    assert [row["连续WAIT轮数"] for row in rows[:-1]] == list(range(1, 13))
+    assert rows[-1]["模型正文"] == "继续"
+    expected_hash = hashlib.sha256(samples.tobytes()).hexdigest()
+    assert all(row["音频SHA256"] == expected_hash and "音频文件" not in row for row in rows)
+    assert not events(folder, "开始保存音频")
+
+
+@pytest.mark.parametrize("mode", ["readable", "detailed"])
 def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_path, mode):
     class Capture(ReplayBackend):
         def __init__(self):
@@ -75,7 +96,8 @@ def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_p
     # A non-aligned upload boundary and sub-PCM16 values expose packet-level saves or quantization.
     samples = np.linspace(-.81, .77, 10 * RATE + 13, dtype="<f4")
     samples[::97] = 1e-9
-    with client_for(tmp_path, model, event_log_mode=mode) as client:
+    with client_for(tmp_path, model, event_log_mode=mode, save_wait_audio=True) as client:
+        assert client.get("/health").json()["save_wait_audio"] is True
         post(client, "padded", samples[:3 * RATE + 37])
         post(client, "padded", samples[3 * RATE + 37:])
         folder = session_folder(tmp_path, "padded")
@@ -110,7 +132,7 @@ def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_p
 def test_late_trigger_after_rotation_starts_at_that_turn_and_keeps_future_direct(tmp_path):
     samples = np.repeat(np.arange(1, 76, dtype="<f4") / 80, RATE)
     replies = [DIRECT + "A"] * 61 + [WAIT] * 11 + [DIRECT + "B"] * 3 + [WAIT]
-    with client_for(tmp_path, ReplayBackend(replies)) as client:
+    with client_for(tmp_path, ReplayBackend(replies), save_wait_audio=True) as client:
         for second in range(0, 60, 5):
             post(client, "long", samples[second * RATE:(second + 5) * RATE], expected="A" * 5)
         post(client, "long", samples[60 * RATE:61 * RATE], expected="A")
@@ -142,7 +164,7 @@ def test_late_trigger_after_rotation_starts_at_that_turn_and_keeps_future_direct
 def test_punctuation_edit_cannot_trigger_capture_and_a_trigger_is_sticky(tmp_path):
     replies = [DIRECT + "One"] + [WAIT] * 10 + [DIRECT + "."] + [WAIT] * 11 + [DIRECT + "Two"] + [WAIT] * 12
     five = np.zeros(5 * RATE, dtype="<f4")
-    with client_for(tmp_path, ReplayBackend(replies), packet_period_to_comma=True) as client:
+    with client_for(tmp_path, ReplayBackend(replies), packet_period_to_comma=True, save_wait_audio=True) as client:
         post(client, "reset", five[:RATE], expected="One")
         post(client, "reset", five)
         post(client, "reset", five)
@@ -172,7 +194,7 @@ def test_gap_breaks_ten_waits_and_text_only_eos_cannot_trigger_capture(tmp_path)
             return super().generate(messages, audios)
 
     five = np.zeros(5 * RATE, dtype="<f4")
-    with client_for(tmp_path, GapOnEleventh()) as client:
+    with client_for(tmp_path, GapOnEleventh(), save_wait_audio=True) as client:
         post(client, "gap", five)
         post(client, "gap", five)
         post(client, "gap", five[:RATE])
@@ -192,7 +214,7 @@ def test_only_a_gap_after_trigger_is_saved(tmp_path):
             return super().generate(messages, audios)
 
     five = np.full(5 * RATE, .125, dtype="<f4")
-    with client_for(tmp_path, MarkedGaps()) as client:
+    with client_for(tmp_path, MarkedGaps(), save_wait_audio=True) as client:
         post(client, "gaps", -five[:RATE])
         post(client, "gaps", five)
         post(client, "gaps", five)
@@ -220,7 +242,7 @@ def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
     model = ReplayBackend([WAIT, "invalid model reply"] if termination == "failure" else None)
     options = {"idle_timeout_seconds": .1} if termination == "expire" else {}
     audio = np.ones(RATE, dtype="<f4")
-    with client_for(tmp_path, model, **options) as client:
+    with client_for(tmp_path, model, save_wait_audio=True, **options) as client:
         post(client, "healthy", audio)
         folder = session_folder(tmp_path, "healthy")
         assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
@@ -240,7 +262,7 @@ def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
 
 def test_interleaved_meetings_track_waits_independently(tmp_path):
     five = np.full(5 * RATE, .125, dtype="<f4")
-    with client_for(tmp_path, ReplayBackend()) as client:
+    with client_for(tmp_path, ReplayBackend(), save_wait_audio=True) as client:
         post(client, "first", five)
         post(client, "second", -five)
         post(client, "first", five)
@@ -256,7 +278,7 @@ def test_interleaved_meetings_track_waits_independently(tmp_path):
         end(client, "first")
 
     # A later session reusing a meeting ID starts counting from zero.
-    with client_for(tmp_path, ReplayBackend()) as client:
+    with client_for(tmp_path, ReplayBackend(), save_wait_audio=True) as client:
         post(client, "first", -five)
         end(client, "first")
     other, = [p.parent for p in (tmp_path / "first").glob("*/events.jsonl") if p.parent != first]
@@ -267,7 +289,7 @@ def test_interleaved_meetings_track_waits_independently(tmp_path):
 def test_identical_audio_has_matching_turn_hashes_across_wait_and_direct_meetings(tmp_path):
     replies = [DIRECT + "word"] * 11 + [WAIT] * 13  # Eleven audio WAITs and both EOS replies.
     samples = np.linspace(-.7, .9, 11 * RATE, dtype="<f4")
-    with client_for(tmp_path, ReplayBackend(replies)) as client:
+    with client_for(tmp_path, ReplayBackend(replies), save_wait_audio=True) as client:
         post(client, "direct", samples[:5 * RATE], expected="word" * 5)
         post(client, "direct", samples[5 * RATE:], expected="word" * 6)
         post(client, "wait", samples[:7 * RATE + 41])
@@ -291,7 +313,7 @@ def test_identical_audio_has_matching_turn_hashes_across_wait_and_direct_meeting
 def test_unwritable_audio_directory_preserves_transcription_and_reports_error(tmp_path, caplog):
     replies = [WAIT] * 11 + [DIRECT + "Still here.", WAIT]
     five = np.zeros(5 * RATE, dtype="<f4")
-    with client_for(tmp_path, ReplayBackend(replies)) as client:
+    with client_for(tmp_path, ReplayBackend(replies), save_wait_audio=True) as client:
         post(client, "blocked", five)
         post(client, "blocked", five)
         folder = session_folder(tmp_path, "blocked")
@@ -311,7 +333,7 @@ def test_unwritable_audio_directory_preserves_transcription_and_reports_error(tm
 def test_triggered_meeting_records_audio_for_failed_decode_with_interval(tmp_path):
     model = ReplayBackend([WAIT] * 11 + ["invalid model reply"])
     audio = np.linspace(-.75, .625, RATE, dtype="<f4")
-    with client_for(tmp_path, model) as client:
+    with client_for(tmp_path, model, save_wait_audio=True) as client:
         post(client, "error", np.tile(audio, 6))
         post(client, "error", np.tile(audio, 5))
         data = base64.b64encode(audio).decode("ascii")

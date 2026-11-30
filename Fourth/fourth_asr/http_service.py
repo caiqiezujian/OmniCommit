@@ -256,6 +256,7 @@ class Meeting:
     packet_period_remove_threshold_ms: float = DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS
     consecutive_waits: int = 0
     recording_audio: bool = False
+    save_wait_audio: bool = False
 
     def resume_after_packet_error(self):
         """Discard uncertain context while keeping this meeting's clock, ID and journal."""
@@ -285,6 +286,8 @@ class Meeting:
         self.consecutive_waits = self.consecutive_waits + 1 if model_wait else 0
         if model_wait:
             fields["连续WAIT轮数"] = self.consecutive_waits
+        if not self.save_wait_audio:
+            return fields
         if not self.recording_audio:
             if self.consecutive_waits <= WAIT_AUDIO_THRESHOLD:
                 return fields
@@ -409,6 +412,7 @@ class Meeting:
 def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                idle_timeout_seconds=600, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
+               save_wait_audio=False,
                packet_period_to_comma=False, packet_period_threshold_ms=DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
                packet_period_remove_threshold_ms=None):
     """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
@@ -504,6 +508,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 "batch_wait_ms": getattr(backend, "batch_wait_ms", 0),
                 "batch_stats": backend.stats() if hasattr(backend, "stats") else {},
                 "debug_capture_configured": debug_dir is not None,
+                "save_wait_audio": save_wait_audio and debug_dir is not None,
                 "event_log_mode": event_log_mode if debug_dir is not None else "off",
                 "idle_timeout_seconds": idle_timeout_seconds,
                 "max_packet_seconds": max_packet_seconds, "upload_timeout_seconds": upload_timeout_seconds}
@@ -619,7 +624,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             meeting = active.get(key)
             if meeting is None:
                 meeting = active[key] = Meeting(key, HTTPStreamSession(backend, options), time.monotonic(),
-                                                archive=trace.archive, packet_period_to_comma=packet_period_to_comma,
+                                                archive=trace.archive, save_wait_audio=save_wait_audio,
+                                                packet_period_to_comma=packet_period_to_comma,
                                                 packet_period_threshold_ms=packet_period_threshold_ms,
                                                 packet_period_remove_threshold_ms=packet_period_remove_threshold_ms)
                 if trace.detailed:
