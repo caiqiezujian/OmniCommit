@@ -105,6 +105,7 @@ class StreamSession:
         self.backend = backend
         self.options = options or StreamOptions()
         self.history = []
+        self.current_turn_audio = None
         self.heard_seconds = 0.0
         self.verified_commit_seconds = 0.0
         self.inferred_commit_seconds = 0.0
@@ -174,6 +175,8 @@ class StreamSession:
             return generated, parsed, history
         except GenerationTruncated as first:
             diagnostic = {"status": "gap", "primary": first.as_dict()}
+            if self.options.context_policy == "window":
+                diagnostic["primary_window_start_seconds"] = history[0].start if history else self.heard_seconds
 
         # Change the greedy prompt for at most one retry; retain trailing WAIT
         # audio. A DIRECT is a conversational anchor, not a verified watermark.
@@ -234,6 +237,7 @@ class StreamSession:
         return self.history
 
     def step(self, audio=None, *, end_of_audio=False, final_chunk=False):
+        self.current_turn_audio = None
         self._check_open()
         self.evicted_this_turn = False
         history = self.history
@@ -260,6 +264,8 @@ class StreamSession:
             minimum = self._minimum_input_samples(final_chunk or short_chunk)
             if len(pcm) < minimum:
                 pcm = snapshot_audio(np.pad(pcm, (0, minimum - len(pcm))))
+            # The HTTP journal can recover the actual input even when decode fails or clears history.
+            self.current_turn_audio = pcm
         started = time.perf_counter()
         try:
             if end_of_audio and not history:
@@ -337,6 +343,7 @@ class StreamSession:
     def close(self):
         self.closed = True
         self.history.clear()
+        self.current_turn_audio = None
 
 
 class ReplayBackend:

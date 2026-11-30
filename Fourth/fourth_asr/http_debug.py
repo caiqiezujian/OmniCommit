@@ -51,7 +51,7 @@ class DebugArchive:
                       directory=str(self.directory), meeting_id=self.meeting_id, request_id=request_id,
                       error_type=type(exc).__name__, error=str(exc))
 
-    def write_wait_audio(self, turn, pcm, request_id):
+    def write_turn_audio(self, turn, pcm, request_id):
         relative_path = f"audios/turn-{turn:06d}.wav"
         target = self.directory / relative_path
         temporary = target.with_suffix(".wav.tmp")
@@ -61,11 +61,11 @@ class DebugArchive:
             temporary.replace(target)
             return relative_path
         except (OSError, RuntimeError, ValueError) as exc:
-            self._report(relative_path, exc, request_id)
+            self._report(str(target), exc, request_id)
             try:
                 temporary.unlink(missing_ok=True)
             except OSError as cleanup_error:
-                self._report(relative_path, cleanup_error, request_id)
+                self._report(str(temporary), cleanup_error, request_id)
             return None
 
     def _append(self, filename, record, request_id):
@@ -91,6 +91,29 @@ class DebugArchive:
                        meeting_id=self.meeting_id, request_id=request_id, session_id=self.session_id,
                        event=event, **fields)
             self._append("trace.jsonl", row, request_id)
+
+
+def window_change_fields(result):
+    """Describe the committed change of window; a gap can remove the current turn as well."""
+    discarded = result.get("discarded_seconds", 0)
+    if discarded <= 0:
+        return None
+    head = result["window_start_seconds"]
+    start, end = result["start_seconds"], result["end_seconds"]
+    truncation = result.get("truncation", {})
+    reason = {"recovered": "解码重试后缩短历史", "gap": "解码缺口清空历史"}.get(
+        truncation.get("status"), "窗口达到上限")
+
+    def interval(begin, stop):
+        return [round(begin, 7), round(stop, 7)] if begin < stop else None
+
+    fields = {"轮": result["turn"], "原因": reason,
+              "移出旧历史_s": interval(head - discarded, min(head, start)),
+              "保留旧历史_s": interval(head, start), "本轮音频_s": interval(start, end),
+              "轮后窗口_s": interval(head, end)}
+    if "primary_window_start_seconds" in truncation:
+        fields["首次推理窗口起点_s"] = round(truncation["primary_window_start_seconds"], 7)
+    return fields
 
 
 def turn_fields(result):

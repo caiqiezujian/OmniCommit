@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import create_app
 from fourth_asr.protocol import DIRECT, EOS, WAIT
-from fourth_asr.runtime.streaming import ReplayBackend
+from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
 
 
@@ -55,6 +55,38 @@ def check_response(events, response):
     saved, = for_request(events, response, "response")
     assert saved["status_code"] == response.status_code
     assert saved["body"] == response.json()
+
+
+def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_path):
+    class LengthLimited(ReplayBackend):
+        def generate(self, messages, audios):
+            reply = super().generate(messages, audios)
+            if reply["text"] is None:
+                raise GenerationTruncated("vLLM", 8, 40, 8, 4096)
+            return reply
+
+    # The fourth turn reaches the limit and then retries with an even shorter window.
+    replies = [DIRECT + "A", DIRECT + "B", WAIT, None, DIRECT + "C", None, None] + [WAIT] * 5
+    options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, window_seconds=3, discard_seconds=1)
+    api = create_app(lambda: LengthLimited(replies), options, debug_dir=tmp_path)
+    with TestClient(api) as client:
+        for _ in range(9):
+            assert post_samples(client, np.zeros(16000, dtype="f4")).status_code == 200
+        assert client.post(URL + "/end").status_code == 200
+    rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    changes = []
+    for i, row in enumerate(rows):
+        if row["事件"] == "窗口裁剪":
+            changes.append(row)
+            assert rows[i + 1]["轮"] == row["轮"] and rows[i + 1]["事件"] == "逐轮"
+
+    assert [(r["轮"], r["原因"], r["移出旧历史_s"], r["保留旧历史_s"],
+             r["本轮音频_s"], r["轮后窗口_s"]) for r in changes] == [
+        (4, "解码重试后缩短历史", [0, 2], [2, 3], [3, 4], [2, 4]),
+        (5, "解码缺口清空历史", [2, 4], None, [4, 5], None),
+        (9, "窗口达到上限", [5, 6], [6, 8], [8, 9], [6, 9]),
+    ]
+    assert changes[0]["首次推理窗口起点_s"] == 1 and changes[1]["首次推理窗口起点_s"] == 2
 
 
 def test_text_archive_preserves_packet_boundaries_turns_and_http_results(tmp_path):

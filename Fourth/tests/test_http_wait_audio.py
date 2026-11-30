@@ -1,9 +1,10 @@
-"""Check which model-input WAVs a long WAIT streak leaves in the meeting journal."""
+"""Check HTTP audio capture from the eleventh consecutive model WAIT onward."""
 import base64
 import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -53,12 +54,13 @@ def events(folder, kind):
 
 def assert_recordings(folder, turns):
     expected = [folder / "audios" / f"turn-{turn:06d}.wav" for turn in turns]
+    assert not (folder / ".audios-pending").exists()
     assert sorted(folder.rglob("*.wav")) == expected
     return expected
 
 
 @pytest.mark.parametrize("mode", ["readable", "detailed"])
-def test_eleventh_wait_backfills_exact_model_audio_including_padded_tail(tmp_path, mode):
+def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_path, mode):
     class Capture(ReplayBackend):
         def __init__(self):
             super().__init__()
@@ -79,68 +81,87 @@ def test_eleventh_wait_backfills_exact_model_audio_including_padded_tail(tmp_pat
         folder = session_folder(tmp_path, "padded")
         assert len(model.blocks) == 10
         assert_recordings(folder, [])
+        assert {p.name for p in folder.iterdir()} == ({"events.jsonl", "trace.jsonl"} if mode == "detailed" else {"events.jsonl"})
         end(client, "padded")
 
-    paths = assert_recordings(folder, range(1, 12))
-    assert len(model.blocks) == len(paths)
+    path, = assert_recordings(folder, [11])
+    assert len(model.blocks) == 11
     tail = model.blocks[-1]
     assert len(tail) > 13
     np.testing.assert_array_equal(tail[:13], samples[-13:])
     assert not np.any(tail[13:])
     rows = events(folder, "逐轮")
     assert [row["连续WAIT轮数"] for row in rows] == list(range(1, 12))
-    assert rows[-1]["回存前序WAIT轮数"] == 10
-    assert rows[-1]["音频文件"] == paths[-1].relative_to(folder).as_posix()
+    trigger, = events(folder, "开始保存音频")
+    assert (trigger["触发轮"], trigger["连续WAIT轮数"]) == (11, 11)
+    assert all("音频文件" not in row for row in rows[:-1])
+    row = rows[-1]
+    assert row["音频文件"] == path.relative_to(folder).as_posix()
+    assert (row["操作"], row["动作"], row["模型正文"]) == ("结束", "WAIT", "")
+    assert row["新增音频_s"] == pytest.approx([10., 10. + 13 / RATE])
     eos, = events(folder, "收尾轮")
     assert "音频文件" not in eos and "音频SHA256" not in eos
-    for path, block, row in zip(paths, model.blocks, rows):
-        assert row["音频SHA256"] == hashlib.sha256(block.astype("<f4", copy=False).tobytes()).hexdigest()
-        with sf.SoundFile(path) as wav:
-            assert (wav.format, wav.subtype, wav.samplerate, wav.channels) == ("WAV", "FLOAT", RATE, 1)
-            np.testing.assert_array_equal(wav.read(dtype="float32"), block)
+    assert row["音频SHA256"] == hashlib.sha256(tail.astype("<f4", copy=False).tobytes()).hexdigest()
+    with sf.SoundFile(path) as wav:
+        assert (wav.format, wav.subtype, wav.samplerate, wav.channels) == ("WAV", "FLOAT", RATE, 1)
+        np.testing.assert_array_equal(wav.read(dtype="float32"), tail)
 
 
-def test_capture_continues_across_sixty_second_window_rotation(tmp_path):
-    # Give every second a distinct value, including both sides of the context rollover.
-    samples = np.repeat(np.arange(1, 63, dtype="<f4") / 64, RATE)
-    with client_for(tmp_path, ReplayBackend()) as client:
-        for start in range(0, len(samples), 5 * RATE):
-            post(client, "long", samples[start:start + 5 * RATE])
-            if start == 5 * RATE:
-                assert_recordings(session_folder(tmp_path, "long"), [])
-        turns = client.get(BASE + "long/result").json()["turns"]
-        assert [(turn["turn"], turn["discarded_seconds"]) for turn in turns] == [(61, 50), (62, 0)]
+def test_late_trigger_after_rotation_starts_at_that_turn_and_keeps_future_direct(tmp_path):
+    samples = np.repeat(np.arange(1, 76, dtype="<f4") / 80, RATE)
+    replies = [DIRECT + "A"] * 61 + [WAIT] * 11 + [DIRECT + "B"] * 3 + [WAIT]
+    with client_for(tmp_path, ReplayBackend(replies)) as client:
+        for second in range(0, 60, 5):
+            post(client, "long", samples[second * RATE:(second + 5) * RATE], expected="A" * 5)
+        post(client, "long", samples[60 * RATE:61 * RATE], expected="A")
+        post(client, "long", samples[61 * RATE:66 * RATE])
+        post(client, "long", samples[66 * RATE:71 * RATE])
         folder = session_folder(tmp_path, "long")
-        paths = assert_recordings(folder, range(1, 63))
+        assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
+        post(client, "long", samples[71 * RATE:72 * RATE])
+        assert_recordings(folder, [72])
+        post(client, "long", samples[72 * RATE:], expected="BBB")
         end(client, "long")
-        assert_recordings(folder, range(1, 63))
+        paths = assert_recordings(folder, range(72, 76))
 
-    rotated, last = events(folder, "逐轮")[-2:]
-    assert (rotated["轮"], rotated["连续WAIT轮数"], rotated["本轮移出窗口_s"], rotated["窗口起点_s"]) == (61, 61, 50, 50)
-    assert last["连续WAIT轮数"] == 62
-    for i, path in enumerate(paths):
+    trigger, = events(folder, "开始保存音频")
+    assert (trigger["触发轮"], trigger["连续WAIT轮数"]) == (72, 11)
+    rows = events(folder, "逐轮")
+    assert (rows[60]["本轮移出窗口_s"], rows[60]["窗口起点_s"]) == (50, 50)
+    assert all("音频文件" not in row for row in rows[:71])
+    assert [r["音频文件"] for r in rows[71:]] == [p.relative_to(folder).as_posix() for p in paths]
+    assert [(r["包"], r["动作"], r["模型正文"]) for r in rows[71:]] == [(16, "WAIT", "")] + [(17, "DIRECT", "B")] * 3
+    for i, path in enumerate(paths, start=71):
         block, rate = sf.read(path, dtype="float32")
         assert rate == RATE
         np.testing.assert_array_equal(block, samples[i * RATE:(i + 1) * RATE])
+        assert rows[i]["轮"] == i + 1 and rows[i]["新增音频_s"] == [i, i + 1]
+        assert rows[i]["音频SHA256"] == hashlib.sha256(block.astype("<f4", copy=False).tobytes()).hexdigest()
 
 
-def test_direct_resets_capture_even_when_punctuation_edit_returns_wait(tmp_path):
-    replies = [WAIT] * 11 + [DIRECT + "One", DIRECT + "."] + [WAIT] * 11 + [WAIT]
+def test_punctuation_edit_cannot_trigger_capture_and_a_trigger_is_sticky(tmp_path):
+    replies = [DIRECT + "One"] + [WAIT] * 10 + [DIRECT + "."] + [WAIT] * 11 + [DIRECT + "Two"] + [WAIT] * 12
     five = np.zeros(5 * RATE, dtype="<f4")
     with client_for(tmp_path, ReplayBackend(replies), packet_period_to_comma=True) as client:
+        post(client, "reset", five[:RATE], expected="One")
         post(client, "reset", five)
         post(client, "reset", five)
-        post(client, "reset", five[:2 * RATE], expected="One")
         folder = session_folder(tmp_path, "reset")
-        assert_recordings(folder, range(1, 12))
         post(client, "reset", five[:RATE], tail_silence=.03)
         assert client.get(BASE + "reset/result").json()["turns"][0]["action"] == "WAIT"
+        assert not (folder / "audios").exists()
         post(client, "reset", five)
         post(client, "reset", five)
-        assert_recordings(folder, range(1, 12))
+        assert not (folder / "audios").exists()
+        post(client, "reset", five[:2 * RATE], expected=" Two")
+        assert_recordings(folder, range(23, 25))
+        post(client, "reset", five)
+        post(client, "reset", five)
         post(client, "reset", five[:RATE])
         end(client, "reset")
-        assert_recordings(folder, [*range(1, 12), *range(14, 25)])
+        assert_recordings(folder, range(23, 36))
+    trigger, = events(folder, "开始保存音频")
+    assert trigger["触发轮"] == 23
 
 
 def test_gap_breaks_ten_waits_and_text_only_eos_cannot_trigger_capture(tmp_path):
@@ -160,7 +181,61 @@ def test_gap_breaks_ten_waits_and_text_only_eos_cannot_trigger_capture(tmp_path)
         post(client, "gap", five)
         post(client, "gap", five)
         end(client, "gap")
-        assert_recordings(session_folder(tmp_path, "gap"), [])
+        assert {p.name for p in session_folder(tmp_path, "gap").iterdir()} == {"events.jsonl"}
+
+
+def test_only_a_gap_after_trigger_is_saved(tmp_path):
+    class MarkedGaps(ReplayBackend):
+        def generate(self, messages, audios):
+            if messages[-1]["content"] == "<audio>" and audios[-1][0] < 0:
+                raise GenerationTruncated("vLLM", 8, 60, 8, 4096)
+            return super().generate(messages, audios)
+
+    five = np.full(5 * RATE, .125, dtype="<f4")
+    with client_for(tmp_path, MarkedGaps()) as client:
+        post(client, "gaps", -five[:RATE])
+        post(client, "gaps", five)
+        post(client, "gaps", five)
+        post(client, "gaps", five[:RATE])
+        folder = session_folder(tmp_path, "gaps")
+        post(client, "gaps", -five[:7])
+        end(client, "gaps")
+
+    paths = assert_recordings(folder, [12, 13])
+    partial, rate = sf.read(paths[-1], dtype="float32")
+    assert rate == RATE and len(partial) == RATE // 2
+    np.testing.assert_array_equal(partial[:7], -five[:7])
+    assert not partial[7:].any()
+    gap_turns = [row for row in events(folder, "逐轮") if row["动作"] == "解码缺口"]
+    assert [row["轮"] for row in gap_turns] == [1, 13]
+    assert "音频文件" not in gap_turns[0]
+    last = gap_turns[-1]
+    assert (last["音频文件"], last["模型正文"], last["操作"]) == ("audios/turn-000013.wav", "", "结束")
+    assert last["新增音频_s"] == pytest.approx([12., 12. + 7 / RATE])
+    assert last["音频SHA256"] == hashlib.sha256(partial.astype("<f4", copy=False).tobytes()).hexdigest()
+
+
+@pytest.mark.parametrize("termination", ["end", "expire", "shutdown", "failure"])
+def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
+    model = ReplayBackend([WAIT, "invalid model reply"] if termination == "failure" else None)
+    options = {"idle_timeout_seconds": .1} if termination == "expire" else {}
+    audio = np.ones(RATE, dtype="<f4")
+    with client_for(tmp_path, model, **options) as client:
+        post(client, "healthy", audio)
+        folder = session_folder(tmp_path, "healthy")
+        assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
+        if termination == "end":
+            end(client, "healthy")
+        elif termination == "expire":
+            time.sleep(.15)
+            assert client.get(BASE + "healthy/result").status_code == 410
+        elif termination == "failure":
+            data = base64.b64encode(audio).decode("ascii")
+            response = client.post(BASE + "healthy/chunks", json={"data": data})
+            assert response.status_code == 500
+        if termination != "shutdown":
+            assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
+    assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
 
 
 def test_interleaved_meetings_track_waits_independently(tmp_path):
@@ -175,7 +250,7 @@ def test_interleaved_meetings_track_waits_independently(tmp_path):
         assert_recordings(first, [])
         assert_recordings(second, [])
         post(client, "first", five[:RATE])
-        assert_recordings(first, range(1, 12))
+        assert_recordings(first, [11])
         end(client, "second")
         assert_recordings(second, [])
         end(client, "first")
@@ -186,7 +261,7 @@ def test_interleaved_meetings_track_waits_independently(tmp_path):
         end(client, "first")
     other, = [p.parent for p in (tmp_path / "first").glob("*/events.jsonl") if p.parent != first]
     assert_recordings(other, [])
-    assert_recordings(first, range(1, 12))
+    assert_recordings(first, [11])
 
 
 def test_identical_audio_has_matching_turn_hashes_across_wait_and_direct_meetings(tmp_path):
@@ -210,7 +285,7 @@ def test_identical_audio_has_matching_turn_hashes_across_wait_and_direct_meeting
         assert [row[field] for row in direct_turns] == [row[field] for row in wait_turns]
     assert len({row["音频SHA256"] for row in direct_turns}) == 11
     assert_recordings(direct, [])
-    assert_recordings(wait, range(1, 12))
+    assert_recordings(wait, [11])
 
 
 def test_unwritable_audio_directory_preserves_transcription_and_reports_error(tmp_path, caplog):
@@ -225,9 +300,29 @@ def test_unwritable_audio_directory_preserves_transcription_and_reports_error(tm
         end(client, "blocked")
 
     eleventh = events(folder, "逐轮")[10]
-    assert eleventh["回存前序WAIT轮数"] == 0 and "音频文件" not in eleventh
+    assert eleventh["连续WAIT轮数"] == 11 and "音频文件" not in eleventh
     assert (folder / "audios").read_text(encoding="utf-8") == "occupied"
     assert_recordings(folder, [])
     errors = [json.loads(record.getMessage()) for record in caplog.records
               if record.name == "fourth_asr.http_requests"]
     assert any(error["event"] == "debug_archive_error" and error["meeting_id"] == "blocked" for error in errors)
+
+
+def test_triggered_meeting_records_audio_for_failed_decode_with_interval(tmp_path):
+    model = ReplayBackend([WAIT] * 11 + ["invalid model reply"])
+    audio = np.linspace(-.75, .625, RATE, dtype="<f4")
+    with client_for(tmp_path, model) as client:
+        post(client, "error", np.tile(audio, 6))
+        post(client, "error", np.tile(audio, 5))
+        data = base64.b64encode(audio).decode("ascii")
+        response = client.post(BASE + "error/chunks", json={"data": data})
+        assert response.status_code == 500
+    folder = session_folder(tmp_path, "error")
+    _, path = assert_recordings(folder, [11, 12])
+    failure, = events(folder, "轮失败")
+    assert (failure["包"], failure["轮"], failure["新增音频_s"]) == (3, 12, [11, 12])
+    assert failure["音频文件"] == path.relative_to(folder).as_posix()
+    assert failure["音频SHA256"] == hashlib.sha256(audio.tobytes()).hexdigest()
+    samples, rate = sf.read(path, dtype="float32")
+    assert rate == RATE
+    np.testing.assert_array_equal(samples, audio)

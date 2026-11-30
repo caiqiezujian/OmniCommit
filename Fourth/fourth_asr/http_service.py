@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from starlette.requests import ClientDisconnect
 
 from .debug_backend import DebugBackend
-from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields
+from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
 from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
                                  resolve_remove_threshold)
@@ -211,37 +211,26 @@ class Meeting:
     packet_period_threshold_ms: float = DEFAULT_PACKET_PERIOD_THRESHOLD_MS
     packet_period_remove_threshold_ms: float = DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS
     consecutive_waits: int = 0
-    pending_wait_audio: list = field(default_factory=list, repr=False)
+    recording_audio: bool = False
 
-    def record_turn_audio(self, trace, result):
-        fields = {}
-        model_audio = (result["event"] == "audio" and result["action"] in ("DIRECT", "WAIT")
-                       and result.get("silence_gate", {}).get("decision") != "skip")
-        if model_audio:
-            # This immutable snapshot includes any padding used by the backend on a short final turn.
-            pcm = self.session.history[-1].audio
-            fields["音频SHA256"] = audio_uuid(pcm).removeprefix("omnicommit-16k-")
-        if not model_audio or result["action"] != "WAIT":
-            self.consecutive_waits = 0
-            self.pending_wait_audio.clear()
-            return fields
-
-        self.consecutive_waits += 1
-        fields["连续WAIT轮数"] = self.consecutive_waits
-        turn = result["turn"]
-        if self.consecutive_waits <= WAIT_AUDIO_THRESHOLD:
-            self.pending_wait_audio.append((turn, pcm, trace.request_id))
-            return fields
-        if self.pending_wait_audio:
-            saved = 0
-            for prior_turn, prior_pcm, request_id in self.pending_wait_audio:
-                if trace.archive.write_wait_audio(prior_turn, prior_pcm, request_id):
-                    saved += 1
-            self.pending_wait_audio.clear()
-            fields["回存前序WAIT轮数"] = saved
-        path = trace.archive.write_wait_audio(turn, pcm, trace.request_id)
+    def record_turn_audio(self, trace, turn, *, model_wait):
+        pcm = self.session.current_turn_audio
+        if pcm is None:  # EOS and failures before a valid audio input was prepared.
+            return {}
+        fields = {"音频SHA256": audio_uuid(pcm).removeprefix("omnicommit-16k-")}
+        self.consecutive_waits = self.consecutive_waits + 1 if model_wait else 0
+        if model_wait:
+            fields["连续WAIT轮数"] = self.consecutive_waits
+        if not self.recording_audio:
+            if self.consecutive_waits <= WAIT_AUDIO_THRESHOLD:
+                return fields
+            self.recording_audio = True
+            trace.note("开始保存音频", 触发轮=turn, 连续WAIT轮数=self.consecutive_waits)
+        path = trace.archive.write_turn_audio(turn, pcm, trace.request_id)
         if path:
             fields["音频文件"] = path
+        else:
+            fields["音频留档异常"] = "该轮 WAV 尚不可用，详情见请求日志的 debug_archive_error"
         return fields
 
     def step(self, trace, audio=None, *, final_chunk=False, end_of_audio=False):
@@ -249,6 +238,7 @@ class Meeting:
         if trace.archive is None:
             return session.step(audio, final_chunk=final_chunk, end_of_audio=end_of_audio)
         turn = session.turn_count + 1
+        start_seconds = session.heard_seconds
         backend = session.backend
         if trace.detailed:
             start = round(session.heard_seconds * SAMPLE_RATE)
@@ -259,14 +249,24 @@ class Meeting:
         try:
             result = session.step(audio, final_chunk=final_chunk, end_of_audio=end_of_audio)
         except Exception as exc:
-            trace.note("轮失败", 轮=turn, 原因=str(exc))
+            fields = self.record_turn_audio(trace, turn, model_wait=False)
+            if audio is not None:
+                fields["新增音频_s"] = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
+            trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=str(exc), **fields)
             trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc))
             raise
         finally:
             if trace.detailed:
                 session.backend = backend
-        trace.note("收尾轮" if end_of_audio else "逐轮", include_id=False,
-                   **turn_fields(result), **self.record_turn_audio(trace, result))
+        change = window_change_fields(result)
+        if change:
+            trace.note("窗口裁剪", include_id=False, **change)
+        model_wait = result["action"] == "WAIT" and result.get("silence_gate", {}).get("decision") != "skip"
+        row = turn_fields(result)
+        row.update(self.record_turn_audio(trace, turn, model_wait=model_wait))
+        if "音频文件" in row:
+            row["模型正文"] = result["display_text"]
+        trace.note("收尾轮" if end_of_audio else "逐轮", include_id=False, **row)
         trace.debug("turn_finished", turn=turn, turn_result=result)
         return result
 

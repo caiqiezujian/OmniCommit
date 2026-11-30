@@ -329,7 +329,9 @@ def test_gap_only_response_and_following_end_do_not_claim_model_wait(tmp_path):
         assert end["status"] == "ended" and end["action"] is None and end["gaps"] == []
         log, = tmp_path.rglob("events.jsonl")
         rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        assert rows[1]["动作"] == "解码缺口" and rows[2]["解码缺口轮"] == [1]
+        turn, = (r for r in rows if r["事件"] == "逐轮")
+        response, = (r for r in rows if r["事件"] == "返回" and r.get("包") == 1)
+        assert turn["动作"] == "解码缺口" and response["解码缺口轮"] == [1]
         assert rows[-2]["动作"] == "跳过收尾（缺口已记录）"
 
 
