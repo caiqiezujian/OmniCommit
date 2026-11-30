@@ -34,13 +34,9 @@ def main(argv=None):
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
-                        help="After sustained voiced WAITs, prefill DIRECT on the next audio turn's only decode")
+                        help="After consecutive WAITs, prefill DIRECT on the next audio turn's only decode")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
                         help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
-    parser.add_argument("--recovery-voiced-seconds", type=float, default=FourthStreamOptions.recovery_voiced_seconds,
-                        help="Minimum detected speech in the pending WAIT audio")
-    parser.add_argument("--recovery-window-seconds", type=float, default=FourthStreamOptions.recovery_window_seconds,
-                        help="Maximum duration of pending audio to group, including the new turn")
     parser.add_argument("--packet-period-to-comma", action=argparse.BooleanOptionalAction, default=False,
                         help="Edit the last committed sentence period once per measured HTTP packet (default off)")
     parser.add_argument("--packet-period-threshold-ms", type=float, default=DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
@@ -92,9 +88,6 @@ def main(argv=None):
             args.protocol = "speaker"
         args.enable_recovery = args.protocol in ("speaker", "explicit") and args.recovery
         options = runtime_options(args, FourthStreamOptions)
-        if args.enable_recovery:
-            from fourth_asr.recovery import check_recovery_dependencies
-            check_recovery_dependencies()
     except (ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
 

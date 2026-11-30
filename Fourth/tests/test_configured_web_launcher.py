@@ -75,6 +75,18 @@ def test_requested_missing_vad_reports_editable_setting(launch):
     assert "Fourth/web_config.sh" in proc.stderr
 
 
+def test_recovery_config_can_disable_or_change_wait_threshold(launch):
+    recipe, run = launch
+    config = recipe / "web_config.sh"
+    config.write_bytes(config.read_bytes().replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
+                       .replace(b"RECOVERY_WAIT_TURNS=5", b"RECOVERY_WAIT_TURNS=3"))
+    proc = run()
+    assert proc.returncode == 0, proc.stderr
+    _, args = json.loads(proc.stdout)
+    assert "--no-recovery" in args and "--recovery" not in args
+    assert args[args.index("--recovery-wait-turns") + 1] == "3"
+
+
 def test_explicit_launch_bypasses_config_and_preserves_gpu(launch):
     _, run = launch
     proc = run(["my model", "--port", "8001"])

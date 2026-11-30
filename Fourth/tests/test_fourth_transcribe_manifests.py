@@ -390,10 +390,6 @@ def test_cli_with_silero_off_submits_each_chunk_without_forced_decode(tmp_path, 
     monkeypatch.setattr(runner, "LANGUAGES", ["de"])
     monkeypatch.setattr("fourth_asr.web_eval_settings.build_backend", lambda args: Model())
     monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel", lambda *a, **kw: pytest.fail("Silero loaded"))
-    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies",
-                        lambda: pytest.fail("Recovery dependencies were requested"))
-    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity",
-                        lambda: pytest.fail("Recovery speech detector was created"))
     assert runner.main(["--web-config", str(config), "--root", str(tmp_path), "--field", FIELD]) == 0
     assert primary == [False, True, True, True]
     assert read_rows(manifest)[0][FIELD] == "Tail."

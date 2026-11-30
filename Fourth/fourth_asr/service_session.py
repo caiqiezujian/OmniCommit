@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-import math
 import time
 
 import numpy as np
@@ -11,7 +10,7 @@ import numpy as np
 from .runtime.streaming import GenerationTruncated, SAMPLE_RATE, StreamOptions, StreamSession
 from .packet_punctuation import DEFAULT_PACKET_PERIOD_THRESHOLD_MS, edit_packet_period, join_after_packet_period
 from .protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
-from .recovery import VoicedWaitRecovery, novel_continuation
+from .recovery import WaitRecovery, novel_continuation
 
 
 # Fourth disallows literal angle brackets in transcript text. Keep a speaker
@@ -28,6 +27,7 @@ class FourthStreamOptions(StreamOptions):
     protocol: str = "speaker"
     enable_recovery: bool = False
     recovery_wait_turns: int = 5
+    # Accepted for compatibility with older launchers and manifest settings.
     recovery_voiced_seconds: float = 2.4
     recovery_overlap_seconds: float = .8
     recovery_window_seconds: float = 6.4
@@ -37,14 +37,6 @@ class FourthStreamOptions(StreamOptions):
         get_protocol(self.protocol)
         if type(self.recovery_wait_turns) is not int or self.recovery_wait_turns < 1:
             raise ValueError("recovery_wait_turns must be a positive integer")
-        for name in ("recovery_voiced_seconds", "recovery_overlap_seconds", "recovery_window_seconds"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be nonnegative and finite")
-        if round(self.recovery_voiced_seconds * 16000) < 1:
-            raise ValueError("recovery_voiced_seconds must be positive")
-        if self.recovery_voiced_seconds > self.recovery_window_seconds + 1e-8:
-            raise ValueError("recovery_window_seconds must cover the voiced threshold")
 
 
 class FourthStreamSession(StreamSession):
@@ -54,13 +46,11 @@ class FourthStreamSession(StreamSession):
         self.recovery = None
         self._text_tail = ""
         self.join_words_after_period = False
-        self.quiet_waits = set()
-        self.quiet_evicted_seconds = 0.
         self.silence_detector = silence_detector
         self.allow_silence_tail = False
         self.last_gated_turn = None
         if self.protocol.prefix and self.options.enable_recovery:
-            self.recovery = VoicedWaitRecovery(self.options, activity)
+            self.recovery = WaitRecovery(self.options)
 
     def _context_system_prompt(self):
         return self.protocol.system_prompt(self.options.number_format)
@@ -117,7 +107,7 @@ class FourthStreamSession(StreamSession):
 
     def _decode_live_audio(self, history, pcm, source_samples):
         end = self.heard_seconds + source_samples / SAMPLE_RATE
-        start = (self.recovery.select_start(history, end, verified_through=self.verified_commit_seconds)
+        start = (self.recovery.select_start(history, verified_through=self.verified_commit_seconds)
                  if self.recovery else None)
         if start is None:
             return self._decode_turn(history, pcm, False)
@@ -125,7 +115,8 @@ class FourthStreamSession(StreamSession):
         # All audio slots stay in chronological order, with stable original waveforms.
         # Only the assistant WAIT messages in the selected suffix disappear.
         messages, audios = self._context(history, pcm, omit_wait_from=start)
-        stats = {"mode": "inline", "start_seconds": history[start].start, "end_seconds": end,
+        stats = {"mode": "inline", "wait_threshold": self.options.recovery_wait_turns,
+                 "start_seconds": history[start].start, "end_seconds": end,
                  "start_turn": self.turn_count - (len(history) - start) + 1, "end_turn": self.turn_count + 1}
         generated = None
         try:
@@ -165,7 +156,6 @@ class FourthStreamSession(StreamSession):
         return super()._decode_turn(history, pcm, end_of_audio)
 
     def step(self, audio=None, *, end_of_audio=False, final_chunk=False):
-        self.quiet_evicted_seconds = 0.
         result = super().step(audio, end_of_audio=end_of_audio, final_chunk=final_chunk)
         gate = result.get("silence_gate")
         skipped = gate is not None and gate["decision"] == "skip"
@@ -177,14 +167,13 @@ class FourthStreamSession(StreamSession):
             result["generation_seconds"] = elapsed
             result["realtime_factor"] = None if end_of_audio else elapsed / (result["end_seconds"] - result["start_seconds"])
         if result.get("truncation", {}).get("status") == "gap":
-            self.quiet_waits.clear()
             self._text_tail = ""
             self.join_words_after_period = False
             if self.recovery is not None:
-                self.recovery.on_gap()
+                self.recovery.reset()
         elif skipped:
             if self.recovery is not None and self.last_gated_turn is None:
-                self.recovery.on_gap()  # Separate voiced WAIT streaks across a pause.
+                self.recovery.reset()  # A skipped decode is not a model WAIT.
         elif self.recovery is not None and not end_of_audio:
             self.recovery.observe(self, result)
         self.last_gated_turn = self.history[-1] if skipped else None
@@ -200,8 +189,6 @@ class FourthStreamSession(StreamSession):
             # the same bounded text with ordinary word separators.
             self._text_tail = (self._text_tail + marked.replace(SPK_CHANGE, _SPEAKER_BOUNDARY))[-2048:]
             self.last_text_end = result["end_seconds"]
-        if self.quiet_evicted_seconds:
-            result["vad_quiet_evicted_seconds"] = self.quiet_evicted_seconds
         return result
 
     def _rewrite_turn(self, result, marked):
@@ -255,29 +242,19 @@ class FourthStreamSession(StreamSession):
         super()._trim()
         if self.options.context_policy != "rolling":
             return
-        # Digital silence is exact. For low-background VAD silence, also guard
-        # the recent boundary and all audio after the first pending voiced WAIT.
+        # Only digital silence can be safely dropped by this rolling heuristic.
         commit = max(self.verified_commit_seconds, self.inferred_commit_seconds)
         pending = self._pending_seconds(commit)
         retained = sum(t.end - t.start for t in self.history)
         keep = []
-        quiet_cutoff = self.heard_seconds - self.options.recovery_overlap_seconds
-        if self.recovery and self.recovery.first_voice is not None:
-            quiet_cutoff = min(quiet_cutoff, self.recovery.first_voice - self.options.recovery_overlap_seconds)
         for turn in self.history:
             step = self.options.chunk_seconds
             over_budget = (retained + step > self.options.max_context_seconds + 1e-8 or
                            pending + step > self.options.max_pending_seconds + 1e-8)
             old = turn.end <= self.heard_seconds - self.options.recent_seconds
-            quiet = turn.start in self.quiet_waits and turn.end <= quiet_cutoff
-            if (old or over_budget) and turn.reply == WAIT and (quiet or not np.any(turn.audio)):
-                if quiet and np.any(turn.audio):
-                    self.quiet_evicted_seconds += turn.end - turn.start
-                    self.heuristic_eviction = self.evicted_this_turn = True
+            if (old or over_budget) and turn.reply == WAIT and not np.any(turn.audio):
                 retained -= turn.end - turn.start
                 pending -= max(0., turn.end - max(commit, turn.start))
             else:
                 keep.append(turn)
         self.history[:] = keep
-        if self.quiet_waits:
-            self.quiet_waits.intersection_update(t.start for t in keep)

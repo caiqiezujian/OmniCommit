@@ -19,10 +19,6 @@ def test_retry_and_next_turn_forced_decode_preserve_backend_inputs():
     def record(event, **fields):
         records.append(json.loads(json.dumps(dict(event=event, **fields))))
 
-    class AllVoiced:
-        def observe(self, audio):
-            return 0, len(audio)
-
     class Engine:
         backend_name = "test"
         replies = iter([DIRECT + "One.", GenerationTruncated("test", 8, 12, 8, 20), WAIT])
@@ -36,10 +32,10 @@ def test_retry_and_next_turn_forced_decode_preserve_backend_inputs():
         def generate_with_prefix(self, messages, audios, prefix):
             return prefix + " Two."
 
-    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.5, enable_recovery=True, recovery_voiced_seconds=.5,
-                                 recovery_overlap_seconds=0, recovery_wait_turns=1)
+    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.5, enable_recovery=True,
+                                 recovery_wait_turns=1)
     engine = Engine()
-    session = FourthStreamSession(engine, options, activity=AllVoiced())
+    session = FourthStreamSession(engine, options)
     pcm = np.full(8000, .1, dtype=np.float32)
     session.step(pcm)
     session.backend = DebugBackend(engine, record)

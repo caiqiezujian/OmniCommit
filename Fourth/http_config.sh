@@ -2,6 +2,10 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
+# Force DIRECT on the next audio turn after this many consecutive model WAITs.
+RECOVERY_ENABLED=true
+RECOVERY_WAIT_TURNS=5
+
 # Edit only the last committed period in the caller's whole packet.
 # All languages: below the lower threshold remove it; below the upper use a comma.
 # At or above the upper threshold keep it. tail_silence in the HTTP request is seconds.
@@ -29,8 +33,7 @@ HTTP_ARGS=(
   --max-context-tokens 4352
   --max-new-tokens 512
   --prefix-caching
-  --recovery
-  --recovery-wait-turns 5
+  --recovery-wait-turns "$RECOVERY_WAIT_TURNS"
   --max-meetings 16
   --max-in-flight 8
   --batch-size 4
@@ -38,3 +41,8 @@ HTTP_ARGS=(
   --request-log logs/http-requests.jsonl
   --debug-dir logs/http-debug
 )
+case "$RECOVERY_ENABLED" in
+  true) HTTP_ARGS+=(--recovery) ;;
+  false) HTTP_ARGS+=(--no-recovery) ;;
+  *) echo 'RECOVERY_ENABLED must be true or false' >&2; return 2 ;;
+esac

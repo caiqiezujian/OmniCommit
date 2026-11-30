@@ -101,14 +101,9 @@ def test_detector_receives_true_tail_length_and_can_fail_open():
     assert session.step(end_of_audio=True)["text"] == WAIT
 
 
-def test_gate_precedes_both_primary_and_voiced_wait_recovery():
-    class AllVoiced:
-        def observe(self, audio):
-            return 0, len(audio)
-
-    options = FourthStreamOptions(enable_recovery=True, recovery_voiced_seconds=.1)
-    session = FourthStreamSession(Recorder([]), options, activity=AllVoiced(),
-                                  silence_detector=Detector(["quiet", "quiet"]))
+def test_gate_skips_are_not_model_waits_even_with_threshold_one():
+    options = FourthStreamOptions(enable_recovery=True, recovery_wait_turns=1)
+    session = FourthStreamSession(Recorder([]), options, silence_detector=Detector(["quiet", "quiet"]))
     for _ in range(2):
         row = session.step(np.zeros(SAMPLE_RATE))
         assert row["text"] == WAIT and "recovery" not in row

@@ -29,7 +29,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     spec = importlib.util.spec_from_file_location("fourth_http_launcher", path)
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
-    from fourth_asr import http_service, recovery, service_backend
+    from fourth_asr import http_service, service_backend
     from fourth_asr.runtime import vllm_backend
     from fourth_asr.protocol import get_protocol
 
@@ -42,7 +42,6 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     engine = Mock(return_value=SimpleNamespace(llm=SimpleNamespace(llm_engine=Mock()),
                                                generate_batch=lambda calls: [], max_batch_size=6))
     monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
-    monkeypatch.setattr(recovery, "check_recovery_dependencies", lambda: None)
     from fourth_asr.http_logging import request_event
 
     run = Mock(side_effect=lambda *a, **kw: request_event("test_event"))
@@ -141,6 +140,8 @@ def test_enabling_packet_punctuation_and_audio_capture_in_the_shipped_http_confi
     config = config.replace(b"PACKET_PERIOD_REMOVE_THRESHOLD_MS=100", b"PACKET_PERIOD_REMOVE_THRESHOLD_MS=80")
     config = config.replace(b"HTTP_EVENT_LOG_MODE=readable", b"HTTP_EVENT_LOG_MODE=detailed")
     config = config.replace(b"HTTP_SAVE_WAIT_AUDIO=false", b"HTTP_SAVE_WAIT_AUDIO=true")
+    config = config.replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
+    config = config.replace(b"RECOVERY_WAIT_TURNS=5", b"RECOVERY_WAIT_TURNS=3")
     (recipe / "http_config.sh").write_bytes(config)
     _, _, args = json.loads(run("--foreground"))
     assert args.count("--packet-period-to-comma") == 1
@@ -148,6 +149,8 @@ def test_enabling_packet_punctuation_and_audio_capture_in_the_shipped_http_confi
     assert args[args.index("--packet-period-remove-threshold-ms") + 1] == "80"
     assert args[args.index("--event-log-mode") + 1] == "detailed"
     assert args.count("--save-wait-audio") == 1
+    assert "--no-recovery" in args and "--recovery" not in args
+    assert args[args.index("--recovery-wait-turns") + 1] == "3"
 
 
 def test_editing_http_config_preserves_arguments_containing_spaces(shell_launcher):

@@ -25,7 +25,6 @@ def test_cli_selects_checkpoint_protocol_before_model_load(tmp_path, monkeypatch
     main = runpy.run_path(str(FOURTH / "tools/serve_web.py"))["main"]
     captured = []
     monkeypatch.setitem(main.__globals__, "serve_web", lambda p, args, factory, opts, app: captured.append(opts))
-    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
     main(["--model", str(tmp_path)])
     assert captured[0].protocol == mode
     assert not captured[0].enable_recovery
@@ -36,15 +35,10 @@ def test_cli_selects_checkpoint_protocol_before_model_load(tmp_path, monkeypatch
         main(["--model", str(tmp_path), "--protocol", other])
 
 
-def test_websocket_silence_then_voiced_wait_recovery():
-    pytest.importorskip("webrtcvad")
+def test_websocket_five_waits_trigger_one_forced_output_on_next_audio():
     from fastapi.testclient import TestClient
 
-    rest = bytes(12800 * 2)
-    t = np.arange(12800) / 16000
-    tone = (.20 * np.sin(2*np.pi*155*t + .8*np.sin(2*np.pi*7*t))
-            + .07 * np.sin(2*np.pi*680*t) + .04 * np.sin(2*np.pi*1100*t))
-    tone = np.rint(tone * 32768).astype("<i2").tobytes()
+    packet = bytes(12800 * 2)
     # One backend reply per packet, including the forced DIRECT, plus text-only EOS.
     backend = ReplayBackend([DIRECT + "你好。"] + [WAIT] * 5 + [DIRECT + " Guten Morgen.", WAIT])
     app = create_app(lambda: backend, FourthStreamOptions(protocol="explicit", chunk_seconds=.8, enable_recovery=True))
@@ -55,7 +49,7 @@ def test_websocket_silence_then_voiced_wait_recovery():
             ws.send_json({"type": "start", "sample_rate": 16000})
             assert ws.receive_json()["action_protocol"] == "explicit"
             events = []
-            for packet in [rest] + [tone] * 6:
+            for _ in range(7):
                 ws.send_bytes(packet)
                 events.append(ws.receive_json())
             assert all("recovery" not in e for e in events[:-1])

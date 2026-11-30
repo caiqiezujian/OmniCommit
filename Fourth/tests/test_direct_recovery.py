@@ -9,14 +9,8 @@ FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH))
 from fourth_asr.runtime.streaming import GenerationTruncated, SAMPLE_RATE
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
-from fourth_asr.recovery import SpeechActivity, novel_continuation
+from fourth_asr.recovery import novel_continuation
 from fourth_asr.service_session import FourthStreamOptions, FourthStreamSession
-
-
-class Activity:
-    def observe(self, pcm):
-        voiced = np.flatnonzero(np.abs(pcm) > .01)
-        return (int(voiced[0]), len(voiced)) if len(voiced) else (None, 0)
 
 
 class Backend:
@@ -52,55 +46,7 @@ def block(value, seconds=.8):
 def make_session(replies, recoveries, **opts):
     backend = Backend(replies, recoveries)
     options = FourthStreamOptions(**{"protocol": "explicit", "chunk_seconds": .8, "enable_recovery": True, **opts})
-    return FourthStreamSession(backend, options, activity=Activity()), backend
-
-
-@pytest.mark.parametrize("primary", [DIRECT + "primary", WAIT])
-def test_faulty_speech_activity_cannot_lose_successful_primary_turns(primary, caplog):
-    class BrokenActivity:
-        calls = 0
-
-        def observe(self, audio):
-            self.calls += 1
-            raise RuntimeError("voice detector unavailable")
-
-    detector = BrokenActivity()
-    session, backend = make_session([primary, WAIT, DIRECT + "next"], [])
-    session.recovery.activity = detector
-    first = session.step(block(.5))
-    assert first["text"] == primary
-    assert first["recovery_activity_error"] == "RuntimeError"
-    assert session.step(block(.1))["text"] == WAIT
-    assert session.step(block(.1))["display_text"] == "next"
-    assert detector.calls == 1 and not backend.calls
-    assert [t.reply for t in session.history] == [primary, WAIT, DIRECT + "next"]
-    assert sum("speech activity observe failed" in record.getMessage() for record in caplog.records) == 1
-
-
-def test_gap_reset_failure_disables_only_optional_speech_activity(caplog):
-    class BrokenReset(Activity):
-        resets = 0
-
-        def reset(self):
-            self.resets += 1
-            raise OSError("detector reset failed")
-
-    class FirstTurnTruncated(Backend):
-        def generate(self, messages, audios):
-            if self.history is None:
-                self.history = []
-                raise GenerationTruncated("vLLM", 8, 16, 8, 256)
-            return super().generate(messages, audios)
-
-    backend = FirstTurnTruncated([DIRECT + "still here", WAIT], [])
-    options = FourthStreamOptions(protocol="explicit", chunk_seconds=.8, enable_recovery=True)
-    detector = BrokenReset()
-    session = FourthStreamSession(backend, options, activity=detector)
-    assert session.step(block(.1))["truncation"]["status"] == "gap"
-    assert session.step(block(.4))["display_text"] == "still here"
-    assert session.step(end_of_audio=True)["action"] == "WAIT"
-    assert detector.resets == 1 and session.recovery.activity is None
-    assert sum("speech activity reset failed" in record.getMessage() for record in caplog.records) == 1
+    return FourthStreamSession(backend, options), backend
 
 
 def test_ten_audio_inputs_use_ten_calls_and_extend_the_recovered_prompt():
@@ -133,7 +79,7 @@ def test_ten_audio_inputs_use_ten_calls_and_extend_the_recovered_prompt():
     (DIRECT, "rejected"), (WAIT, "rejected"), (DIRECT + "!", "rejected"),
     (DIRECT + "Thank you!", "rejected"), (RuntimeError("inference failed"), "error"),
     (GenerationTruncated("vLLM", 256, 400, 256, 4096), "truncated")])
-def test_failed_force_preserves_history_and_retries_only_after_new_voiced_waits(candidate, status):
+def test_failed_force_preserves_history_and_retries_only_after_new_waits(candidate, status):
     first = DIRECT + "Thank you."
     session, backend = make_session([first] + [WAIT] * 10, [candidate, DIRECT + "Recovered."],
                                     chunk_seconds=1.)
@@ -149,14 +95,29 @@ def test_failed_force_preserves_history_and_retries_only_after_new_voiced_waits(
     assert [p for p, _, _ in backend.requests] == [""] * 6 + [DIRECT] + [""] * 5 + [DIRECT]
 
 
-def test_background_pause_compacts_without_forcing_speech():
-    session, backend = make_session([WAIT] * 65, [], context_policy="rolling", max_pending_seconds=3.2,
-                                    recent_seconds=1.6, max_context_seconds=3.2)
-    for _ in range(65):
-        result = session.step(block(.0002))
-    assert result["vad_quiet_evicted_seconds"] > 0 and not backend.calls
-    assert result["retained_audio_seconds"] <= 3.2 + 1e-8
-    assert len(session.quiet_waits) <= 4
+@pytest.mark.parametrize("required_turns,seconds", [(3, .1), (5, 2.)])
+def test_count_of_normal_waits_triggers_on_next_turn_even_for_zero_pcm(required_turns, seconds):
+    normal = [WAIT] * required_turns
+    session, backend = make_session(normal, [DIRECT + "heard"], chunk_seconds=seconds,
+                                    recovery_wait_turns=required_turns)
+    for _ in range(required_turns):
+        assert session.step(block(0., seconds))["text"] == WAIT
+    result = session.step(block(0., seconds))
+    assert result["text"] == DIRECT + "heard"
+    assert [req[0] for req in backend.requests] == [""] * required_turns + [DIRECT]
+    assert result["recovery"]["start_turn"] == 1
+    assert result["recovery"]["end_turn"] == required_turns + 1
+    assert len(backend.calls[0]) == required_turns + 1
+
+
+def test_real_direct_between_waits_restarts_the_count():
+    initial = [WAIT, WAIT, DIRECT + "first", WAIT, WAIT, WAIT]
+    session, backend = make_session(initial, [DIRECT + "second"], recovery_wait_turns=3)
+    assert [session.step(block(.1))["text"] for _ in initial] == initial
+    row = session.step(block(0.))
+    assert (row["text"], row["recovery"]["start_turn"], row["recovery"]["end_turn"]) == (
+        DIRECT + "second", 4, 7)
+    assert [r[0] for r in backend.requests] == [""] * len(initial) + [DIRECT]
 
 
 def test_eos_is_not_a_sixth_audio_input():
@@ -174,29 +135,19 @@ def test_no_recovery_when_disabled():
     assert not backend.calls
 
 
-def test_only_retained_voiced_waits_can_trigger_after_window_eviction():
-    session, backend = make_session([WAIT] * 8, [DIRECT + "Hallo"], chunk_seconds=1.,
-                                    window_seconds=6., discard_seconds=3., recovery_voiced_seconds=2.4)
-    for value in (.3, .3, 0., 0., 0., .3, .3, .3):
-        row = session.step(block(value, 1.))
-        assert row["text"] == WAIT
-    assert row["window_start_seconds"] == 3
-    result = session.step(block(.3, 1.))
-    assert result["text"] == DIRECT + "Hallo" and len(backend.calls) == 1
-    assert result["recovery"]["start_seconds"] >= 3
-
-
-def test_carry_vad_frames_across_odd_chunk_and_exclude_literal_silence():
-    class Vad:
-        def is_speech(self, frame, rate):
-            assert len(frame) == 320 and rate == 16000
-            return True
-
-    activity = SpeechActivity.__new__(SpeechActivity)
-    activity.vad, activity.tail = Vad(), np.zeros(0, dtype=np.int16)
-    assert activity.observe(block(.1, .009)) == (None, 0)
-    assert activity.observe(block(.1, .011)) == (-144, 320)
-    assert activity.observe(block(0, .01)) == (None, 0)
+def test_rollover_only_uses_the_retained_suffix_of_the_wait_streak():
+    confirmed = DIRECT + "first"
+    session, backend = make_session([confirmed] + [WAIT] * 5 + [WAIT], [DIRECT + "Hallo"],
+                                    chunk_seconds=1., window_seconds=6., discard_seconds=3.)
+    for value in range(1, 7):
+        session.step(block(value / 16, 1.))
+    result = session.step(block(7 / 16, 1.))
+    assert result["text"] == DIRECT + "Hallo" and result["window_start_seconds"] == 3
+    assert (result["recovery"]["start_turn"], result["recovery"]["end_turn"]) == (4, 7)
+    assert [round(x[0] * 16) for x in backend.calls[0]] == [4, 5, 6, 7]
+    assert session.step(block(8 / 16, 1.))["text"] == WAIT
+    assert backend.requests[-1][1] == backend.requests[-2][1] + [
+        ("assistant", DIRECT + "Hallo"), ("user", "<audio>")]
 
 
 def test_overlap_is_only_removed_with_acoustic_and_lexical_evidence():

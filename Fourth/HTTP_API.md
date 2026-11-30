@@ -14,9 +14,16 @@
 
 多会议并发时，如果 vLLM 丢失一条结束回复，且引擎的活动请求表能唯一定位该请求，其他会议继续转录。
 
-### 连续有声 WAIT 后如何提交正文
+### 连续 WAIT 后如何提交正文
 
-`Fourth/http_config.sh` 通过 `--recovery` 开启单路恢复。当模型已连续给出 5 次 `WAIT`，最近一次等待轮含人声，且当前窗口内符合条件的待提交音频累计检测到至少 2.4 秒人声时，下一音频轮直接以 `<|DIRECT|>` 开头解码一次。所选待提交音频加本轮音频最多覆盖 6.4 秒。纯静音不会凭轮数触发恢复。可在配置中分别调整 `--recovery-wait-turns`、`--recovery-voiced-seconds` 和 `--recovery-window-seconds`，也可用 `--no-recovery` 关闭。检测人声使用 `requirements-web.txt` 中的 `webrtcvad-wheels`。单场会议的辅助检测器在运行中抛错时，该场停用检测并记录警告，后续音频继续正常转录。
+`Fourth/http_config.sh` 顶部的两个参数控制单路恢复。
+
+~~~bash
+RECOVERY_ENABLED=true
+RECOVERY_WAIT_TURNS=5
+~~~
+
+模型连续 5 轮给出 `WAIT` 后，下一音频轮以 `<|DIRECT|>` 开头解码一次。计数只看模型动作，所以静音音频连续获得 5 次模型 `WAIT` 也会触发。调用方上报的 `tail_silence` 用于独立的包末标点策略。改为 `RECOVERY_WAIT_TURNS=3` 可在连续 3 个 `WAIT` 后触发，改为 `RECOVERY_ENABLED=false` 可关闭恢复。编辑后重启 HTTP 服务。显式启动命令使用对应的 `--recovery`、`--no-recovery` 和 `--recovery-wait-turns` 参数。
 
 以 1 秒一步为例，第 1～3 轮出了正文，第 4～8 轮满足上述等待条件。第 9 轮保留前三轮的音频和文字，将第 4～9 轮音频按原顺序送入，省去第 4～8 轮的助手 `WAIT` 回复。若成功，正文只在第 9 轮提交一次。第 10 轮沿用这份历史，在第 9 轮正文后追加第 10 轮音频。未得到有效正文时保留等待历史，后续新音频可再次累计触发。时间线和以往显示的轮号均连续。窗口仍按原有设置裁剪，vLLM 可复用仍驻留的相同前缀块。
 

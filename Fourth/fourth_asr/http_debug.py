@@ -127,6 +127,7 @@ def turn_fields(result):
     recovery = result.get("recovery")
     if recovery and recovery.get("mode") == "inline":
         row["单路恢复"] = recovery["status"]
+        row["触发阈值_WAIT轮"] = recovery["wait_threshold"]
         row["恢复音频轮次"] = [recovery["start_turn"], recovery["end_turn"]]
         row["待提交音频_s"] = [round(recovery["start_seconds"], 7), round(recovery["end_seconds"], 7)]
         if recovery.get("reason"):

@@ -129,26 +129,16 @@ def test_length_stop_on_first_default_window_rotation_and_later_gap():
     assert (resumed["start_seconds"], resumed["end_seconds"]) == (63, 64)
 
 
-def test_gap_starts_new_voiced_wait_streak_and_drops_vad_carry():
-    class AlwaysVoiced:
-        def __init__(self):
-            self.resets = 0
-
-        def observe(self, pcm):
-            return 0, len(pcm)
-
-        def reset(self):
-            self.resets += 1
-
-    activity = AlwaysVoiced()
-    s = FourthStreamSession(ScriptedBackend([WAIT, WAIT, truncated(), WAIT]),
-                           FourthStreamOptions(chunk_seconds=1, protocol="explicit", enable_recovery=True), activity=activity)
-    send(s, 1)
-    send(s, 2)
-    assert s.recovery.voiced_samples == 2 * SAMPLE_RATE
-    assert send(s, 3)["truncation"]["status"] == "gap" and activity.resets == 1
-    assert send(s, 4)["action"] == "WAIT"
-    assert s.recovery.first_voice == 3 and s.recovery.voiced_samples == SAMPLE_RATE
+def test_gap_starts_a_new_consecutive_wait_streak():
+    backend = ScriptedBackend([WAIT, WAIT, truncated(), WAIT, WAIT, WAIT])
+    s = FourthStreamSession(backend, FourthStreamOptions(chunk_seconds=1, protocol="explicit",
+                                                        enable_recovery=True, recovery_wait_turns=3))
+    assert send(s, 1)["action"] == "WAIT" and send(s, 2)["action"] == "WAIT"
+    assert send(s, 3)["truncation"]["status"] == "gap"
+    for i in (4, 5, 6):
+        row = send(s, i)
+        assert row["action"] == "WAIT" and "recovery" not in row
+    assert s.recovery.wait_count == 3
 
 
 @pytest.mark.parametrize("error", [ContextBudgetError("context"), ValueError("bad protocol")])

@@ -501,8 +501,7 @@ def main(argv=None, *, fill_only=False):
                 prefix_caching=settings.args.enable_prefix_caching, number_format=opts.number_format,
                 chunk_ms=settings.args.chunk_ms, context_policy=opts.context_policy,
                 window_seconds=opts.window_seconds, discard_seconds=opts.discard_seconds,
-                enable_recovery=opts.enable_recovery, recovery_voiced_seconds=opts.recovery_voiced_seconds,
-                recovery_overlap_seconds=opts.recovery_overlap_seconds, recovery_window_seconds=opts.recovery_window_seconds,
+                enable_recovery=opts.enable_recovery, recovery_wait_turns=opts.recovery_wait_turns,
                 silero_quiet_threshold=settings.args.silero_quiet_threshold,
                 silero_vad_model=str(settings.args.silero_vad_model) if settings.args.silero_vad_model else None)
     print(f"[Fourth 网页文件推理] root={args.root} field={args.field} batch={args.batch_size} "

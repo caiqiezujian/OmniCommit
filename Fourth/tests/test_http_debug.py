@@ -33,9 +33,7 @@ def make_app(root, replies):
 
 
 @pytest.mark.parametrize("forced, status", [(DIRECT + "nine", "accepted"), (DIRECT, "rejected")])
-def test_inline_recovery_journal_and_next_http_prompt(tmp_path, monkeypatch, forced, status):
-    activity = SimpleNamespace(observe=lambda audio: (0, len(audio)))
-    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", lambda: activity)
+def test_inline_recovery_journal_and_next_http_prompt(tmp_path, forced, status):
     replies = [DIRECT + word for word in ("one", "two", "three")] + [WAIT] * 5 + [forced, DIRECT + "ten"]
     options = FourthStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True)
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
@@ -47,6 +45,7 @@ def test_inline_recovery_journal_and_next_http_prompt(tmp_path, monkeypatch, for
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["动作"] for r in rows[3:8]] == ["WAIT"] * 5
     assert [r["轮"] for r in rows if "单路恢复" in r] == [9]
+    assert rows[8]["触发阈值_WAIT轮"] == 5
     assert (rows[8]["单路恢复"], rows[8]["恢复音频轮次"], rows[8]["待提交音频_s"]) == (
         status, [4, 9], [3., 9.])
     calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]

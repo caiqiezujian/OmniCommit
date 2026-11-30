@@ -122,7 +122,7 @@ def test_export_manifest_selects_serving_protocol(mode, version, tmp_path):
 @pytest.mark.parametrize("mode,enabled", [("plain", False), ("explicit", False), ("explicit", True), ("speaker", True)])
 def test_recovery_uses_normal_audio_item_capacity(mode, enabled, monkeypatch):
     monkeypatch.setattr("fourth_asr.runtime.stream_cli.build_backend", lambda args, **options: options)
-    args = SimpleNamespace(protocol=mode, enable_recovery=enabled, recovery_window_seconds=5.0)
+    args = SimpleNamespace(protocol=mode, enable_recovery=enabled, recovery_wait_turns=5)
     options = build_backend(args)
     assert options["manifest_validator"] is validate_manifest
     assert "max_audio_item_seconds" not in options
