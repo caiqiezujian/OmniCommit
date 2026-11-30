@@ -96,6 +96,8 @@ def iter_web_file_turns(path, backend, options, *, silence_detector=None, activi
                                       trace=trace)
             result.update(type="result", queue_wait_seconds=0., new_segments=[],
                           service_seconds=time.perf_counter() - started, file_complete=cursor.finished)
+            if trace is not None:
+                trace["stream_step_seconds"] = trace.get("stream_step_seconds", 0.) + result["service_seconds"]
             yield result
             if end_of_audio:
                 return

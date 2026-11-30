@@ -346,7 +346,7 @@ python tools/transcribe_manifests.py
 
 每条 WAV 单独建立流式会话，处理完整文件后发送结束轮。模型某轮返回 `WAIT` 时，本轮正文为空，脚本继续处理下一块。清单只保存已提交正文，同一说话人的连续输出直接拼接，换人时换行。动作和换人 token 仅保留在模型会话中。缺口位置和错误信息保存在诊断清单。
 
-默认重新转录并覆盖选中的字段。为对齐网页的单请求推理，三遍均逐条处理 WAV，模型只加载一次。出现解码缺口、读取或解码错误、整条无正文时，下一遍从文件开头建立新会话。优先保存完整的一遍。三遍均未完整时，保留最后一遍实际出过字的正文，诊断清单记作 `partial_transcript` 并注明 `retained_attempt`。三遍均无正文才写空字符串，其他录音继续处理。每累计 20 次结果写入及每遍结束时原子保存清单。`--resume` 只跳过已有非空正文的行。要比较旧版和新版，可使用独立结果字段。
+默认重新转录并覆盖选中的字段。每个进程只加载一次模型，默认 `--batch-size 1` 使用网页的单请求推理。出现解码缺口、读取或解码错误、整条无正文时，下一遍从文件开头建立新会话。优先保存完整的一遍。三遍均未完整时，保留最后一遍实际出过字的正文，诊断清单记作 `partial_transcript` 并注明 `retained_attempt`。三遍均无正文才写空字符串，其他录音继续处理。每累计 20 次结果写入及每遍结束时原子保存清单。`--resume` 只跳过已有非空正文的行。要比较旧版和新版，可使用独立结果字段。
 
 ~~~bash
 python tools/transcribe_manifests.py --field OmniCommit_Fourth_web
@@ -367,6 +367,31 @@ python tools/transcribe_manifests.py --retry-list /data/yb/Code/OmniCommit/datas
 ~~~
 
 补跑清单中带有部分正文的记录时，使用上面的命令。`--resume` 会跳过这些已有非空字段的记录。
+
+### 加快整套测试集的推理
+
+两个入口都支持 `--batch-size` 和 `--languages`，默认一次处理一条 WAV，依次处理全部 12 个语种。脚本读入完整文件后立即逐块推理，无需等待播放器。60 秒录音按 1 秒步长会产生 60 个音频轮和 1 个结束轮，同一条录音的下一轮依赖上一轮输出。
+
+每个语种结束时会打印完整成功录音的总时长、处理耗时和实时倍速。处理耗时包含重试和写盘，从模型就绪后开始计算。单请求模式另列完整成功录音的逐轮推理耗时。
+
+**单卡合批**。使用 vLLM 时，`--batch-size 4` 允许同一引擎把最多四条不同录音当前准备好的轮次一起解码，每条录音保留自己的音频和历史。三遍的 WAV 并发上限依次为 `N`、`max(1, N // 2)`、`1`。吞吐提升取决于实际合批和 GPU 负载。GPU 合批输出可能与单请求有少量差异。单卡全量覆盖示例如下。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python tools/transcribe_manifests.py --gpu-ids 0 --batch-size 4 --field OmniCommit_Fourth
+~~~
+
+**多卡保留单请求路径**。如果模型可单卡运行，且网页配置的张量并行度为 1，可以给每张空闲卡分配不同语种的清单。下面两条命令并行补空，每个进程各自加载模型，写入各自语种的文件。需要全量覆盖时，将两个脚本名都改为 `transcribe_manifests.py`。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python tools/transcribe_missing_manifests.py --gpu-ids 0 --batch-size 1 --languages ar de en es fr it --field OmniCommit_Fourth &
+pid0=$!
+python tools/transcribe_missing_manifests.py --gpu-ids 1 --batch-size 1 --languages ja ko pt ru th zh --field OmniCommit_Fourth &
+pid1=$!
+wait "$pid0"
+wait "$pid1"
+~~~
 
 ### TSC 和 Byte 的双字段 JSONL
 

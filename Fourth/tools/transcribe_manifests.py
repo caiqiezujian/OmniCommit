@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -223,6 +224,9 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
     partials = {}
     limits = (batch_size, max(1, batch_size // 2), 1)
     failed = 0
+    started = time.monotonic()
+    completed_audio_seconds = 0.
+    stream_step_seconds = 0.
     for number, limit in enumerate(limits, 1):
         if not indices:
             break
@@ -240,6 +244,8 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
                     partials.pop(i, None)
                     rows[i][field] = text
                     succeeded += 1
+                    completed_audio_seconds += trace.get("duration_seconds", 0.)
+                    stream_step_seconds += trace.get("stream_step_seconds", 0.)
                     dirty += 1
                     previous = attempts.pop(i, [])
                     if previous:
@@ -277,6 +283,13 @@ def run_rows(path, rows, indices, field, decode_file, batch_size, context, repor
             if dirty:
                 save_manifest(path, rows)
         indices = sorted(pending)
+    elapsed = time.monotonic() - started
+    if completed_audio_seconds > 0 and elapsed > 0:
+        print(f"[{lang}] 完整成功音频 {completed_audio_seconds:.1f} s，"
+              f"处理耗时 {elapsed:.1f} s（含重试和写盘），吞吐 {completed_audio_seconds / elapsed:.2f}× 实时",
+              flush=True)
+        if batch_size == 1 and stream_step_seconds:
+            print(f"[{lang}] 其中完整成功录音的逐轮推理耗时 {stream_step_seconds:.1f} s", flush=True)
     return failed
 
 
@@ -458,6 +471,8 @@ def main(argv=None, *, fill_only=False):
     parser.add_argument("--field", default=FIELD, help="保存网页转录正文的清单字段")
     parser.add_argument("--web-config", type=Path, default=DEFAULT_WEB_CONFIG, help="与第四版网页共用的 Bash 配置")
     parser.add_argument("--gpu-ids", help="覆盖可见 GPU 编号，例如 0；张量并行度仍由网页配置决定")
+    parser.add_argument("--languages", nargs="+", choices=LANGUAGES, default=LANGUAGES, help="要评测的语种目录")
+    parser.add_argument("--batch-size", type=int, default=1, help="同一引擎并行推理的 WAV 数，默认 1")
     parser.add_argument("--retry-list", type=Path, help="仅重新转录 TSV 名单中匹配的 WAV")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fill-missing", "--resume", dest="fill_missing", action="store_true",
@@ -467,8 +482,14 @@ def main(argv=None, *, fill_only=False):
                            help="重新推理全部选中记录并覆盖目标字段（默认）")
     parser.set_defaults(fill_missing=fill_only)
     args = parser.parse_args(argv)
+    if args.batch_size < 1:
+        parser.error("--batch-size 必须是正整数")
+    languages = list(dict.fromkeys(args.languages))
     targets = read_retry_list(args.retry_list) if args.retry_list is not None else None
     settings = load_web_settings(args.web_config, gpu_ids=args.gpu_ids, disable_recovery=True)
+    if args.batch_size > 1 and settings.args.backend != "vllm":
+        parser.error("多 WAV 合批需要 vLLM；其他后端使用 --batch-size 1")
+    settings.args.max_batch_size = args.batch_size
     if not shutil.which(settings.ffmpeg):
         parser.error(f"网页文件转录需要 FFmpeg，无法找到 {settings.ffmpeg}")
     opts = settings.options
@@ -484,19 +505,22 @@ def main(argv=None, *, fill_only=False):
                 recovery_overlap_seconds=opts.recovery_overlap_seconds, recovery_window_seconds=opts.recovery_window_seconds,
                 silero_quiet_threshold=settings.args.silero_quiet_threshold,
                 silero_vad_model=str(settings.args.silero_vad_model) if settings.args.silero_vad_model else None)
-    print(f"[Fourth 网页文件推理] root={args.root} field={args.field} batch=1 "
+    print(f"[Fourth 网页文件推理] root={args.root} field={args.field} batch={args.batch_size} "
           + json.dumps(info, ensure_ascii=False), flush=True)
 
     @contextmanager
     def open_reader():
-        backend = settings.make_backend()
+        backend = (settings.make_backend() if args.batch_size == 1
+                   else BatchBackend(settings.make_backend, max_batch_size=args.batch_size))
         try:
             yield partial(web_transcript, backend=backend, settings=settings)
         finally:
+            if isinstance(backend, BatchBackend):
+                print(f"[模型批次] 实际最大批量 {backend.stats()['largest_batch']}", flush=True)
             if hasattr(backend, "close"):
                 backend.close()
 
-    failed = evaluate(args.root, args.field, LANGUAGES, open_reader, 1, info, retry_targets=targets,
+    failed = evaluate(args.root, args.field, languages, open_reader, args.batch_size, info, retry_targets=targets,
                       manifest_name=MANIFEST_NAME, resume=args.fill_missing)
     print(f"结束。处理失败数: {failed}", flush=True)
     return int(bool(failed))
