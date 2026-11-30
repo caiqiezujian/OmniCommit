@@ -102,6 +102,8 @@ curl -fsS http://127.0.0.1:18892/health
 
 HTTP 默认按 1 秒步长解码，单包最长 8 秒。如果对方每包最长 30 秒，将配置中的 `--max-packet-seconds` 改为 `30`。默认每轮输出上限 512 token，总上下文 4352 token，音频窗口 60 秒，每次裁剪 50 秒。默认最多保留 16 场会议、同时接收或处理 8 个请求、每批至多 4 路。前端或其他服务已在使用 GPU 时，应按 `nvidia-smi` 的实际空闲显存选卡。
 
+例如按默认步长连续输入，每轮 1 秒，到第 60 轮刚好装满窗口。准备处理第 61 轮（60–61 秒）时，服务从模型历史中移出最早 50 秒的音频和对应回复，保留 50–60 秒的历史，再接入 60–61 秒的新音频。会议时间和轮号继续累加。发生裁剪的那一轮会在 `events.jsonl` 记录 `窗口起点_s`（保留历史的起点）和 `本轮移出窗口_s`（移出的秒数），这个例子中两项都是 50。
+
 vLLM 按会议独立交付解码结果。例如 A 的一秒音频得到 `WAIT`，会立即返回 `200 {"src":""}`，此时 B 可以继续生成正文。引擎在解码步之间把空位交给排队的会议。`--batch-size` 是同时解码的路数上限，`--batch-wait-ms` 只控制引擎空闲时的首次凑批。同一会议仍按顺序发包，一个多秒包在自身所有轮次结束后一次返回。
 
 启动后查看 `GET /health`，`scheduling_mode` 为 `continuous` 表示已启用。此模式下 `batch_stats.model_batches` 统计接入新解码请求的组数，`largest_batch` 是已交给引擎且尚未完成的请求数峰值，`queued_decodes` 是仍在服务队列中的轮数。
@@ -162,7 +164,27 @@ tail -n 20 -f "$file"
 
 例如第 7 包的末轮是 `WAIT` 时，可以依次看到第 19 轮提交“我觉得”、第 20 轮提交“可以。”、第 21 轮等待。默认两档阈值下，上报 200 ms 时返回行会写出 `"src":"我觉得可以，"` 及第 20 轮的修改原因，上报 100 ms 时会记录“删除句号”。请求号对应响应头 `X-Request-ID`，可用来对照全局 `http-requests.jsonl`。包号按本场收到的音频请求依次编号，包含被拒绝的请求。
 
-需要查看原始模型回复、完整 prompt、缓存或重试时，在 `Fourth/http_config.sh` 设置 `HTTP_EVENT_LOG_MODE=detailed` 并重启。同一场次目录会额外写入 `trace.jsonl`，沿用原始事件名和 UTC 时间。此前的详细日志仍可在原 SHA-256 目录中读取。两种模式都只写文本。用 `GET /health` 的 `event_log_mode` 可查看当前模式。
+需要查看原始模型回复、完整 prompt、缓存或重试时，在 `Fourth/http_config.sh` 设置 `HTTP_EVENT_LOG_MODE=detailed` 并重启。同一场次目录会额外写入 `trace.jsonl`，沿用原始事件名和 UTC 时间。此前的详细日志仍可在原 SHA-256 目录中读取。用 `GET /health` 的 `event_log_mode` 可查看当前模式。
+
+### 排查连续 WAIT
+
+配置 `--debug-dir` 后，`readable` 和 `detailed` 两种模式都按场次统计连续的模型 `WAIT`，可以跨 HTTP 包。连续 1–10 轮 `WAIT` 只记日志。第 11 轮仍为 `WAIT` 时，服务把这连续 11 轮的音频全部写入本场次的 `audios/`，此后每多一轮 `WAIT` 就保存一份。遇到 `DIRECT` 或解码缺口便重新计数。`DIRECT` 轮和无新增音频的 EOS 收尾轮均不保存 WAV。包末删句号导致返回空串时，以标点处理前的模型动作为准。
+
+在 `events.jsonl` 里查 `连续WAIT轮数`。到 11 时，同一行的 `回存前序WAIT轮数` 给出前 10 轮中成功写盘的轮数。从触发轮起，成功写入的当轮 WAV 路径会记在 `音频文件`。每份 WAV 的文件名使用会议轮号，例如 `audios/turn-000061.wav` 对应第 61 轮。按该轮的 `新增音频_s` 查录音起止秒数。WAV 保存该轮实际送入模型的新增音频，格式为 16 kHz、单声道、小端 IEEE float32，含短尾轮实际使用的补零。`新增音频_s` 按原录音计时，不计补零。
+
+即使正常场次没有触发录音，`events.jsonl` 也会在每个实际解码得到 `DIRECT` 或 `WAIT` 的音频轮记录 `音频SHA256`，取自该轮模型输入的 float32 样本字节。将同一段录音用相同步长发给两场会议后，在 Bash 中把下面两个路径换成对应场次的日志路径，再运行比对。
+
+~~~bash
+normal=/path/to/normal/events.jsonl
+waiting=/path/to/waiting/events.jsonl
+audio_hashes() {
+  jq -r 'select(has("音频SHA256")) |
+    [(."新增音频_s" | tojson), ."音频SHA256"] | @tsv' "$1"
+}
+diff -u <(audio_hashes "$normal") <(audio_hashes "$waiting")
+~~~
+
+输出的每行用录音区间标识该轮输入。某区间的摘要相同，表示两场在该区间送入模型的新增音频样本一致。若 `diff` 没有输出，请先确认两份日志都有 `音频SHA256` 字段，旧版日志缺少这项记录。
 
 ## 用真实音频测延迟
 

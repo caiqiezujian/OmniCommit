@@ -30,12 +30,14 @@ from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields
 from .http_logging import request_event
 from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
                                  resolve_remove_threshold)
+from .runtime.audio_identity import audio_uuid
 from .runtime.streaming import SAMPLE_RATE
 from .service_session import FourthStreamSession
 
 
 PCM_TYPES = {"audio/pcm", "application/octet-stream"}
 WAV_TYPES = {"audio/wav", "audio/wave", "audio/x-wav"}
+WAIT_AUDIO_THRESHOLD = 10
 logger = logging.getLogger(__name__)
 
 
@@ -208,6 +210,39 @@ class Meeting:
     packet_period_to_comma: bool = False
     packet_period_threshold_ms: float = DEFAULT_PACKET_PERIOD_THRESHOLD_MS
     packet_period_remove_threshold_ms: float = DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS
+    consecutive_waits: int = 0
+    pending_wait_audio: list = field(default_factory=list, repr=False)
+
+    def record_turn_audio(self, trace, result):
+        fields = {}
+        model_audio = (result["event"] == "audio" and result["action"] in ("DIRECT", "WAIT")
+                       and result.get("silence_gate", {}).get("decision") != "skip")
+        if model_audio:
+            # This immutable snapshot includes any padding used by the backend on a short final turn.
+            pcm = self.session.history[-1].audio
+            fields["音频SHA256"] = audio_uuid(pcm).removeprefix("omnicommit-16k-")
+        if not model_audio or result["action"] != "WAIT":
+            self.consecutive_waits = 0
+            self.pending_wait_audio.clear()
+            return fields
+
+        self.consecutive_waits += 1
+        fields["连续WAIT轮数"] = self.consecutive_waits
+        turn = result["turn"]
+        if self.consecutive_waits <= WAIT_AUDIO_THRESHOLD:
+            self.pending_wait_audio.append((turn, pcm, trace.request_id))
+            return fields
+        if self.pending_wait_audio:
+            saved = 0
+            for prior_turn, prior_pcm, request_id in self.pending_wait_audio:
+                if trace.archive.write_wait_audio(prior_turn, prior_pcm, request_id):
+                    saved += 1
+            self.pending_wait_audio.clear()
+            fields["回存前序WAIT轮数"] = saved
+        path = trace.archive.write_wait_audio(turn, pcm, trace.request_id)
+        if path:
+            fields["音频文件"] = path
+        return fields
 
     def step(self, trace, audio=None, *, final_chunk=False, end_of_audio=False):
         session = self.session
@@ -230,7 +265,8 @@ class Meeting:
         finally:
             if trace.detailed:
                 session.backend = backend
-        trace.note("收尾轮" if end_of_audio else "逐轮", include_id=False, **turn_fields(result))
+        trace.note("收尾轮" if end_of_audio else "逐轮", include_id=False,
+                   **turn_fields(result), **self.record_turn_audio(trace, result))
         trace.debug("turn_finished", turn=turn, turn_result=result)
         return result
 

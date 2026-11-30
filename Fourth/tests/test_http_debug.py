@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -201,10 +202,11 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
 
     settings = {"event_log_mode": "detailed"} if detailed else {}
     if not detailed:
-        # Full prompts and hashes must not be collected for the readable timeline.
+        # Readable mode hashes each model turn, but skips full prompts and raw HTTP body hashes.
         from fourth_asr import http_service
         monkeypatch.setattr(http_service, "DebugBackend", lambda *a: pytest.fail("verbose wrapper was installed"))
-        monkeypatch.setattr(http_service.hashlib, "sha256", lambda *a: pytest.fail("normal packet body was hashed"))
+        monkeypatch.setattr(http_service, "hashlib", SimpleNamespace(
+            sha256=lambda *a: pytest.fail("normal packet body was hashed")))
     options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, enable_recovery=False)
     api = create_app(lambda: GatedBackend([DIRECT + "我觉得", DIRECT + "可以。", WAIT, WAIT]), options,
                      debug_dir=tmp_path, packet_period_to_comma=True, **settings)

@@ -8,7 +8,10 @@ from pathlib import Path, PureWindowsPath
 import re
 import threading
 
+import soundfile as sf
+
 from .http_logging import request_event
+from .runtime.streaming import SAMPLE_RATE
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -48,6 +51,23 @@ class DebugArchive:
                       directory=str(self.directory), meeting_id=self.meeting_id, request_id=request_id,
                       error_type=type(exc).__name__, error=str(exc))
 
+    def write_wait_audio(self, turn, pcm, request_id):
+        relative_path = f"audios/turn-{turn:06d}.wav"
+        target = self.directory / relative_path
+        temporary = target.with_suffix(".wav.tmp")
+        try:
+            target.parent.mkdir(exist_ok=True, mode=0o700)
+            sf.write(str(temporary), pcm, SAMPLE_RATE, format="WAV", subtype="FLOAT", endian="LITTLE")
+            temporary.replace(target)
+            return relative_path
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._report(relative_path, exc, request_id)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                self._report(relative_path, cleanup_error, request_id)
+            return None
+
     def _append(self, filename, record, request_id):
         try:
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
@@ -81,6 +101,9 @@ def turn_fields(result):
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
     if result["event"] == "audio":
         row["新增音频_s"] = [round(result["start_seconds"], 7), round(result["end_seconds"], 7)]
+        if result.get("discarded_seconds", 0) > 0:
+            row["窗口起点_s"] = round(result["window_start_seconds"], 7)
+            row["本轮移出窗口_s"] = round(result["discarded_seconds"], 7)
     if result["display_text"]:
         row["模型正文"] = result["display_text"]
     return row
