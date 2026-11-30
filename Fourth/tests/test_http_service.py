@@ -18,7 +18,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fourth_asr.http_service import create_app
+from fourth_asr.http_service import Meeting, create_app
 from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
 
@@ -273,27 +273,90 @@ def test_cancelled_http_waiter_does_not_discard_audio_or_lock_the_meeting(reques
     asyncio.run(exercise())
 
 
-def test_fatal_error_preserves_partial_commits_and_releases_capacity(request_records):
+def test_failed_packet_keeps_commits_and_next_packet_uses_same_meeting(request_records, tmp_path):
     class HostFailure(ReplayBackend):
         def generate(self, messages, audios):
-            if len(audios) == 2:
+            if len(audios) == 2 and audios[-1][0] == 0:
                 raise MemoryError("host allocation failed")
             return super().generate(messages, audios)
 
-    with TestClient(app(HostFailure(["one"]), max_meetings=1)) as client:
-        failed = audio(client, "failed", 2 * STEP)
+    with TestClient(app(HostFailure(["one", "two", WAIT]), max_meetings=1, debug_dir=tmp_path)) as client:
+        path = BASE + "ongoing"
+        failed = audio(client, "ongoing", 3 * STEP)
         assert failed.status_code == 500
-        diagnostic = client.get(BASE+"failed/result").json()
+        diagnostic = client.get(path + "/result").json()
+        assert failed.json()["text"] == "one"
         assert diagnostic["text"] == "one" and len(diagnostic["turns"]) == 1
-        assert diagnostic["status"] == "error" and diagnostic["unprocessed_seconds"] == .5
-        assert client.get("/health").json()["active_meetings"] == 0
-        conflict = audio(client, "failed")
-        assert conflict.status_code == 409
-        rejection, = request_records("request_rejected", response=conflict)
-        assert (rejection["reason"], rejection["last_request_id"]) == ("failed", failed.headers["X-Request-ID"])
+        assert diagnostic["status"] == "error" and diagnostic["unprocessed_seconds"] == 1
+        assert client.get("/health").json()["active_meetings"] == 1
         trace, = request_records("processing_error", response=failed)
         assert trace["error_type"] and trace["stack"]
-        assert audio(client, "new", 2).status_code == 200
+        assert_src(audio(client, "ongoing", value=1), "two")
+        turn, = client.get(path + "/result").json()["turns"]
+        assert (turn["turn"], turn["start_seconds"], turn["end_seconds"]) == (4, 1.5, 2)
+        assert_src(client.post(path + "/end"), "")
+        assert client.get("/health").json()["active_meetings"] == 0
+        log, = tmp_path.rglob("events.jsonl")
+        assert any(json.loads(row)["事件"] == "会议继续" for row in log.read_text(encoding="utf-8").splitlines())
+
+
+def test_request_log_failure_does_not_hold_meeting_reservation(monkeypatch):
+    def broken_request_log(event, **fields):
+        if event == "request_started":
+            raise OSError("log sink unavailable")
+
+    monkeypatch.setattr("fourth_asr.http_service.request_event", broken_request_log)
+    with TestClient(app(ReplayBackend(["one", "two", WAIT]))) as client:
+        assert_src(audio(client, "ongoing"), "one")
+        assert client.get("/health").json()["in_flight"] == 0
+        assert_src(audio(client, "ongoing"), "two")
+        assert_src(client.post(BASE + "ongoing/end"), "")
+
+
+def test_unexpected_decode_exception_is_one_gap_inside_one_packet():
+    class Model:
+        replies = iter(["one", ArithmeticError("bad score"), " three", " four", WAIT])
+
+        def generate(self, messages, audios):
+            reply = next(self.replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    with TestClient(app(Model())) as client:
+        response = audio(client, "ongoing", 3 * STEP)
+        assert_src(response, "one three")
+        assert response.headers["X-ASR-Gap-Count"] == "1"
+        gap, = client.get(BASE + "ongoing/result").json()["gaps"]
+        assert (gap["start_seconds"], gap["end_seconds"]) == (.5, 1)
+        assert_src(audio(client, "ongoing"), " four")
+
+
+@pytest.mark.parametrize("resume_with_audio", [True, False])
+def test_unexpected_end_worker_exception_keeps_same_meeting(monkeypatch, resume_with_audio):
+    original = Meeting.process
+    first_end = True
+
+    def fail_once(self, pcm, ending, trace, silence_ms=None):
+        nonlocal first_end
+        if ending and first_end:
+            first_end = False
+            raise RuntimeError("unexpected worker exception")
+        return original(self, pcm, ending, trace, silence_ms)
+
+    monkeypatch.setattr(Meeting, "process", fail_once)
+    with TestClient(app(ReplayBackend(["one", "two", WAIT]))) as client:
+        path = BASE + "ongoing"
+        # Half a turn is buffered and accepted before the failed finish request.
+        assert_src(audio(client, "ongoing", STEP + STEP // 2), "one")
+        assert client.post(path + "/end").status_code == 500
+        assert client.get("/health").json()["active_meetings"] == 1
+        if resume_with_audio:
+            assert_src(audio(client, "ongoing"), "two")
+            turn, = client.get(path + "/result").json()["turns"]
+            assert (turn["turn"], turn["start_seconds"], turn["end_seconds"]) == (3, .75, 1.25)
+        assert_src(client.post(path + "/end"), "")
+        assert client.get("/health").json()["active_meetings"] == 0
 
 
 def test_length_gap_in_a_multi_turn_packet_preserves_commits_and_continues():

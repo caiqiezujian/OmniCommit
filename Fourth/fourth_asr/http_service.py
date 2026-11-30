@@ -50,8 +50,8 @@ class HTTPStreamSession(FourthStreamSession):
     def _decode_turn(self, history, pcm, end_of_audio):
         try:
             return super()._decode_turn(history, pcm, end_of_audio)
-        except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError) as exc:
-            if not getattr(self.backend, "ready", True):
+        except Exception as exc:
+            if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
                 raise
             # The shared worker is still accepting requests. Consume this input once and
             # report the missing reply without discarding the rest of its HTTP packet.
@@ -200,8 +200,11 @@ class PacketRequest:
             self.archive.event(self.request_id, event, operation=self.operation, **fields)
 
     def log(self, event, *, level=logging.INFO, **fields):
-        request_event(event, level=level, meeting_id=self.meeting_id[:256], request_id=self.request_id,
-                      operation=self.operation, peer=self.peer, **fields)
+        try:
+            request_event(event, level=level, meeting_id=self.meeting_id[:256], request_id=self.request_id,
+                          operation=self.operation, peer=self.peer, **fields)
+        except Exception:
+            logger.exception("Could not log %s for request %s", event, self.request_id)
         self.debug(event, peer=self.peer, **fields)
 
     def reject(self, code, detail, reason, **fields):
@@ -253,6 +256,26 @@ class Meeting:
     packet_period_remove_threshold_ms: float = DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS
     consecutive_waits: int = 0
     recording_audio: bool = False
+
+    def resume_after_packet_error(self):
+        """Discard uncertain context while keeping this meeting's clock, ID and journal."""
+        old = self.session
+        consumed_samples = round(old.heard_seconds * SAMPLE_RATE)
+        missing = max(0, self.received_samples - consumed_samples)
+        step = round(old.options.chunk_seconds * SAMPLE_RATE)
+        # A failure can happen before decoding, after committing a turn or during EOS.
+        # Count only the accepted audio that has not already advanced the stream.
+        resume_turn = old.turn_count + (missing + step - 1) // step
+        fresh = HTTPStreamSession(old.backend, old.options)
+        fresh.turn_count = resume_turn
+        fresh.heard_seconds = self.received_samples / SAMPLE_RATE
+        fresh._last_gap_end = fresh.heard_seconds
+        fresh.last_text_end = old.last_text_end
+        self.session = fresh
+        old.close()
+        self.tail = None
+        self.tail_silence_ms = None
+        self.consecutive_waits = 0
 
     def record_turn_audio(self, trace, turn, *, model_wait):
         pcm = self.session.current_turn_audio
@@ -355,7 +378,7 @@ class Meeting:
             code, error = 200, None
         except Exception as exc:
             # Some earlier turns in this same HTTP packet may have committed.
-            # Preserve them for the caller, then retire this meeting.
+            # Preserve them for the caller. Dispatch will reset the uncertain window.
             code, status, error = 500, "error", str(exc)
             trace.log_processing_error(exc)
         text = "".join(turn["display_text"] for turn in turns)
@@ -506,8 +529,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            reason = "failed" if body["status"] == "error" else body["status"]
-            trace.reject(409, "Meeting has ended, failed or expired. Use a new meeting_id", reason,
+            trace.reject(409, "Meeting has ended or expired. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
@@ -522,10 +544,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         if len(reserved) >= max_in_flight:
             trace.reject(429, "Inference capacity reached; packet not accepted", "inference_capacity")
         reserved[key] = trace
-        trace.log("request_started")
 
     async def dispatch(meeting, pcm, ending, trace, upload_ms, silence_ms):
         try:
+            meeting.received_samples += len(pcm)
             try:
                 outcome = await asyncio.get_running_loop().run_in_executor(
                     executor, meeting.process, pcm, ending, trace, silence_ms)
@@ -533,10 +555,18 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 trace.log_processing_error(exc)
                 outcome = (500, {"meeting_id": meeting.meeting_id, "status": "error", "action": None,
                                  "text": "", "error": str(exc), "turns": []})
+            code, body = outcome
+            if code >= 500:
+                meeting.resume_after_packet_error()
+                body.update(heard_seconds=meeting.session.heard_seconds, buffered_seconds=0.,
+                            resume_turn=meeting.session.turn_count + 1)
+                trace.note("会议继续", 下一轮=body["resume_turn"], 下包起点_s=body["heard_seconds"],
+                           原因="当前包处理异常，已重置转录窗口")
             meeting.last = outcome
             meeting.last_request_id = trace.request_id
             meeting.touched = time.monotonic()
-            code, body = outcome
+            if ending and code == 200:
+                retire(meeting, outcome)
             trace.log("request_finished", level=logging.ERROR if code >= 500 else logging.INFO,
                       status_code=code, status=body["status"], action=body["action"],
                       audio_seconds=round(len(pcm) / SAMPLE_RATE, 6), turns=len(body["turns"]),
@@ -547,8 +577,6 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             if trace.detailed:
                 trace.debug("response", status_code=code, body={"src": body["text"]} if code == 200 else body,
                             heard_seconds=body.get("heard_seconds"), buffered_seconds=body.get("buffered_seconds"))
-            if ending or outcome[0] >= 400:
-                retire(meeting, outcome)
             return outcome
         finally:
             meeting.job = None
@@ -569,6 +597,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         reserve(trace)
         job = None
         try:
+            trace.log("request_started")
             if ending:
                 trace.note("结束请求")
                 pcm = np.empty(0, dtype=np.float32)
@@ -600,10 +629,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                                 max_new_tokens=getattr(backend, "max_new_tokens", None))
             if trace.archive is not None and not ending:
                 start = meeting.received_samples
-                meeting.received_samples += len(pcm)
-                trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, meeting.received_samples / SAMPLE_RATE],
+                trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, (start + len(pcm)) / SAMPLE_RATE],
                            上报静音_ms=silence_ms)
-                trace.debug("packet_audio", start_sample=start, end_sample=meeting.received_samples,
+                trace.debug("packet_audio", start_sample=start, end_sample=start + len(pcm),
                             sample_rate=SAMPLE_RATE, silence_ms=silence_ms,
                             buffered_before_samples=0 if meeting.tail is None else len(meeting.tail))
             trace.phase = "processing"

@@ -10,6 +10,8 @@
 
 普通的单轮异常保留当前窗口和该轮音频，模型历史以 `WAIT` 占位，逐轮诊断中的 `action` 为 `null`。若模型输入超出上下文预算，服务记录缺口并清空该会议的超限窗口，下一轮从新音频继续。若仅文本结束轮产生异常，服务仍返回同包中已转录的短尾音频正文，并正常结束会议。
 
+如果已接收的包遇到逐轮保护之外的异常，HTTP 500 只表示本次处理失败，**下一包继续使用原会议号**。记录响应头 `X-Request-ID`，并把错误响应中 `text` 已提交的正文追加一次。服务放弃不可信的推理窗口，从该包末尾的录音时间接收新音频。直接发送下一包即可，重发整包可能导致重复转录。若 `/end` 返回 500，会议仍保留，可用原 ID 再次收尾。只有成功收尾或空闲过期才结束该场次。
+
 多会议并发时，如果 vLLM 丢失一条结束回复，且引擎的活动请求表能唯一定位该请求，其他会议继续转录。开启 `--recovery` 后，若某场会议的辅助语音检测器在运行中抛错，记录一次警告并停用该场的辅助检测，主模型的结果仍然返回。
 
 Fourth 在模型历史和逐轮日志的 `text` 中保留 `<|SPK_CHANGE|>`。需要换人位置的 HTTP 客户端可在当前请求完成后、发送下一包之前读取 `GET /v1/meetings/{meeting_id}/result`，其中 `turns[].transcript_parts` 给出每段的 `text` 和布尔值 `speaker_change`。WebSocket 的 `result` 事件也包含 `transcript_parts`，网页据此在换人处另起一段。
@@ -65,6 +67,7 @@ PACKET_PERIOD_THRESHOLD_MS=150
 ### Python 对接示例
 
 ~~~python
+import logging
 import requests
 
 meeting = "http://服务器内网IP:18892/v1/meetings/meeting-001"
@@ -75,6 +78,13 @@ def transcribe(audio_base64, tail_silence=None):
     if tail_silence is not None:
         packet["tail_silence"] = tail_silence  # 秒
     response = requests.post(meeting + "/chunks", json=packet, timeout=60)
+    if response.status_code == 500:
+        # 已接收的包处理失败时仍可提交部分正文。下一次调用发送下一包新音频。
+        outcome = response.json()
+        if outcome.get("status") == "error" and "text" in outcome:
+            logging.error("ASR packet failed, request_id=%s: %s",
+                          response.headers.get("X-Request-ID"), outcome.get("error"))
+            return outcome["text"]
     response.raise_for_status()
     return response.json()["src"]
 
@@ -126,7 +136,7 @@ vLLM 按会议独立交付解码结果。例如 A 的一秒音频得到 `WAIT`�
 
 启动后查看 `GET /health`，`scheduling_mode` 为 `continuous` 表示已启用。此模式下 `batch_stats.model_batches` 统计接入新解码请求的组数，`largest_batch` 是已交给引擎且尚未完成的请求数峰值，`queued_decodes` 是仍在服务队列中的轮数。
 
-服务检测到 vLLM 引擎进程退出或底层解码调度失败后，`GET /health` 会报告 `ready: false`。当时正在解码或等待解码的请求返回 HTTP 500，此后新发的音频包返回 HTTP 503。重启服务后可以用新的会议 ID 继续。
+服务检测到共享 vLLM 引擎退出或底层调度失效后，`GET /health` 会报告 `ready: false`。当时正在解码或排队的请求可能返回 HTTP 500，引擎不可用期间新请求返回 HTTP 503。重启服务会清空内存中的会议上下文。
 
 音频格式错误或超长、同一会议重叠发包、容量已满、引擎失败，都会返回相应的非 200 状态码。网络超时时，已经接收的包可能仍在处理，重复 POST 会有重复转录的风险。部署方排查截断时可以查看服务日志或最近一包的诊断记录 `GET /v1/meetings/{meeting_id}/result`。正常对接只用两个 POST 接口。
 
@@ -153,7 +163,7 @@ jq -c --arg r '替换为请求ID' \
 ~~~
 
 - `request_rejected` 且 `reason=in_flight` 表示本次请求被拒绝。用 `blocking_request_id` 查上一条请求。`blocking_operation` 标识正在执行的操作，`blocking_phase=upload` 表示还在收包，`processing` 表示正在处理。每个会议串行发包，最后一包返回后再调用 `/end`。
-- `reason=ended`、`failed`、`expired` 分别表示会议已经结束、处理失败、空闲过期。用 `last_request_id` 回查该会议最后一次请求，新会议分配新的 ID。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
+- `reason=ended` 表示该会议已成功收尾，`reason=expired` 表示空闲过期。这两种情况使用新的会议 ID 开始下一场。用 `last_request_id` 可回查此前的请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
 - 成功请求的 `request_finished` 给出耗时 `duration_ms` 和新增文本的字符数 `src_chars`。`src_chars=0` 是有效结果。如果前一包在客户端超时，服务器可能仍在处理，先查该会议的日志或 `GET /v1/meetings/{meeting_id}/result`。该接口返回最近一包的状态，自动重发同一包可能重复转录。
 
 ### 按会议号查看逐轮转录
