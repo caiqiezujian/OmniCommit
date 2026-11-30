@@ -94,11 +94,13 @@ cd /data/yb/Code/OmniCommit
 bash Fourth/start_http.sh
 ~~~
 
+不带参数时，脚本用 `nohup` 在后台加载模型，打印进程 PID 和日志路径后立即交还终端。加载进度和报错会追加到 `Fourth/logs/http-server.log`。查看实时日志可以用 `tail -f Fourth/logs/http-server.log`，按 Ctrl+C 退出查看。模型加载完成后检查服务是否就绪。
+
 ~~~bash
 curl -fsS http://127.0.0.1:18892/health
 ~~~
 
-服务就绪后，健康检查中的 `action_protocol` 应为 `speaker`。显式运行 `bash Fourth/start_http.sh MODEL [参数...]` 时，使用调用方的 GPU 环境和命令行参数。网页的启动参数仍在 `Fourth/web_config.sh`。
+服务就绪后，健康检查中的 `action_protocol` 应为 `speaker`。要停止后台服务，运行 `kill <PID>`，将占位符替换为启动时打印的数字。需要前台运行时，用 `bash Fourth/start_http.sh --foreground` 读取同一份配置。显式运行 `bash Fourth/start_http.sh MODEL [参数...]` 时，在前台使用调用方的 GPU 环境和命令行参数。网页的启动参数在 `Fourth/web_config.sh`。
 
 HTTP 默认按 1 秒步长解码，单包最长 8 秒。如果对方每包最长 30 秒，将配置中的 `--max-packet-seconds` 改为 `30`。默认每轮输出上限 512 token，总上下文 4352 token，音频窗口 60 秒，每次裁剪 50 秒。默认最多保留 16 场会议、同时接收或处理 8 个请求、每批至多 4 路。前端或其他服务已在使用 GPU 时，应按 `nvidia-smi` 的实际空闲显存选卡。
 

@@ -3,9 +3,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -104,15 +106,15 @@ def shell_launcher(tmp_path):
                              "CUDA_VISIBLE_DEVICES": "2", "MSYS2_ARG_CONV_EXCL": "*"},
         )
         assert proc.returncode == 0, proc.stderr
-        return json.loads(proc.stdout)
+        return proc.stdout
 
     return fourth, recipe, run
 
 
-def test_no_arguments_load_the_shipped_http_config(shell_launcher):
+def test_foreground_loads_the_shipped_http_config(shell_launcher):
     fourth, recipe, run = shell_launcher
     shutil.copy(fourth / "http_config.sh", recipe)
-    cwd, gpu, args = run()
+    cwd, gpu, args = json.loads(run("--foreground"))
     assert Path(cwd) == recipe
     assert gpu == "6"
     assert args[args.index("--model") + 1].endswith("sft-checkpoint-2721")
@@ -133,7 +135,7 @@ def test_enabling_packet_punctuation_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"PACKET_PERIOD_REMOVE_THRESHOLD_MS=100", b"PACKET_PERIOD_REMOVE_THRESHOLD_MS=80")
     config = config.replace(b"HTTP_EVENT_LOG_MODE=readable", b"HTTP_EVENT_LOG_MODE=detailed")
     (recipe / "http_config.sh").write_bytes(config)
-    _, _, args = run()
+    _, _, args = json.loads(run("--foreground"))
     assert args.count("--packet-period-to-comma") == 1
     assert args[args.index("--packet-period-threshold-ms") + 1] == "500"
     assert args[args.index("--packet-period-remove-threshold-ms") + 1] == "80"
@@ -146,7 +148,7 @@ def test_editing_http_config_preserves_arguments_containing_spaces(shell_launche
         b"CUDA_VISIBLE_DEVICES=3\nASR_MODEL='models/checkpoint with spaces'\n"
         b"HTTP_ARGS=(--host 127.0.0.1 --port 18899 --debug-dir 'event logs')\n"
     )
-    cwd, gpu, args = run()
+    cwd, gpu, args = json.loads(run("--foreground"))
     assert Path(cwd) == recipe
     assert gpu == "3"
     assert args == ["--model", "models/checkpoint with spaces", "--host", "127.0.0.1",
@@ -155,7 +157,40 @@ def test_editing_http_config_preserves_arguments_containing_spaces(shell_launche
 
 def test_explicit_http_arguments_still_work_without_config(shell_launcher, tmp_path):
     _, _, run = shell_launcher
-    cwd, gpu, args = run("models/original path", "--port", "18899")
+    cwd, gpu, args = json.loads(run("models/original path", "--port", "18899"))
     assert Path(cwd) == tmp_path
     assert gpu == "2"
     assert args == ["--model", "models/original path", "--host", "0.0.0.0", "--port", "18899"]
+
+
+def test_no_arguments_return_while_http_server_is_running_and_append_both_streams(shell_launcher):
+    fourth, recipe, run = shell_launcher
+    shutil.copy(fourth / "http_config.sh", recipe)
+    log = recipe / "logs/http-server.log"
+    log.parent.mkdir()
+    log.write_text("previous launch\n", encoding="utf-8")
+    (recipe / "tools/serve_http.py").write_text(
+        "from pathlib import Path\n"
+        "import os, sys, time\n"
+        "assert sys.stdin.read(1) == ''\n"
+        "limit = time.monotonic() + 10\n"
+        "while not Path('release').exists():\n"
+        "    if time.monotonic() > limit: raise RuntimeError('launcher did not return')\n"
+        "    time.sleep(.02)\n"
+        "print('gpu=' + os.environ['CUDA_VISIBLE_DEVICES'])\n"
+        "print('server stderr', file=sys.stderr)\n",
+        encoding="utf-8",
+    )
+    try:
+        notice = run()
+    finally:
+        (recipe / "release").touch()
+    assert re.search(r"\bPID=[1-9][0-9]*\b", notice)
+    assert "logs/http-server.log" in notice
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if log.read_text(encoding="utf-8").splitlines() == ["previous launch", "gpu=6", "server stderr"]:
+            break
+        time.sleep(.02)
+    else:
+        pytest.fail(log.read_text(encoding="utf-8"))
