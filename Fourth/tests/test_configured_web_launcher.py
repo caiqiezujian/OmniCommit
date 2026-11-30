@@ -25,6 +25,7 @@ def launch(tmp_path):
     tools = recipe / "tools"
     tools.mkdir(parents=True)
     shutil.copy(FOURTH / "start_server.sh", recipe)
+    shutil.copy(FOURTH / "web_config.sh", recipe)
     (tools / "serve_web.py").write_text(
         "import json, os, sys\nprint(json.dumps([os.getenv('CUDA_VISIBLE_DEVICES'), sys.argv[1:]]))\n",
         encoding="utf-8",
@@ -33,7 +34,7 @@ def launch(tmp_path):
     def run(args=(), config_path=None):
         if config_path is not None:
             config = (FOURTH / "web_config.sh").read_text(encoding="utf-8")
-            config = config.replace("/data/yb/models/silero_vad.onnx", config_path)
+            config = config.replace("SILERO_VAD_MODEL=''", f"SILERO_VAD_MODEL='{config_path}'")
             (recipe / "web_config.sh").write_bytes(config.encode("utf-8"))
         return subprocess.run(
             [str(bash), "Fourth/start_server.sh", *args], cwd=tmp_path, capture_output=True,
@@ -51,7 +52,7 @@ def test_no_args_read_config_and_only_pass_silero_when_enabled(launch, gate):
     if gate:
         (recipe / model).parent.mkdir()
         (recipe / model).touch()
-    proc = run(config_path=model if gate else "")
+    proc = run(config_path=model if gate else None)
     assert proc.returncode == 0, proc.stderr
     gpu, args = json.loads(proc.stdout)
     assert gpu == "6"

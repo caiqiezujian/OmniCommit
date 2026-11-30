@@ -76,15 +76,17 @@ class MediaUpload:
 
     def decode(self, ffmpeg='ffmpeg', timeout=3600, *, local_source=None):
         """Decode an upload, or an explicitly supplied local CLI file, into temporary PCM."""
-        if self.ready or self.claimed or (local_source is None and not self.size):
-            raise MediaError('Upload is empty or already decoded')
         source = self.raw_path if local_source is None else Path(local_source)
+        size = self.size if local_source is None else source.stat().st_size
+        if self.ready or self.claimed or not size:
+            raise MediaError('Upload is empty or already decoded')
+        if size > self.max_bytes:
+            raise MediaError('Upload exceeds configured byte limit')
         fmt = _container(source)
         command = [ffmpeg, '-nostdin', '-hide_banner', '-v', 'error',
                    '-protocol_whitelist', 'file,pipe', '-f', fmt, '-i', str(source),
                    '-map', '0:a:0', '-vn', '-sn', '-dn']
-        if local_source is None:
-            command.extend(['-t', str(self.max_seconds + 1)])
+        command.extend(['-t', str(self.max_seconds + 1)])
         command.extend(['-ac', '1', '-c:a', 'pcm_s16le', '-rf64', 'auto', '-f', 'wav', '-y', str(self.pcm_path)])
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -95,7 +97,7 @@ class MediaUpload:
             raise MediaError('Audio decoding failed: ' + result.stderr.decode('utf-8', 'replace')[-1000:])
         info = sf.info(str(self.pcm_path))
         if (info.channels != 1 or info.samplerate <= 0 or info.frames <= 0
-                or (local_source is None and info.frames / info.samplerate > self.max_seconds + 1e-9)):
+                or info.frames / info.samplerate > self.max_seconds + 1e-9):
             raise MediaError('Audio is empty, corrupt, or exceeds configured duration')
         self.samples = info.frames
         self.sample_rate = info.samplerate

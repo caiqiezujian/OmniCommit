@@ -3,11 +3,14 @@ from importlib.util import module_from_spec, spec_from_file_location
 from collections import Counter
 import json
 from pathlib import Path
+import shutil
 import threading
 from types import SimpleNamespace
 import wave
 
 import pytest
+from contextlib import nullcontext
+from functools import partial
 
 
 ENTRY = Path(__file__).resolve().parents[1] / "tools" / "transcribe_manifests.py"
@@ -282,10 +285,10 @@ def test_batch_wide_generate_error_can_recover_on_single_wav(tmp_path, monkeypat
     original_attempt = runner.transcribe_attempt
     original_batch = runner.BatchBackend
 
-    def attempt(row, directory, backend, options, chunk_ms, number, workers):
+    def attempt(row, directory, decode_file, number, workers):
         if workers == 2:
             barrier.wait(timeout=5)
-        return original_attempt(row, directory, backend, options, chunk_ms, number, workers)
+        return original_attempt(row, directory, decode_file, number, workers)
 
     monkeypatch.setattr(runner, "transcribe_attempt", attempt)
     monkeypatch.setattr(runner, "BatchBackend",
@@ -297,3 +300,155 @@ def test_batch_wide_generate_error_can_recover_on_single_wav(tmp_path, monkeypat
     assert failure_rows(tmp_path) == []
     output = capsys.readouterr().out
     assert "vLLM.generate(batch=2)" in output and output.count("[恢复]") == 2
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Web file evaluation requires FFmpeg")
+def test_web_cli_writes_recovered_text_and_separates_silence(tmp_path, monkeypatch, capsys):
+    runner_options = ["--backend replay", "--protocol speaker", "--chunk-ms 1000",
+                      "--recovery", "--recovery-voiced-seconds 2"]
+    config = tmp_path / "web_config.sh"
+    config.write_text("ASR_MODEL='test model'\nCUDA_VISIBLE_DEVICES=3\n"
+                      "SILERO_VAD_MODEL='test gate.onnx'\nSILERO_QUIET_THRESHOLD=.1\nWEB_ARGS=("
+                      + " ".join(runner_options) + ")\n", encoding="utf8")
+    (tmp_path / "test gate.onnx").touch()
+    manifest = write_manifest(tmp_path, "de", [{"audio": "spoken.wav", FIELD: "old", "text": "REFERENCE"},
+                                               {"audio": "silent.wav", FIELD: "stale"}], "jsonl")
+    make_wav(manifest.parent, "spoken.wav", 3, sample=512)
+    make_wav(manifest.parent, "silent.wav", 1, sample=0)
+
+    class Gate:
+        def observe(self, pcm, *, final):
+            return SimpleNamespace(kind="speech" if pcm.any() else "quiet", peak_probability=float(pcm.any()))
+
+    streams = []
+
+    class VadModel:
+        def __init__(self, path, **kw):
+            assert path == tmp_path / "test gate.onnx"
+
+        def new_stream(self):
+            streams.append(Gate())
+            return streams[-1]
+
+    class Activity:
+        def observe(self, pcm):
+            return 0, len(pcm)
+
+    class Model:
+        replies = iter([WAIT, WAIT, DIRECT + SPK_CHANGE + "C", WAIT])
+
+        def generate(self, messages, audios):
+            assert "REFERENCE" not in str(messages)
+            assert threading.current_thread() is threading.main_thread()
+            return {"text": next(self.replies)}
+
+        def generate_with_prefix(self, messages, audios, prefix):
+            assert [msg["role"] for msg in messages] == ["system", "user"]
+            assert len(audios) == 1 and len(audios[0]) == 32000 and prefix == DIRECT
+            return {"text": DIRECT + "AB"}
+
+    loads = []
+    def load(args):
+        assert args.protocol == "speaker" and args.enable_recovery
+        loads.append(args.model)
+        return Model()
+
+    monkeypatch.setattr(runner, "LANGUAGES", ["de"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr("fourth_asr.web_eval_settings.build_backend", load)
+    monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel", VadModel)
+    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Activity)
+    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
+
+    assert runner.main(["--web-config", str(config), "--root", str(tmp_path), "--field", FIELD]) == 1
+    assert loads == [tmp_path / "test model"] and len(streams) == 4
+    assert read_rows(manifest) == [{"audio": "spoken.wav", FIELD: "AB\nC", "text": "REFERENCE"},
+                                  {"audio": "silent.wav", FIELD: ""}]
+    failed, = failure_rows(tmp_path)
+    assert failed["mode"] == "web_file" and failed["batch_size"] == 1
+    assert len(failed["attempts"]) == 3
+    assert all(a["status"] == "silence_gated" and a["gated_turns"] == 2 and a["wait_replies"] == 0
+               for a in failed["attempts"])
+    assert "补识别出字 1 条 / 1 轮" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Web file evaluation requires FFmpeg")
+@pytest.mark.parametrize("recovery", [False, True])
+def test_cli_with_silero_off_sends_every_chunk_and_respects_recovery(tmp_path, monkeypatch, recovery):
+    config = tmp_path / "web_config.sh"
+    flag = "--recovery" if recovery else "--no-recovery"
+    config.write_text("ASR_MODEL=fixture\nSILERO_VAD_MODEL=''\n"
+                      f"WEB_ARGS=(--backend replay --protocol speaker {flag} --recovery-voiced-seconds 2)\n")
+    manifest = write_manifest(tmp_path, "de", [{"audio": "mixed.wav"}], "json")
+    audio_dir = manifest.parent / "splited_audios"
+    audio_dir.mkdir()
+    with wave.open(str(audio_dir / "mixed.wav"), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(32000) + b"\x01\x00" * 48000)
+    primary = []
+    forced = []
+
+    class Activity:
+        def __init__(self):
+            assert recovery
+        def observe(self, pcm):
+            return (0, len(pcm)) if pcm.any() else (None, 0)
+
+    class Model:
+        def generate(self, messages, audios):
+            if messages[-1]["content"] == EOS:
+                return {"text": WAIT}
+            primary.append(bool(audios[-1].any()))
+            return {"text": DIRECT + "Tail." if len(primary) == 4 else WAIT}
+        def generate_with_prefix(self, messages, audios, prefix):
+            forced.append(prefix)
+            return {"text": DIRECT + "Start. "}
+
+    monkeypatch.setattr(runner, "LANGUAGES", ["de"])
+    monkeypatch.setattr("fourth_asr.web_eval_settings.build_backend", lambda args: Model())
+    monkeypatch.setattr("fourth_asr.silero_vad.SileroVadModel", lambda *a, **kw: pytest.fail("Silero loaded"))
+    monkeypatch.setattr("fourth_asr.recovery.check_recovery_dependencies", lambda: None)
+    monkeypatch.setattr("fourth_asr.recovery.SpeechActivity", Activity)
+    assert runner.main(["--web-config", str(config), "--root", str(tmp_path), "--field", FIELD]) == 0
+    assert primary == [False, True, True, True]
+    assert forced == ([DIRECT] if recovery else [])
+    assert read_rows(manifest)[0][FIELD] == ("Start. Tail." if recovery else "Tail.")
+
+
+@pytest.mark.parametrize("complete_last", [True, False])
+def test_web_retry_keeps_one_committed_transcript_after_gap_or_late_error(tmp_path, monkeypatch, complete_last):
+    path = write_manifest(tmp_path, "de", [{"audio": "one.wav"}], "json")
+    make_wav(path.parent, "one.wav", 2)
+    calls = []
+
+    def turns(*args, **kwargs):
+        attempt = len(calls) + 1
+        calls.append(attempt)
+        def event(i, body, action, **extra):
+            return dict(turn=i, event="audio", end_seconds=i, action=action, display_text=body,
+                        text=DIRECT + body if action == "DIRECT" else WAIT,
+                        transcript_parts=[dict(text=body, speaker_change=False)] if body else [], **extra)
+        if attempt == 1:
+            yield event(1, "Before", "DIRECT")
+            yield event(2, "", None, truncation={"status": "gap", "source_start_seconds": 1, "source_end_seconds": 2})
+        elif attempt == 2:
+            yield event(1, "Partial", "DIRECT")
+            raise ValueError("invalid EOF reply")
+        elif complete_last:
+            yield event(1, "Complete", "DIRECT")
+        yield event(3, "", "WAIT")
+
+    monkeypatch.setattr(runner, "iter_web_file_turns", turns)
+    settings = SimpleNamespace(options=None, ffmpeg="ffmpeg", new_silence_detector=lambda: None)
+    decode = partial(runner.web_transcript, backend=object(), settings=settings)
+    failures = runner.evaluate(tmp_path, FIELD, ["de"], lambda: nullcontext(decode), 1, {"mode": "web_file"})
+    assert calls == [1, 2, 3]
+    assert failures == int(not complete_last)
+    assert read_rows(path)[0][FIELD] == ("Complete" if complete_last else "Partial")
+    if complete_last:
+        assert not failure_rows(tmp_path)
+    else:
+        row, = failure_rows(tmp_path)
+        assert row["kind"] == "partial_transcript" and row["retained_attempt"] == 2
+        assert [a["status"] for a in row["attempts"]] == ["partial_gap", "partial_error", "all_wait"]
+        assert row["attempts"][0]["gaps"] == [{"turn": 2, "start_seconds": 1, "end_seconds": 2}]

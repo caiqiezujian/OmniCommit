@@ -2,9 +2,9 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
-# Set this to the existing ONNX file visible inside the container.
-# Set to '' to switch off pre-decode silence filtering.
-SILERO_VAD_MODEL='/data/yb/models/silero_vad.onnx'
+# The deployed Web UI sends audio to Omni with pre-decode silence filtering off.
+# To enable Silero explicitly, set this to the ONNX file inside the container.
+SILERO_VAD_MODEL=''
 # Frames scoring above this value keep the current ASR turn eligible for decoding.
 SILERO_QUIET_THRESHOLD=0.10
 

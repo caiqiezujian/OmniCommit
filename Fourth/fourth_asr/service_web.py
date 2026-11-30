@@ -18,27 +18,7 @@ import numpy as np
 
 from .runtime.media import MediaCursor, MediaStore
 from .service_session import FourthStreamSession
-
-
-def annotate_file_result(row, cursor, source_start, source_end):
-    row["source_start_seconds"] = source_start
-    row["source_end_seconds"] = source_end
-    gap = row.get("truncation", {})
-    if gap.get("status") != "gap":
-        return
-    for key in ("start_seconds", "end_seconds"):
-        value = gap[key]
-        if value == row["end_seconds"]:
-            absolute = source_end
-        elif value == row["start_seconds"]:
-            absolute = source_start
-        else:
-            # Earlier completed turns lie on the chunk grid. MediaCursor rounds
-            # each nominal millisecond boundary up to a whole source frame.
-            rate = cursor.upload.sample_rate
-            frame_offset = (round(value * 1000) * rate + 999) // 1000
-            absolute = (cursor.start_frame + frame_offset) / rate
-        gap["source_" + key] = absolute
+from .web_file_transcription import decode_file_turn
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
@@ -251,7 +231,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                                                        "source_heard_seconds": source_heard})
                             break
                         attempted_source_end = source_heard
-                        call = lambda: session.step(end_of_audio=True)
+                        if cursor is None:
+                            call = lambda: session.step(end_of_audio=True)
                     elif event.get("type") == "file_next":
                         if cursor is None:
                             raise ValueError("file_next requires an uploaded file session")
@@ -265,9 +246,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         if raw is None:
                             await websocket.send_json({"type": "file_done" if cursor.finished else "file_wait"})
                             continue
-                        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
                         attempted_source_end = cursor.position / upload.sample_rate
-                        call = lambda: session.step(pcm, final_chunk=cursor.finished)
                     elif event.get("type") == "control":
                         try:
                             op = event.get("op")
@@ -282,6 +261,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         continue
                     else:
                         raise ValueError("Unknown message type")
+                if cursor is not None:
+                    call = lambda: decode_file_turn(session, cursor, raw, source_heard, attempted_source_end)
                 submitted = time.perf_counter()
                 def run():
                     begin = time.perf_counter()
@@ -293,9 +274,6 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 result = await asyncio.shield(task)
                 task = None
                 if cursor is not None:
-                    # Track the decoded source frames separately. The model sees
-                    # session-relative 16 kHz packets; a short tail may round differently.
-                    annotate_file_result(result, cursor, source_heard, attempted_source_end)
                     source_heard = attempted_source_end
                     attempted_source_end = None
                 result["new_segments"] = []
