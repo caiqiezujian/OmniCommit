@@ -9,9 +9,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fourth_asr.http_logging import DEFAULT_REQUEST_LOG, open_request_log
-from fourth_asr.packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
-                                          resolve_remove_threshold)
 from fourth_asr.runtime.stream_cli import add_runtime_arguments, runtime_options
+from fourth_asr.http_repetition import DEFAULT_REPETITION_TURNS
 from fourth_asr.service_backend import build_backend, detect_model_protocol
 from fourth_asr.service_session import FourthStreamOptions
 
@@ -38,18 +37,12 @@ def main(argv=None):
                         help="After consecutive WAITs, prefill DIRECT on the next audio turn's only decode")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
                         help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
-    parser.add_argument("--packet-period-to-comma", action=argparse.BooleanOptionalAction, default=False,
-                        help="Edit the last committed sentence period once per measured HTTP packet (default off)")
-    parser.add_argument("--packet-period-threshold-ms", type=float, default=DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
-                        help="Strict upper bound on packet silence for replacing the final period, "
-                             "in milliseconds (default: %(default)s)")
-    parser.add_argument("--packet-period-remove-threshold-ms", type=float,
-                        help=f"Remove a packet-final sentence period in any language below this silence in milliseconds "
-                             f"(default {DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS}, capped at the upper threshold)")
     parser.add_argument("--max-meetings", type=int, default=16,
                         help="Number of meeting histories kept concurrently")
     parser.add_argument("--max-in-flight", type=int, default=8,
                         help="Maximum number of simultaneous meeting operations accepted")
+    parser.add_argument("--repetition-turns", type=int, default=DEFAULT_REPETITION_TURNS,
+                        help="Retry after this many nonempty turns repeat one phrase (minimum 2; WAITs do not count)")
     parser.add_argument("--batch-size", dest="max_batch_size", type=int, default=4,
                         help="Maximum number of meeting decodes active in vLLM at once")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0,
@@ -65,6 +58,8 @@ def main(argv=None):
         print("--response-timeout-ms is obsolete: successful POST requests wait for src.", file=sys.stderr)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be in 1..65535")
+    if args.repetition_turns < 2:
+        parser.error("--repetition-turns must be at least 2")
     if args.backend != "replay" and args.model is None:
         parser.error("--model is required for real inference")
     if min(args.max_meetings, args.max_in_flight, args.max_batch_size) < 1:
@@ -76,8 +71,6 @@ def main(argv=None):
     if not math.isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:
         parser.error("--batch-wait-ms must be nonnegative and finite")
     try:
-        args.packet_period_remove_threshold_ms = resolve_remove_threshold(args.packet_period_threshold_ms,
-                                                                         args.packet_period_remove_threshold_ms)
         args.chunk_seconds = args.chunk_ms / 1000
         args.max_window_seconds = args.window_seconds
         if args.backend != "replay":
@@ -113,10 +106,7 @@ def main(argv=None):
                   f"{args.debug_dir.expanduser().absolute()}/<meeting>/<session>/events.jsonl",
                   file=sys.stderr, flush=True)
         app = create_app(load_model, options, max_meetings=args.max_meetings, max_in_flight=args.max_in_flight,
-                         packet_period_to_comma=args.packet_period_to_comma,
-                         packet_period_threshold_ms=args.packet_period_threshold_ms,
-                         packet_period_remove_threshold_ms=args.packet_period_remove_threshold_ms,
-                         idle_timeout_seconds=args.idle_timeout_seconds,
+                         idle_timeout_seconds=args.idle_timeout_seconds, repetition_turns=args.repetition_turns,
                          max_packet_seconds=args.max_packet_seconds, upload_timeout_seconds=args.upload_timeout_seconds,
                          debug_dir=args.debug_dir, debug_model=str(args.model) if args.model is not None else None,
                          event_log_mode=args.event_log_mode, save_wait_audio=args.save_wait_audio)

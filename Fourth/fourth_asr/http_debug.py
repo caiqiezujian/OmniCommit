@@ -165,6 +165,8 @@ def window_change_fields(result):
         truncation.get("status"), "窗口达到上限")
     if truncation.get("preserve_history"):
         reason = "窗口达到上限"
+    if result.get("repetition", {}).get("history_cropped"):
+        reason = "重复正文触发局部窗口"
 
     def interval(begin, stop):
         return [round(begin, 7), round(stop, 7)] if begin < stop else None
@@ -186,18 +188,26 @@ def turn_fields(result):
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
     repetition = result.get("repetition")
     if repetition:
-        row["重复处理"] = {
-            "触发": {"across_turns": "连续三轮重复", "within_turn": "单轮内部重复",
-                   "continued_repeat": "继续重复已拦截正文"}.get(repetition["kind"], repetition["kind"]),
+        decision = {
+            "触发": {"repeat_turns": "有正文的轮次重复同一句", "continued_repeat": "再次出现已拦截正文"}[repetition["kind"]],
+            "阈值_正文轮数": repetition["threshold"],
+            "命中轮及原文": [{"轮": item["turn"], "正文": item["text"]} for item in repetition["matched_turns"]],
             "拦截的原候选": repetition["candidate"],
-            "改为WAIT的历史轮": repetition["rewritten_turns"],
-            "重推正文": repetition.get("retry_text", ""),
-            "结果": {"accepted": "采用重推结果", "suppressed": "本轮按WAIT处理",
-                    "error": "重推失败"}.get(repetition["status"], repetition["status"]),
-            "重推耗时_ms": round(repetition["retry_seconds"] * 1000, 1),
+            "已执行局部重推": repetition["retry_attempted"],
+            "结果": {"accepted": "采用重推结果", "suppressed": "本轮按WAIT处理", "error": "重推失败"}[repetition["status"]],
+            "本轮提交正文": result["display_text"],
+            "下一轮历史起始轮": repetition["history_start_turn"],
         }
-        if repetition.get("reason"):
-            row["重复处理"]["原因"] = repetition["reason"]
+        if repetition["retry_attempted"]:
+            decision["重推输入"] = {"历史WAIT音频轮": repetition["retry_wait_turns"],
+                                   "当前音频轮": repetition["current_turn"], "预填前缀": DIRECT}
+            decision["重推正文"] = repetition["retry_text"]
+            decision["重推耗时_ms"] = round(repetition["retry_seconds"] * 1000, 1)
+        reason = repetition.get("reason")
+        if reason:
+            decision["原因"] = {"still_repeated": "重推仍只重复原句", "no_text": "重推无正文",
+                               "retry_already_used": "本轮已做过解码重试"}.get(reason, reason)
+        row["重复处理"] = decision
     recovery = result.get("recovery")
     if recovery and recovery.get("mode") == "inline":
         row["单路恢复"] = recovery["status"]
@@ -240,11 +250,6 @@ def response_fields(code, body):
         row["暂存音频_s"] = body["buffered_seconds"]
     if body.get("gaps"):
         row["解码缺口轮"] = [gap["turn"] for gap in body["gaps"]]
-    for turn in body["turns"]:
-        edit = turn.get("packet_period_edit")
-        if edit:
-            action = "删除句号" if edit["operation"] == "remove" else "句号改逗号"
-            row["标点处理"] = f"第{turn['turn']}轮{action}，{body['silence_ms']} ms < {edit['threshold_ms']} ms"
     return row
 
 

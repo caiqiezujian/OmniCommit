@@ -50,15 +50,13 @@ class RecordingBackend(VLLMBackend):
         return [SimpleNamespace(prompt_token_ids=request["prompt_token_ids"], outputs=[completion])]
 
 
-def test_retained_audio_hashes_once_across_packet_edit_rollover_and_eos(compute):
+def test_retained_audio_hashes_once_across_rollover_and_eos(compute):
     backend = RecordingBackend([DIRECT + "I agree.", WAIT, WAIT, WAIT])
     session = FourthStreamSession(backend, FourthStreamOptions(
         chunk_seconds=1, window_seconds=2, discard_seconds=1, enable_recovery=False))
     pcm = np.full(SAMPLE_RATE, .25, dtype=np.float32)
     first_id = legacy_id(pcm)
-    previous = session.packet_text_state()
-    event = session.step(pcm)
-    assert session.apply_packet_period(event, *previous, silence_ms=300, comma_ms=450, remove_ms=150)
+    session.step(pcm)
     history_audio = session.history[0].audio
     with pytest.raises(ValueError):
         history_audio.setflags(write=True)
@@ -67,7 +65,7 @@ def test_retained_audio_hashes_once_across_packet_edit_rollover_and_eos(compute)
     second_id = legacy_id(pcm)
     session.step(pcm)
     second_request = backend.requests[-1]
-    assert "I agree," in bytes(second_request["prompt_token_ids"]).decode()
+    assert "I agree." in bytes(second_request["prompt_token_ids"]).decode()
     assert np.all(second_request["multi_modal_data"]["audio"][0] == .25)
 
     tail = pcm[:200]

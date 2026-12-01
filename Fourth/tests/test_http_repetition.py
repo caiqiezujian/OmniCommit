@@ -1,5 +1,4 @@
 """Verify the public transcript and the next model prompt after a repetition retry."""
-import base64
 from pathlib import Path
 import sys
 
@@ -48,82 +47,167 @@ def prompt(*replies):
     return tuple(item for reply in replies for item in ("<audio>", reply)) + ("<audio>",)
 
 
-def client_for(model, **options):
-    return TestClient(create_app(lambda: model, FourthStreamOptions(**options)))
+def client_for(model, *, repetition_turns=None, **options):
+    kwargs = {"repetition_turns": repetition_turns} if repetition_turns is not None else {}
+    return TestClient(create_app(lambda: model, FourthStreamOptions(**options), **kwargs))
 
 
-def packet(client, *audio_ids, silence=None):
+def packet(client, *audio_ids, meeting=MEETING):
     pcm = np.repeat(np.array(audio_ids, dtype="<i2"), 16000)
-    if silence is None:
-        response = client.post(MEETING + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
-    else:
-        floated = pcm.astype("<f4") / 32768
-        response = client.post(MEETING + "/chunks", json={
-            "data": base64.b64encode(floated.tobytes()).decode("ascii"), "tail_silence": silence})
+    response = client.post(meeting + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
     assert response.status_code == 200, response.text
     return response.json()["src"]
 
 
-@pytest.mark.parametrize("protocol", ["speaker", "explicit"])
-def test_third_identical_turn_redecodes_same_audio_and_commits_rewritten_history(protocol):
-    opening = DIRECT + "首先"
-    model = RecordingBackend([opening, KNOWN, KNOWN, KNOWN, WAIT], [NOVEL])
-    with client_for(model, protocol=protocol) as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["首先", "我知道", "我知道", "明天再说"]
-        result = client.get(MEETING + "/result").json()
-        assert result["heard_seconds"] == 4 and result["turns"][0]["turn"] == 4
-        assert result["turns"][0]["repetition"]["rewritten_turns"] == [2, 3]
-        assert packet(client, 5) == ""
+def last_turn(client):
+    return client.get(MEETING + "/result").json()["turns"][-1]
 
-    assert len(model.calls) == 6
-    assert model.calls[-3:] == [
-        ("", (1, 2, 3, 4), prompt(opening, KNOWN, KNOWN)),
-        (DIRECT, (1, 2, 3, 4), prompt(opening, WAIT, WAIT)),
-        ("", (1, 2, 3, 4, 5), prompt(opening, WAIT, WAIT, NOVEL)),
+
+DOUBLE = DIRECT + "我知道，我知道。"
+TRIPLE = DIRECT + "我知道，我知道，我知道。"
+
+
+@pytest.mark.parametrize("protocol", ["explicit", "speaker"])
+@pytest.mark.parametrize("turns, matches, kept", [
+    ([KNOWN, WAIT, WAIT, WAIT, KNOWN, WAIT, KNOWN], [1, 5, 7], [6, 7]),
+    ([KNOWN, DOUBLE, TRIPLE], [1, 2, 3], [3]),
+    ([KNOWN, DOUBLE, WAIT, TRIPLE], [1, 2, 4], [3, 4]),
+])
+def test_repeat_counts_spoken_turns_and_commits_only_the_fresh_suffix(protocol, turns, matches, kept):
+    model = RecordingBackend([*turns, WAIT], [NOVEL])
+    with client_for(model, protocol=protocol) as client:
+        for i, raw in enumerate(turns[:-1], 1):
+            assert packet(client, i) == ("" if raw == WAIT else raw.removeprefix(DIRECT))
+        assert packet(client, len(turns)) == "明天再说"
+        info = last_turn(client)["repetition"]
+        assert info["threshold"] == 3
+        assert [item["turn"] for item in info["matched_turns"]] == matches
+        assert info["retry_wait_turns"] == kept[:-1]
+        assert info["current_turn"] == kept[-1]
+        assert info["history_start_turn"] == kept[0]
+        assert info["candidate"] == turns[-1].removeprefix(DIRECT)
+        assert info["retry_text"] == "明天再说" and info["status"] == "accepted"
+        assert packet(client, len(turns) + 1) == ""
+    waiting = [WAIT] * (len(kept) - 1)
+    assert [prefix for prefix, _, _ in model.calls].count(DIRECT) == 1
+    assert model.calls[-2:] == [
+        (DIRECT, tuple(kept), prompt(*waiting)),
+        ("", (*kept, len(turns) + 1), prompt(*waiting, NOVEL)),
     ]
 
 
-@pytest.mark.parametrize("retry,expected,history", [
-    (NOVEL, "明天再说", NOVEL),
-    (KNOWN, "", WAIT),
-    (DIRECT + "我知道，我知道。", "", WAIT),
-    (DIRECT + SPK_CHANGE + "我知道。", "", WAIT),
-    (DIRECT, "", WAIT),
-    (GenerationTruncated("vLLM", 64, 80, 64, 512), "", WAIT),
+@pytest.mark.parametrize("retry", [
+    KNOWN, DOUBLE, DIRECT + SPK_CHANGE + "我知道。", DIRECT,
+    GenerationTruncated("vLLM", 64, 80, 64, 512),
 ])
-def test_second_turn_internal_echo_is_hidden_until_one_retry_completes(retry, expected, history):
-    model = RecordingBackend([KNOWN, DIRECT + "我知道，我知道，我知道。", WAIT], [retry])
+def test_failed_or_still_repeating_retry_never_leaks_into_src_or_next_prompt(retry):
+    model = RecordingBackend([KNOWN, DOUBLE, TRIPLE, WAIT], [retry])
+    with client_for(model) as client:
+        assert packet(client, 1, 2, 3) == "我知道我知道，我知道。"
+        assert last_turn(client)["repetition"]["status"] != "accepted"
+        assert packet(client, 4) == ""
+    assert model.calls[-2:] == [(DIRECT, (3,), prompt()), ("", (3, 4), prompt(WAIT))]
+
+
+def test_blocked_echo_survives_another_wait_and_new_transcript_starts_a_new_streak():
+    model = RecordingBackend([KNOWN, DOUBLE, TRIPLE, WAIT, KNOWN, KNOWN], [KNOWN, NOVEL])
     with client_for(model) as client:
         assert packet(client, 1) == "我知道"
-        assert packet(client, 2) == expected
-        result = client.get(MEETING + "/result").json()
-        assert result["heard_seconds"] == 2
-        assert result["turns"][0]["repetition"]["rewritten_turns"] == [1]
-        assert packet(client, 3) == ""
-    assert model.calls == [
-        ("", (1,), prompt()),
-        ("", (1, 2), prompt(KNOWN)),
-        (DIRECT, (1, 2), prompt(WAIT)),
-        ("", (1, 2, 3), prompt(WAIT, history)),
-    ]
+        assert packet(client, 2) == "我知道，我知道。"
+        assert packet(client, 3, 4) == ""
+        assert packet(client, 5) == "明天再说"
+        assert last_turn(client)["repetition"]["kind"] == "continued_repeat"
+        assert packet(client, 6) == "我知道"
+    assert sum(prefix == DIRECT for prefix, _, _ in model.calls) == 2
 
 
-def test_different_speaker_wait_and_novel_words_break_a_repeat_streak():
-    raw = [KNOWN, KNOWN, DIRECT + SPK_CHANGE + "我知道", WAIT, KNOWN,
-           DIRECT + "我知道，我知道，但是时间变了。"]
-    model = RecordingBackend(raw)
+def test_new_words_and_explicit_speaker_change_break_the_chain():
+    novel = DIRECT + "我知道，我知道，但是时间变了。"
+    speaker = DIRECT + SPK_CHANGE + "我知道"
+    model = RecordingBackend([KNOWN, DOUBLE, novel, KNOWN, DOUBLE, speaker, WAIT, KNOWN])
     with client_for(model) as client:
-        assert packet(client, 1, 2, 3, 4, 5, 6) == "我知道我知道我知道我知道我知道，我知道，但是时间变了。"
-    assert len(model.calls) == 6
+        assert packet(client, 1, 2, 3) == "我知道我知道，我知道。我知道，我知道，但是时间变了。"
+        assert packet(client, 4, 5, 6, 7, 8) == "我知道我知道，我知道。我知道我知道"
     assert all(not prefix for prefix, _, _ in model.calls)
 
 
-def test_cropped_turns_are_never_reintroduced_as_retry_audio():
-    model = RecordingBackend([KNOWN, KNOWN, KNOWN, WAIT])
+def test_punctuation_only_direct_is_returned_without_counting_or_breaking_matches():
+    model = RecordingBackend([KNOWN, DOUBLE, DIRECT + "。", WAIT, TRIPLE], [NOVEL])
+    with client_for(model) as client:
+        assert [packet(client, i) for i in range(1, 6)] == [
+            "我知道", "我知道，我知道。", "。", "", "明天再说",
+        ]
+        assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [1, 2, 5]
+    assert model.calls[-1] == (DIRECT, (4, 5), prompt(WAIT))
+
+
+def test_leading_speaker_change_starts_new_streak_midturn_speaker_change_clears_it():
+    leading = DIRECT + SPK_CHANGE + "我知道"
+    midturn = DIRECT + "我知道" + SPK_CHANGE + "我知道"
+    model = RecordingBackend([KNOWN, KNOWN, midturn, KNOWN, KNOWN, leading, KNOWN, KNOWN], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 9)] == [
+            "我知道", "我知道", "我知道我知道", "我知道", "我知道", "我知道", "我知道", "明天再说",
+        ]
+        assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [6, 7, 8]
+    assert [call for call in model.calls if call[0]] == [(DIRECT, (8,), prompt())]
+
+
+def test_unpunctuated_echo_counts_once_and_an_intervening_word_restarts_count():
+    twice = DIRECT + "我知道我知道"
+    thrice = DIRECT + "我知道我知道我知道"
+    model = RecordingBackend([KNOWN, twice, DIRECT + "预算", KNOWN, twice, thrice], [NOVEL])
+    with client_for(model) as client:
+        assert [packet(client, i) for i in range(1, 7)] == [
+            "我知道", "我知道我知道", "预算", "我知道", "我知道我知道", "明天再说",
+        ]
+        assert last_turn(client)["repetition"]["matched_turns"] == [
+            {"turn": 4, "text": "我知道"}, {"turn": 5, "text": "我知道我知道"},
+            {"turn": 6, "text": "我知道我知道我知道"},
+        ]
+    assert [call for call in model.calls if call[0]] == [(DIRECT, (6,), prompt())]
+
+
+def test_english_repetition_ignores_lexical_case_and_punctuation_but_preserves_new_sentence():
+    model = RecordingBackend(
+        [DIRECT + "I know.", DIRECT + "I KNOW! I know.", WAIT, DIRECT + "I know, I KNOW."],
+        [DIRECT + "I know the answer."],
+    )
+    with client_for(model) as client:
+        assert packet(client, 1, 2, 3) == "I know.I KNOW! I know."
+        assert packet(client, 4) == "I know the answer."
+        assert last_turn(client)["repetition"]["matched_turns"] == [
+            {"turn": 1, "text": "I know."}, {"turn": 2, "text": "I KNOW! I know."},
+            {"turn": 4, "text": "I know, I KNOW."},
+        ]
+    assert model.calls[-1] == (DIRECT, (3, 4), prompt(WAIT))
+
+
+@pytest.mark.parametrize("threshold", [2, 4])
+def test_configurable_threshold_counts_each_nonempty_turn_once(threshold):
+    model = RecordingBackend([KNOWN] + [TRIPLE] * (threshold - 1), [NOVEL])
+    with client_for(model, repetition_turns=threshold) as client:
+        for turn in range(1, threshold):
+            assert packet(client, turn) == ("我知道" if turn == 1 else "我知道，我知道，我知道。")
+        assert packet(client, threshold) == "明天再说"
+        assert last_turn(client)["repetition"]["threshold"] == threshold
+
+
+def test_cropped_turns_count_as_evidence_but_evicted_audio_is_never_reintroduced():
+    model = RecordingBackend([KNOWN, KNOWN, KNOWN, WAIT], [NOVEL])
     with client_for(model, window_seconds=2, discard_seconds=2) as client:
-        for i in range(1, 5):
-            packet(client, i)
-    assert [ids for _, ids, _ in model.calls] == [(1,), (1, 2), (3,), (3, 4)]
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "明天再说", ""]
+    assert [ids for _, ids, _ in model.calls] == [(1,), (1, 2), (3,), (3,), (3, 4)]
+
+
+def test_repeat_evidence_is_local_to_each_meeting():
+    other = "/v1/meetings/other"
+    model = RecordingBackend([KNOWN] * 4, [NOVEL])
+    with client_for(model) as client:
+        assert packet(client, 1) == "我知道"
+        assert packet(client, 1, meeting=other) == "我知道"
+        assert packet(client, 2) == "我知道"
+        assert packet(client, 3) == "明天再说"
 
 
 def test_regular_wait_recovery_still_performs_only_one_decode_on_its_trigger_turn():
@@ -134,38 +218,15 @@ def test_regular_wait_recovery_still_performs_only_one_decode_on_its_trigger_tur
     assert model.calls[3] == (DIRECT, (1, 2, 3, 4), ("<audio>", KNOWN, "<audio>", "<audio>", "<audio>"))
 
 
-def test_suppressed_echo_does_not_leak_on_next_turn_or_activate_wait_recovery():
-    again = DIRECT + "我知道，我知道，我知道。"
-    model = RecordingBackend([KNOWN, again, KNOWN, NOVEL], [KNOWN, KNOWN])
-    with client_for(model, enable_recovery=True, recovery_wait_turns=1) as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "", "", "明天再说"]
-    assert model.calls[-3:] == [
-        ("", (1, 2, 3), prompt(WAIT, WAIT)),
-        (DIRECT, (1, 2, 3), prompt(WAIT, WAIT)),
-        ("", (1, 2, 3, 4), prompt(WAIT, WAIT, WAIT)),
-    ]
-
-
 def test_truncation_retry_returning_an_echo_does_not_trigger_a_third_decode():
     truncated = GenerationTruncated("vLLM", 64, 80, 64, 512)
-    again = DIRECT + "我知道，我知道，我知道。"
-    opening = DIRECT + "首先"
-    model = RecordingBackend([opening, KNOWN, truncated, again, NOVEL])
+    model = RecordingBackend([KNOWN, DOUBLE, truncated, TRIPLE, NOVEL])
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["首先", "我知道", "", "明天再说"]
+        assert [packet(client, i) for i in range(1, 4)] == ["我知道", "我知道，我知道。", ""]
+        assert last_turn(client)["repetition"]["retry_attempted"] is False
+        assert packet(client, 4) == "明天再说"
     assert model.calls[-3:] == [
-        ("", (1, 2, 3), prompt(opening, KNOWN)),
-        ("", (2, 3), prompt(KNOWN)),
-        ("", (2, 3, 4), prompt(WAIT, WAIT)),
+        ("", (1, 2, 3), prompt(KNOWN, DOUBLE)),
+        ("", (2, 3), prompt(DOUBLE)),
+        ("", (3, 4), prompt(WAIT)),
     ]
-
-
-def test_packet_final_punctuation_edit_keeps_rewritten_model_replies_as_wait():
-    old = KNOWN + "。"
-    model = RecordingBackend([old, old, old, WAIT], [KNOWN])
-    app = create_app(lambda: model, FourthStreamOptions(), packet_period_to_comma=True,
-                     packet_period_remove_threshold_ms=100, packet_period_threshold_ms=150)
-    with TestClient(app) as client:
-        assert packet(client, 1, 2, 3, silence=.13) == "我知道。我知道，"
-        assert packet(client, 4) == ""
-    assert model.calls[-1] == ("", (1, 2, 3, 4), prompt(WAIT, WAIT, WAIT))

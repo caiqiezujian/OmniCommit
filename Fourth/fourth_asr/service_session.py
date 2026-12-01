@@ -8,15 +8,8 @@ import time
 import numpy as np
 
 from .runtime.streaming import GenerationTruncated, SAMPLE_RATE, StreamOptions, StreamSession
-from .packet_punctuation import DEFAULT_PACKET_PERIOD_THRESHOLD_MS, edit_packet_period, join_after_packet_period
 from .protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
 from .recovery import WaitRecovery, novel_continuation
-
-
-# Fourth disallows literal angle brackets in transcript text. Keep a speaker
-# boundary in one character so the 2048-character recovery tail retains its
-# original length and verbatim whitespace, including model-emitted newlines.
-_SPEAKER_BOUNDARY = ">"
 
 
 @dataclass
@@ -45,7 +38,6 @@ class FourthStreamSession(StreamSession):
         self.protocol = get_protocol(self.options.protocol)
         self.recovery = None
         self._text_tail = ""
-        self.join_words_after_period = False
         self.silence_detector = silence_detector
         self.allow_silence_tail = False
         self.last_gated_turn = None
@@ -57,10 +49,7 @@ class FourthStreamSession(StreamSession):
 
     @property
     def committed_tail(self):
-        return self._text_tail.replace(_SPEAKER_BOUNDARY, " ")
-
-    def packet_text_state(self):
-        return self._text_tail, self.last_text_end, self.inferred_commit_seconds
+        return self._text_tail
 
     def _model_reply(self, reply, end_of_audio):
         text = self.protocol.parse_reply(reply)
@@ -168,7 +157,6 @@ class FourthStreamSession(StreamSession):
             result["realtime_factor"] = None if end_of_audio else elapsed / (result["end_seconds"] - result["start_seconds"])
         if result.get("truncation", {}).get("status") == "gap":
             self._text_tail = ""
-            self.join_words_after_period = False
             if self.recovery is not None:
                 self.recovery.reset()
         elif skipped:
@@ -179,59 +167,9 @@ class FourthStreamSession(StreamSession):
         self.last_gated_turn = self.history[-1] if skipped else None
         if result["action"] == "DIRECT":
             marked = result["text"].removeprefix(self.protocol.prefix)
-            if self.join_words_after_period:
-                joined = join_after_packet_period(self._text_tail, marked)
-                if joined != marked:
-                    self._rewrite_turn(result, joined)
-                marked = joined
-                self.join_words_after_period = False
-            # Keep speaker boundaries for punctuation evidence. Recovery reads
-            # the same bounded text with ordinary word separators.
-            self._text_tail = (self._text_tail + marked.replace(SPK_CHANGE, _SPEAKER_BOUNDARY))[-2048:]
+            self._text_tail = (self._text_tail + marked.replace(SPK_CHANGE, " "))[-2048:]
             self.last_text_end = result["end_seconds"]
         return result
-
-    def _rewrite_turn(self, result, marked):
-        reply = self.protocol.format_text(marked) if marked.strip() else WAIT
-        parsed = self._model_reply(reply, end_of_audio=False)
-        for old, new in zip(result["transcript_parts"], parsed["transcript_parts"]):
-            new["speaker_change"] = old["speaker_change"]
-        result.update(parsed)
-        # Change the text of the original audio/assistant pair in place. A
-        # rotated-out turn stays evicted. vLLM tokenizes this history afresh.
-        for turn in reversed(self.history):
-            if turn.start == result["start_seconds"]:
-                turn.reply = reply
-                break
-
-    def apply_packet_period(self, result, previous_text, previous_end, previous_inferred, *,
-                            silence_ms, comma_ms, remove_ms):
-        marked = self.protocol.parse_reply(result["text"])
-        previous_speaker_text = previous_text.rsplit(_SPEAKER_BOUNDARY, 1)[-1]
-        edit = edit_packet_period(marked, previous_speaker_text, silence_ms, comma_ms, remove_ms)
-        if edit is None:
-            return None
-        self._rewrite_turn(result, edit.text)
-        if result["action"] == "WAIT":
-            # Only a separately emitted period disappeared. Keep its audio
-            # and the last real text watermark, without creating empty DIRECT.
-            self._text_tail = previous_text
-            self.last_text_end = previous_end
-            self.inferred_commit_seconds = previous_inferred
-            if "inferred_commit_seconds" in result:
-                result["inferred_commit_seconds"] = previous_inferred
-        else:
-            self._text_tail = (previous_text + edit.text.replace(SPK_CHANGE, _SPEAKER_BOUNDARY))[-2048:]
-        self.join_words_after_period = edit.space_separated
-        result["packet_period_edit"] = {"operation": edit.operation, "language": edit.language,
-                                        "threshold_ms": edit.threshold_ms}
-        if edit.operation == "comma":
-            result["terminal_period_to_comma"] = True  # Existing /result consumers.
-        return edit
-
-    def apply_packet_comma(self, result, previous_text):
-        return self.apply_packet_period(result, previous_text, self.last_text_end, self.inferred_commit_seconds,
-                                        silence_ms=0, comma_ms=DEFAULT_PACKET_PERIOD_THRESHOLD_MS, remove_ms=0) is not None
 
     def _pending_seconds(self, commit):
         if self.options.context_policy == "verified":

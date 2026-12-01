@@ -71,6 +71,39 @@ def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
     assert calls[-1]["prefix"] == DIRECT and len(calls[-1]["audio_samples"]) == 7
 
 
+@pytest.mark.parametrize(("retry", "committed"), [("新内容", "新内容"), ("我知道。", "")])
+def test_repetition_journal_explains_trigger_replay_and_packet_result(tmp_path, retry, committed):
+    raw = ["我知道", "我知道，我知道", "我知道。"]
+    replies = [DIRECT + raw[0], WAIT, DIRECT + raw[1], WAIT, DIRECT + raw[2], DIRECT + retry, DIRECT + "然后"]
+    with TestClient(make_app(tmp_path, replies)) as client:
+        first = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
+        assert first.json() == {"src": raw[0] + raw[1]}
+        second = post_samples(client, np.zeros(2 * STEP, dtype="f4"))
+        assert second.json() == {"src": committed + "然后"}
+    rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    triggered, = [r for r in rows if "重复处理" in r]
+    evidence = triggered["重复处理"]
+    assert triggered["轮"] == 5 and evidence["阈值_正文轮数"] == 3
+    assert evidence["命中轮及原文"] == [{"轮": turn, "正文": value} for turn, value in zip([1, 3, 5], raw)]
+    assert evidence["拦截的原候选"] == raw[-1]
+    assert evidence["已执行局部重推"] is True
+    assert evidence["重推输入"] == {"历史WAIT音频轮": [4], "当前音频轮": 5, "预填前缀": DIRECT}
+    assert evidence["重推正文"] == retry and evidence["本轮提交正文"] == committed
+    assert evidence["下一轮历史起始轮"] == 4
+    if not committed:
+        assert evidence["原因"] == "重推仍只重复原句" and triggered["动作"] == "WAIT"
+    cut, = [r for r in rows if r["事件"] == "窗口裁剪"]
+    assert cut["原因"] == "重复正文触发局部窗口" and cut["轮后窗口_s"] == [1.5, 2.5]
+    assert rows[-1]["src"] == second.json()["src"]
+    trace = read_archive(tmp_path)
+    calls = for_request(trace, second, "model_call")
+    replay, following = calls[-2:]
+    assert replay["prefix"] == DIRECT and len(replay["audio_samples"]) == 2
+    assert [m["content"] for m in replay["messages"] if m["role"] == "assistant"] == [WAIT]
+    repaired = DIRECT + committed if committed else WAIT
+    assert [m["content"] for m in following["messages"] if m["role"] == "assistant"] == [WAIT, repaired]
+
+
 def post_samples(client, samples, **metadata):
     encoded = base64.b64encode(samples.astype("<f4").tobytes()).decode("ascii")
     return client.post(URL + "/chunks", json={"data": encoded, **metadata})
@@ -318,11 +351,7 @@ def test_busy_payload_is_rejected_before_ingestion(tmp_path):
 
 
 @pytest.mark.parametrize("detailed", [False, True])
-@pytest.mark.parametrize("silence,expected,note,threshold", [
-    (0.03, "我觉得可以", "删除句号", 100), (0.13, "我觉得可以，", "句号改逗号", 150),
-])
-def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_path, detailed, monkeypatch,
-                                                                         silence, expected, note, threshold):
+def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_path, detailed, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
     class GatedBackend(ReplayBackend):
@@ -340,11 +369,11 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
                             lambda *a, **kw: pytest.fail("a verbose model trace was requested"))
     options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, enable_recovery=False)
     api = create_app(lambda: GatedBackend([DIRECT + "我觉得", DIRECT + "可以。", WAIT, WAIT]), options,
-                     debug_dir=tmp_path, packet_period_to_comma=True, **settings)
+                     debug_dir=tmp_path, **settings)
     pcm = np.zeros(3 * 16000, dtype="f4")
     with TestClient(api) as client, ThreadPoolExecutor(max_workers=1) as pool:
         assert client.get("/health").json()["event_log_mode"] == ("detailed" if detailed else "readable")
-        pending = pool.submit(post_samples, client, pcm, tail_silence=silence)
+        pending = pool.submit(post_samples, client, pcm, tail_silence=.03)
         try:
             assert entered.wait(3)
             path, = (tmp_path / "replay-001").glob("*/events.jsonl")
@@ -364,7 +393,7 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
         finally:
             release.set()
         reply = pending.result(timeout=3)
-        assert reply.json() == {"src": expected}
+        assert reply.json() == {"src": "我觉得可以。"}
         assert client.post(URL + "/end").json() == {"src": ""}
         assert client.post(URL + "/end").status_code == 200
 
@@ -379,17 +408,12 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
     response, = [r for r in rows if r["事件"] == "返回" and r.get("包") == 1]
     assert response["src"] == reply.json()["src"] and response["请求号"] == reply.headers["X-Request-ID"]
     assert response["整包耗时_ms"] >= 0 and "等待处理线程_ms" not in response
-    assert response["标点处理"] == f"第2轮{note}，{silence * 1000} ms < {threshold} ms"
     if detailed:
-        event = "packet_period_removed" if silence < .1 else "packet_period_to_comma"
         detailed_rows = read_events(path.with_name("trace.jsonl"))
-        edit, = [r for r in detailed_rows if r["event"] == event]
         packet, = [r for r in detailed_rows if r["event"] == "packet_audio"]
-        assert packet["silence_ms"] == silence * 1000 and packet["upload_ms"] >= 0 and packet["decode_ms"] >= 0
+        assert packet["silence_ms"] == 30 and packet["upload_ms"] >= 0 and packet["decode_ms"] >= 0
         finished, = [r for r in detailed_rows if r["event"] == "request_finished" and r["operation"] == "chunks"]
         assert 0 <= finished["worker_wait_ms"] <= finished["duration_ms"]
-        assert edit["threshold_ms"] == threshold
-        assert edit["turn"] == 2 and edit["text"] == DIRECT + expected.removeprefix("我觉得")
     assert [r["事件"] for r in rows[-3:]] == ["收尾请求", "返回", "返回"]
     assert rows[-1]["HTTP"] == 200 and rows[-1]["src"] == ""
 

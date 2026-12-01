@@ -1,34 +1,50 @@
-"""Match complete repeated utterances; keep original transcript spelling for output."""
+"""Count consecutive substantive turns made up of the same whole phrase."""
+from collections import deque
+
 from .protocol import SPK_CHANGE
 from .recovery import _lexemes
 
 
+DEFAULT_REPETITION_TURNS = 3
+
+
 def phrase_key(marked):
-    if SPK_CHANGE in marked:
-        return ()  # Repeated words from a new speaker can be genuine.
-    return tuple(word for word, _ in _lexemes(marked))
+    words = tuple(word for word, _ in _lexemes(marked))
+    for length in range(1, len(words) // 2 + 1):
+        count, remainder = divmod(len(words), length)
+        if not remainder and words == words[:length] * count:
+            return words[:length]
+    return words
 
 
-def repetitions(words, phrase):
-    """Count only when the entire candidate consists of copies of the phrase."""
-    if not phrase or not words:
-        return 0
-    count, remainder = divmod(len(words), len(phrase))
-    return count if not remainder and words == phrase * count else 0
+class RepeatedTurns:
+    """Per-meeting text evidence, bounded independently of the acoustic window."""
 
+    def __init__(self, threshold):
+        self.threshold = threshold
+        self.turns = deque(maxlen=threshold)
+        self.reset()
 
-def match_repetition(words, prior_phrases, blocked):
-    """Return the repeated phrase and the number of earlier audio replies to mask."""
-    if blocked and repetitions(words, blocked):
-        return "continued_repeat", blocked, 0
-    if not prior_phrases:
+    def reset(self):
+        self.phrase = ()
+        self.turns.clear()
+
+    def observe(self, marked, number, text):
+        if SPK_CHANGE in marked:
+            self.reset()
+            # A single speaker change before the words starts the new speaker's
+            # first occurrence. A mixed-speaker turn has no whole-utterance key.
+            marked = marked.lstrip().removeprefix(SPK_CHANGE)
+            if SPK_CHANGE in marked:
+                return None
+        phrase = phrase_key(marked)
+        if not phrase:
+            return None
+        if phrase != self.phrase:
+            self.reset()
+        continued = len(self.turns) == self.threshold
+        self.phrase = phrase
+        self.turns.append({"turn": number, "text": text})
+        if len(self.turns) == self.threshold:
+            return "continued_repeat" if continued else "repeat_turns"
         return None
-    previous = prior_phrases[-1]
-    if not previous:
-        return None
-    if len(prior_phrases) == 2 and words == previous == prior_phrases[0]:
-        return "across_turns", previous, 2
-    if repetitions(words, previous) >= 3:
-        count = 2 if len(prior_phrases) == 2 and previous == prior_phrases[0] else 1
-        return "within_turn", previous, count
-    return None

@@ -156,59 +156,18 @@ def test_overlap_is_only_removed_with_acoustic_and_lexical_evidence():
     assert novel_continuation("now, maybe", "End now.", has_overlap=True)[0] == ""
 
 
-def test_packet_comma_updates_inline_speaker_transcript_in_next_prompt():
+def test_inline_recovery_keeps_speaker_transcript_in_next_prompt():
     first = DIRECT + "Hello there."
     recovered = DIRECT + SPK_CHANGE + "我知道。"
-    corrected = DIRECT + SPK_CHANGE + "我知道，"
     session, backend = make_session([first] + [WAIT] * 5 + [DIRECT + "下一句。"],
                                     [recovered], protocol="speaker")
     for _ in range(6):
         session.step(block(.1))
-    previous_text = session.committed_tail
     result = session.step(block(.3))
-    assert session.apply_packet_comma(result, previous_text)
     assert result["recovery"]["status"] == "accepted"
-    assert result["text"] == corrected
-    assert result["transcript_parts"] == [{"text": "我知道，", "speaker_change": True}]
-    assert session.committed_tail == "Hello there. 我知道，"
+    assert result["text"] == recovered
+    assert result["transcript_parts"] == [{"text": "我知道。", "speaker_change": True}]
+    assert session.committed_tail == "Hello there. 我知道。"
     assert session.step(block(.1))["display_text"] == "下一句。"
-    assert backend.history[1:] == ["<audio>", first] + ["<audio>"] * 6 + [corrected, "<audio>"]
+    assert backend.history[1:] == ["<audio>", first] + ["<audio>"] * 6 + [recovered, "<audio>"]
     assert len(backend.calls) == 1
-
-
-def test_period_only_turn_remains_a_commit_when_changed_to_comma():
-    first = DIRECT + "我知道"
-    session, backend = make_session(
-        [first, DIRECT + "。", WAIT], [], protocol="speaker", enable_recovery=False,
-        context_policy="rolling", rolling_tail_seconds=.2,
-    )
-    session.step(block(.1))
-    previous_text = session.committed_tail
-    result = session.step(block(.2))
-    watermark = session.inferred_commit_seconds
-    assert session.apply_packet_comma(result, previous_text)
-    assert result["action"] == "DIRECT" and result["display_text"] == "，"
-    assert result["text"] == session.history[-1].reply == DIRECT + "，"
-    assert result["transcript_parts"] == [{"text": "，", "speaker_change": False}]
-    assert session.committed_tail == "我知道，" and session.last_text_end == result["end_seconds"]
-    assert result["inferred_commit_seconds"] == session.inferred_commit_seconds == watermark
-
-    session.step(end_of_audio=True)
-    assert backend.history[1:] == ["<audio>", first, "<audio>", DIRECT + "，", "<end_of_audio>"]
-
-
-def test_removing_standalone_period_restores_text_watermark_and_keeps_audio():
-    session, backend = make_session(
-        [DIRECT + "我知道", DIRECT + "。", WAIT], [], protocol="speaker", enable_recovery=False,
-        context_policy="rolling", rolling_tail_seconds=.2,
-    )
-    first = session.step(block(.1))
-    before = session.packet_text_state()
-    result = session.step(block(.2))
-    assert session.apply_packet_period(result, *before, silence_ms=80, comma_ms=450, remove_ms=150)
-    assert result["action"] == "WAIT" and result["transcript_parts"] == []
-    assert session.packet_text_state() == before
-    assert session.last_text_end == first["end_seconds"] and session.heard_seconds == result["end_seconds"]
-    assert [turn.reply for turn in session.history] == [DIRECT + "我知道", WAIT]
-    session.step(end_of_audio=True)
-    assert backend.history[1:] == ["<audio>", DIRECT + "我知道", "<audio>", WAIT, "<end_of_audio>"]

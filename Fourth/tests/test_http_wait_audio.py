@@ -159,21 +159,21 @@ def test_late_trigger_after_rotation_starts_at_that_turn_and_keeps_future_direct
         assert rows[i]["轮"] == i + 1 and rows[i]["新增音频_s"] == [i, i + 1]
 
 
-def test_punctuation_edit_cannot_trigger_capture_and_a_trigger_is_sticky(tmp_path):
+def test_standalone_period_resets_wait_count_and_a_trigger_is_sticky(tmp_path):
     replies = [DIRECT + "One"] + [WAIT] * 10 + [DIRECT + "."] + [WAIT] * 11 + [DIRECT + "Two"] + [WAIT] * 12
     five = np.zeros(5 * RATE, dtype="<f4")
-    with client_for(tmp_path, ReplayBackend(replies), packet_period_to_comma=True, save_wait_audio=True) as client:
+    with client_for(tmp_path, ReplayBackend(replies), save_wait_audio=True) as client:
         post(client, "reset", five[:RATE], expected="One")
         post(client, "reset", five)
         post(client, "reset", five)
         folder = session_folder(tmp_path, "reset")
-        post(client, "reset", five[:RATE], tail_silence=.03)
-        assert client.get(BASE + "reset/result").json()["turns"][0]["action"] == "WAIT"
+        post(client, "reset", five[:RATE], tail_silence=.03, expected=".")
+        assert client.get(BASE + "reset/result").json()["turns"][0]["action"] == "DIRECT"
         assert not (folder / "audios").exists()
         post(client, "reset", five)
         post(client, "reset", five)
         assert not (folder / "audios").exists()
-        post(client, "reset", five[:2 * RATE], expected=" Two")
+        post(client, "reset", five[:2 * RATE], expected="Two")
         assert_recordings(folder, range(23, 25))
         post(client, "reset", five)
         post(client, "reset", five)

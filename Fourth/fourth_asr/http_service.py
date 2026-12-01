@@ -4,7 +4,7 @@ import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 import io
 import json
@@ -29,9 +29,7 @@ from .debug_backend import DebugBackend
 from .http_debug import DebugArchive, LengthJournal, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
 from .http_vllm import capture_decode_timings
-from .http_repetition import match_repetition, phrase_key, repetitions
-from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
-                                 resolve_remove_threshold)
+from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .runtime.streaming import ContextBudgetError, SAMPLE_RATE
 from .service_session import FourthStreamSession
@@ -66,7 +64,10 @@ def exception_message(exc):
 class HTTPStreamSession(FourthStreamSession):
     # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
-    _blocked_repeat = ()
+
+    def __init__(self, backend, options, *, repetition_turns=DEFAULT_REPETITION_TURNS):
+        super().__init__(backend, options)
+        self.repeated_turns = RepeatedTurns(repetition_turns)
 
     def step(self, *args, **kwargs):
         result = super().step(*args, **kwargs)
@@ -75,41 +76,43 @@ class HTTPStreamSession(FourthStreamSession):
             self.recovery.reset()
         return result
 
-    def _rewrite_turn(self, result, marked):
-        # Packet punctuation may still edit a previous visible DIRECT when the
-        # last round was suppressed. Keep that audio's repaired WAIT in the prompt.
-        turn = next((t for t in reversed(self.history) if t.start == result["start_seconds"]), None)
-        keep_wait = turn is not None and turn.reply == WAIT and result["action"] == "DIRECT"
-        super()._rewrite_turn(result, marked)
-        if keep_wait:
-            turn.reply = WAIT
-
     def _decode_live_audio(self, history, pcm, source_samples):
         generated, parsed, history = super()._decode_live_audio(history, pcm, source_samples)
-        blocked, self._blocked_repeat = self._blocked_repeat, ()
+        if parsed["action"] is None:
+            self.repeated_turns.reset()
         if not self.protocol.prefix or parsed["action"] != "DIRECT":
             return generated, parsed, history
-        words = phrase_key(parsed["text"].removeprefix(self.protocol.prefix))
-        if not words:
-            return generated, parsed, history
-        previous = []
-        end = self.heard_seconds
-        for turn in reversed(history[-2:]):
-            if turn.reply == WAIT or abs(turn.end - end) > 1e-8:
-                break
-            previous.append(phrase_key(turn.reply.removeprefix(self.protocol.prefix)))
-            end = turn.start
-        match = match_repetition(words, previous[::-1], blocked)
-        if match is None:
+        number = self.turn_count + 1
+        marked = parsed["text"].removeprefix(self.protocol.prefix)
+        kind = self.repeated_turns.observe(marked, number, parsed["display_text"])
+        if kind is None:
             return generated, parsed, history
 
-        kind, phrase, count = match
-        for index in range(len(history) - count, len(history)):
-            history[index].reply = WAIT
-            history[index].omit_wait_in_prompt = False
+        local_history = self._pending_repeat_audio(history)
+        self._text_tail = ""
         info = {"kind": kind, "candidate": parsed["display_text"],
-                "rewritten_turns": list(range(self.turn_count - count + 1, self.turn_count + 1)),
+                "threshold": self.repeated_turns.threshold, "matched_turns": list(self.repeated_turns.turns),
+                "current_turn": number, "history_start_turn": local_history[0].number if local_history else number,
+                "history_cropped": len(local_history) < len(history), "retry_wait_turns": [], "retry_attempted": False,
                 "retry_text": "", "retry_seconds": 0.}
+        return self._retry_repeated(generated, parsed, local_history, pcm, info)
+
+    def _pending_repeat_audio(self, history):
+        """Keep contiguous WAIT audio after the last commit or gap, with explicit WAIT replies."""
+        start = len(history)
+        end = self.heard_seconds
+        boundary = max(self._last_gap_end, self.verified_commit_seconds)
+        while start:
+            turn = history[start - 1]
+            if turn.reply != WAIT or turn.start < boundary or abs(turn.end - end) > 1e-8:
+                break
+            start -= 1
+            end = turn.start
+        return [replace(turn, omit_wait_in_prompt=False) if turn.omit_wait_in_prompt else turn
+                for turn in history[start:]]
+
+    def _retry_repeated(self, generated, parsed, history, pcm, info):
+        # StreamSession.step adopts the returned history, even when the retry is suppressed.
         retry = None
         if parsed.get("truncation", {}).get("status") == "recovered":
             # A context-shortening retry has already used this turn's second decode.
@@ -118,19 +121,21 @@ class HTTPStreamSession(FourthStreamSession):
             started = time.perf_counter()
             try:
                 messages, audios = self._context(history, pcm)
+                info.update(retry_attempted=True, retry_wait_turns=[turn.number for turn in history])
                 retry = self.backend.generate_with_prefix(messages, audios, DIRECT)
                 raw = retry["text"] if isinstance(retry, dict) else retry
                 corrected = self._model_reply(raw, False)
                 info["retry_text"] = corrected["display_text"]
                 # The client sees plain text. A speaker token added during a forced
                 # retry cannot by itself make the already displayed words new.
-                retry_words = (phrase_key(corrected["text"].removeprefix(DIRECT).replace(SPK_CHANGE, " "))
-                               if corrected["action"] == "DIRECT" else ())
-                if retry_words and not repetitions(retry_words, phrase):
+                marked = corrected["text"].removeprefix(DIRECT)
+                retry_phrase = phrase_key(marked) if corrected["action"] == "DIRECT" else ()
+                if retry_phrase and retry_phrase != self.repeated_turns.phrase:
                     info["status"] = "accepted"
                     corrected["repetition"] = info
+                    self.repeated_turns.observe(marked, info["current_turn"], corrected["display_text"])
                     return retry, corrected, history
-                info.update(status="suppressed", reason="still_repeated" if retry_words else "no_text")
+                info.update(status="suppressed", reason="still_repeated" if retry_phrase else "no_text")
             except Exception as exc:
                 if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
                     raise
@@ -138,12 +143,10 @@ class HTTPStreamSession(FourthStreamSession):
                 gap = {"status": "gap", "reason": "repetition_retry_error",
                        "error_type": type(exc).__name__, "error": info["reason"],
                        "start_seconds": self.heard_seconds, "preserve_history": True}
-                self._blocked_repeat = phrase
                 return retry, {"action": None, "text": "", "display_text": "", "segments": [],
                                "truncation": gap, "repetition": info}, history
             finally:
                 info["retry_seconds"] = time.perf_counter() - started
-        self._blocked_repeat = phrase
         waiting = self._model_reply(WAIT, False)
         waiting["repetition"] = info
         if "truncation" in parsed:
@@ -383,9 +386,6 @@ class Meeting:
     archive: Optional[DebugArchive] = None
     received_samples: int = 0
     tail_silence_ms: Optional[float] = None
-    packet_period_to_comma: bool = False
-    packet_period_threshold_ms: float = DEFAULT_PACKET_PERIOD_THRESHOLD_MS
-    packet_period_remove_threshold_ms: float = DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS
     consecutive_waits: int = 0
     recording_audio: bool = False
     save_wait_audio: bool = False
@@ -400,7 +400,7 @@ class Meeting:
         # A failure can happen before decoding, after committing a turn or during EOS.
         # Count only the accepted audio that has not already advanced the stream.
         resume_turn = old.turn_count + (missing + step - 1) // step
-        fresh = HTTPStreamSession(old.backend, old.options)
+        fresh = HTTPStreamSession(old.backend, old.options, repetition_turns=old.repeated_turns.threshold)
         fresh.turn_count = resume_turn
         fresh.heard_seconds = self.received_samples / SAMPLE_RATE
         fresh._last_gap_end = fresh.heard_seconds
@@ -488,37 +488,20 @@ class Meeting:
         step_samples = round(self.session.options.chunk_seconds * SAMPLE_RATE)
         offset = 0
         turns = []
-        last_direct = None
-        correct_period = (self.packet_period_to_comma and silence_ms is not None
-                          and silence_ms < self.packet_period_threshold_ms)
         try:
             while len(audio) - offset >= step_samples or (ending and offset < len(audio)):
                 stop = min(len(audio), offset + step_samples)
                 at_packet_end = stop == len(audio)
-                before = self.session.packet_text_state() if correct_period else None
                 trace.active_turn = (self.session.turn_count + 1, time.monotonic())
                 try:
                     result = self.step(trace, audio[offset:stop], final_chunk=ending and at_packet_end)
                 finally:
                     trace.active_turn = None
                 turns.append(result)
-                if correct_period and result["action"] == "DIRECT":
-                    last_direct = (result, before)
-                elif result.get("truncation", {}).get("status") == "gap":
-                    last_direct = None
                 offset = stop
             if offset < len(audio):
                 self.tail = audio[offset:].copy()
                 self.tail_silence_ms = silence_ms
-            elif correct_period and last_direct is not None:
-                target, before = last_direct
-                edit = self.session.apply_packet_period(target, *before, silence_ms=silence_ms,
-                                                        comma_ms=self.packet_period_threshold_ms,
-                                                        remove_ms=self.packet_period_remove_threshold_ms)
-                if edit is not None:
-                    event = "packet_period_removed" if edit.operation == "remove" else "packet_period_to_comma"
-                    trace.debug(event, turn=target["turn"], silence_ms=silence_ms,
-                                threshold_ms=edit.threshold_ms, language=edit.language, text=target["text"])
             status = "flushed" if ending else ("ok" if turns else "buffered")
             code, error = 200, None
         except Exception as exc:
@@ -551,13 +534,13 @@ class Meeting:
         return code, payload
 
 
-def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
+def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, repetition_turns=DEFAULT_REPETITION_TURNS,
                idle_timeout_seconds=600, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
-               save_wait_audio=False,
-               packet_period_to_comma=False, packet_period_threshold_ms=DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
-               packet_period_remove_threshold_ms=None):
+               save_wait_audio=False):
     """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
+    if type(repetition_turns) is not int or repetition_turns < 2:
+        raise ValueError("repetition_turns must be an integer of at least 2")
     for name, value in (("max_meetings", max_meetings), ("max_in_flight", max_in_flight)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -565,8 +548,6 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                         ("max_packet_seconds", max_packet_seconds), ("upload_timeout_seconds", upload_timeout_seconds)):
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be positive and finite")
-    packet_period_remove_threshold_ms = resolve_remove_threshold(packet_period_threshold_ms,
-                                                                  packet_period_remove_threshold_ms)
     sample_limit = int(max_packet_seconds * SAMPLE_RATE)
     if sample_limit < 1:
         raise ValueError("max_packet_seconds must allow at least one PCM sample")
@@ -670,13 +651,11 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
     async def health():
         return {"ready": backend is not None and getattr(backend, "ready", True), "service": "fourth_http",
                 "scheduling_mode": getattr(backend, "scheduling_mode", "synchronous"),
-                "packet_period_to_comma": packet_period_to_comma,
-                "packet_period_threshold_ms": packet_period_threshold_ms,
-                "packet_period_remove_threshold_ms": packet_period_remove_threshold_ms,
                 "backend": getattr(backend, "backend_name", type(backend).__name__),
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "action_protocol": options.protocol, "context_policy": options.context_policy,
+                "repetition_turns": repetition_turns,
                 "gap_recovery": options.enable_recovery and options.protocol in ("speaker", "explicit"),
                 "recovery_wait_turns": options.recovery_wait_turns,
                 "chunk_seconds": options.chunk_seconds, "window_seconds": options.window_seconds,
@@ -863,13 +842,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                         trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity",
                                      used=len(active), limit=max_meetings)
                     release_flushed(min(candidates, key=lambda item: item.touched), "meeting_capacity")
-                meeting = active[key] = Meeting(key, HTTPStreamSession(backend, options), time.monotonic(),
-                                                archive=trace.archive, save_wait_audio=save_wait_audio,
-                                                packet_period_to_comma=packet_period_to_comma,
-                                                packet_period_threshold_ms=packet_period_threshold_ms,
-                                                packet_period_remove_threshold_ms=packet_period_remove_threshold_ms)
+                session = HTTPStreamSession(backend, options, repetition_turns=repetition_turns)
+                meeting = active[key] = Meeting(key, session, time.monotonic(),
+                                                archive=trace.archive, save_wait_audio=save_wait_audio)
                 if trace.detailed:
                     trace.debug("session_started", model=debug_model, options=asdict(options),
+                                repetition_turns=repetition_turns,
                                 backend=getattr(backend, "backend_name", type(backend).__name__),
                                 max_context_tokens=getattr(backend, "max_context_tokens", None),
                                 max_new_tokens=getattr(backend, "max_new_tokens", None))

@@ -6,12 +6,8 @@ ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-06324
 RECOVERY_ENABLED=true
 RECOVERY_WAIT_TURNS=5
 
-# Edit only the last committed period in the caller's whole packet.
-# All languages: below the lower threshold remove it; below the upper use a comma.
-# At or above the upper threshold keep it. tail_silence in the HTTP request is seconds.
-PACKET_PERIOD_TO_COMMA=false
-PACKET_PERIOD_THRESHOLD_MS=150
-PACKET_PERIOD_REMOVE_THRESHOLD_MS=100
+# Count nonempty rounds containing only copies of the same phrase. WAIT preserves the count.
+REPETITION_TURNS=3
 
 # Both modes write a short events.jsonl journal for each meeting session.
 # On a vLLM length limit, the journal records the discarded candidate before retry.
@@ -34,6 +30,7 @@ HTTP_ARGS=(
   --max-new-tokens 512
   --prefix-caching
   --recovery-wait-turns "$RECOVERY_WAIT_TURNS"
+  --repetition-turns "$REPETITION_TURNS"
   --max-meetings 16
   --max-in-flight 8
   --batch-size 4
