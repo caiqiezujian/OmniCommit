@@ -12,9 +12,11 @@ logger = logging.getLogger(__name__)
 class DebugBackend:
     """Wrap one session.step() so retries and recovery refer to the same source turn."""
 
-    def __init__(self, backend, callback):
+    def __init__(self, backend, callback=None, *, length_observer=None):
         self.backend = backend
         self.callback = callback
+        self.length_observer = length_observer
+        self.saw_length = False
         self.primary_attempts = 0
         self.forced_attempts = 0
 
@@ -38,23 +40,35 @@ class DebugBackend:
         return self._call(messages, audios, kind, prefix)
 
     def _call(self, messages, audios, kind, prefix):
-        ref = {"call_id": uuid4().hex, "kind": kind}
-        self._record("model_call", **ref, backend=getattr(self.backend, "backend_name", type(self.backend).__name__),
-                     messages=messages, audio_samples=[len(wave) for wave in audios], prefix=prefix)
+        if self.callback:
+            ref = {"call_id": uuid4().hex, "kind": kind}
+            self._record("model_call", **ref, backend=getattr(self.backend, "backend_name", type(self.backend).__name__),
+                         messages=messages, audio_samples=[len(wave) for wave in audios], prefix=prefix)
         # Includes the time spent waiting for BatchBackend as well as model generation.
         started = time.perf_counter()
+        failure = None
         try:
             if prefix:
                 reply = self.backend.generate_with_prefix(messages, audios, prefix)
             else:
                 reply = self.backend.generate(messages, audios)
         except Exception as exc:
-            fields = {}
-            if isinstance(exc, GenerationTruncated):
-                fields = {"finish_reason": "length", **exc.as_dict()}
-            self._record("model_error", **ref, error_type=type(exc).__name__, error=str(exc),
-                         elapsed_ms=round((time.perf_counter() - started) * 1000, 3), **fields)
+            failure = exc
+            self.saw_length |= isinstance(exc, GenerationTruncated)
+            if self.callback:
+                fields = {"finish_reason": "length", **exc.as_dict()} if isinstance(exc, GenerationTruncated) else {}
+                self._record("model_error", **ref, error_type=type(exc).__name__, error=str(exc),
+                             elapsed_ms=round((time.perf_counter() - started) * 1000, 3), **fields)
             raise
+        finally:
+            if self.saw_length and self.length_observer:
+                try:
+                    self.length_observer(self.primary_attempts + self.forced_attempts, messages, audios,
+                                         prefix, failure, round((time.perf_counter() - started) * 1000, 1))
+                except Exception:
+                    logger.exception("Failed to journal a length-limited decode")
+        if not self.callback:
+            return reply
         # Capture the returned text before protocol parsing, including invalid tags,
         # leading spaces, and the supplied prefix for a forced decode.
         metadata = {}

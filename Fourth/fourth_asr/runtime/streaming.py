@@ -31,7 +31,9 @@ class ContextBudgetError(RuntimeError):
 class GenerationTruncated(RuntimeError):
     """A single decode exhausted its length budget before the reply completed."""
 
-    def __init__(self, backend, generated_tokens, prompt_tokens, max_new_tokens, max_context_tokens):
+    def __init__(self, backend, generated_tokens, prompt_tokens, max_new_tokens, max_context_tokens,
+                 *, candidate_text=None):
+        self.candidate_text = candidate_text
         self.backend = backend
         self.generated_tokens = generated_tokens
         self.prompt_tokens = prompt_tokens
@@ -97,6 +99,7 @@ class AudioTurn:
     audio: np.ndarray
     reply: str
     omit_wait_in_prompt: bool = False
+    number: int = 0
 
 
 class StreamSession:
@@ -310,12 +313,12 @@ class StreamSession:
             if parsed["truncation"].get("preserve_history"):
                 if not end_of_audio:
                     # WAIT is the assistant context placeholder; the public turn remains a gap.
-                    self.history.append(AudioTurn(start, self.heard_seconds, pcm, WAIT))
+                    self.history.append(AudioTurn(start, self.heard_seconds, pcm, WAIT, number=self.turn_count))
             else:
                 self.history.clear()
                 self.evicted_this_turn = True
         elif not end_of_audio:
-            self.history.append(AudioTurn(start, self.heard_seconds, pcm, parsed["text"]))
+            self.history.append(AudioTurn(start, self.heard_seconds, pcm, parsed["text"], number=self.turn_count))
         if not end_of_audio:
             self._short_tail = short_chunk or final_chunk
         else:

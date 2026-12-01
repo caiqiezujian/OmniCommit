@@ -155,7 +155,7 @@ class VLLMBackend(AssistantPrefixDecoder):
             raise RuntimeError("Actual multimodal prompt expansion differs from audited counter")
         if completion.finish_reason == "length":
             raise GenerationTruncated("vLLM", len(completion.token_ids), len(actual_ids), self.max_new_tokens,
-                                      self.max_context_tokens)
+                                      self.max_context_tokens, candidate_text=getattr(completion, "text", None))
         tokens=list(completion.token_ids)
         while tokens and tokens[-1] in self.stop_ids:
             tokens.pop()

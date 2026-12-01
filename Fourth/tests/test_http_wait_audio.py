@@ -74,8 +74,7 @@ def test_default_keeps_journal_without_writing_audio_after_threshold(tmp_path, m
     rows = events(folder, "逐轮")
     assert [row["连续WAIT轮数"] for row in rows[:-1]] == list(range(1, 13))
     assert rows[-1]["模型正文"] == "继续"
-    expected_level = round(10 * np.log10(np.mean(samples ** 2)), 1)
-    assert all(row["音量RMS_dBFS"] == pytest.approx(expected_level) for row in rows)
+    assert all("音量RMS_dBFS" not in row and "全零音频" not in row for row in rows)
     assert all("音频SHA256" not in row and "音频文件" not in row for row in rows)
     assert not events(folder, "开始保存音频")
 
@@ -122,7 +121,6 @@ def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_p
     assert (row["操作"], row["动作"], row["模型正文"]) == ("收尾", "WAIT", "")
     assert row["新增音频_s"] == pytest.approx([10., 10. + 13 / RATE])
     assert not events(folder, "收尾轮")
-    assert row["音量RMS_dBFS"] == pytest.approx(10 * np.log10(np.mean(samples[-13:] ** 2)), abs=.051)
     with sf.SoundFile(path) as wav:
         assert (wav.format, wav.subtype, wav.samplerate, wav.channels) == ("WAV", "FLOAT", RATE, 1)
         np.testing.assert_array_equal(wav.read(dtype="float32"), tail)
@@ -159,7 +157,6 @@ def test_late_trigger_after_rotation_starts_at_that_turn_and_keeps_future_direct
         assert rate == RATE
         np.testing.assert_array_equal(block, samples[i * RATE:(i + 1) * RATE])
         assert rows[i]["轮"] == i + 1 and rows[i]["新增音频_s"] == [i, i + 1]
-        assert rows[i]["音量RMS_dBFS"] == pytest.approx(10 * np.log10(np.mean(block ** 2)), abs=.051)
 
 
 def test_punctuation_edit_cannot_trigger_capture_and_a_trigger_is_sticky(tmp_path):
@@ -235,7 +232,6 @@ def test_only_a_gap_after_trigger_is_saved(tmp_path):
     last = gap_turns[-1]
     assert (last["音频文件"], last["模型正文"], last["操作"]) == ("audios/turn-000013.wav", "", "收尾")
     assert last["新增音频_s"] == pytest.approx([12., 12. + 7 / RATE])
-    assert last["音量RMS_dBFS"] == pytest.approx(20 * np.log10(.125), abs=.051)
 
 
 @pytest.mark.parametrize("termination", ["end", "expire", "shutdown", "failure"])
@@ -305,7 +301,7 @@ def test_identical_audio_has_matching_turn_levels_across_wait_and_direct_meeting
     wait_turns = events(wait, "逐轮")
     assert [row["动作"] for row in direct_turns] == ["DIRECT"] * 11
     assert [row["动作"] for row in wait_turns] == ["WAIT"] * 11
-    for field in ("轮", "新增音频_s", "音量RMS_dBFS"):
+    for field in ("轮", "新增音频_s"):
         assert [row[field] for row in direct_turns] == [row[field] for row in wait_turns]
     assert_recordings(direct, [])
     assert_recordings(wait, [11])
@@ -345,7 +341,7 @@ def test_triggered_meeting_records_audio_for_failed_decode_with_interval(tmp_pat
     failure, = [row for row in events(folder, "逐轮") if row["动作"] == "解码缺口"]
     assert (failure["包"], failure["轮"], failure["新增音频_s"]) == (3, 12, [11, 12])
     assert failure["音频文件"] == path.relative_to(folder).as_posix()
-    assert failure["音量RMS_dBFS"] == pytest.approx(10 * np.log10(np.mean(audio ** 2)), abs=.051)
+    assert "音量RMS_dBFS" not in failure
     samples, rate = sf.read(path, dtype="float32")
     assert rate == RATE
     np.testing.assert_array_equal(samples, audio)

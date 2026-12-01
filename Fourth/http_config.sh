@@ -13,9 +13,9 @@ PACKET_PERIOD_TO_COMMA=false
 PACKET_PERIOD_THRESHOLD_MS=150
 PACKET_PERIOD_REMOVE_THRESHOLD_MS=100
 
-# readable writes one events.jsonl per meeting session.
-# detailed also records model inputs, raw replies and diagnostics in trace.jsonl.
-# With --debug-dir, both modes log turn timings, repetition handling and window cuts.
+# Both modes write a short events.jsonl journal for each meeting session.
+# On a vLLM length limit, the journal records the discarded candidate before retry.
+# detailed adds model inputs, replies and timing diagnostics in trace.jsonl.
 HTTP_EVENT_LOG_MODE=readable
 # With --debug-dir, set true to save WAVs in audios/ from the 11th consecutive
 # model WAIT through the end of that meeting, including later DIRECT turns.

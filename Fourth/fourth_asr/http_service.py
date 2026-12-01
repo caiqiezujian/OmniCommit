@@ -26,7 +26,7 @@ from pydantic import BaseModel, StrictBool
 from starlette.requests import ClientDisconnect
 
 from .debug_backend import DebugBackend
-from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields, window_change_fields
+from .http_debug import DebugArchive, LengthJournal, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
 from .http_vllm import capture_decode_timings
 from .http_repetition import match_repetition, phrase_key, repetitions
@@ -325,24 +325,26 @@ class PacketRequest:
             logger.exception("Could not log %s for request %s", event, self.request_id)
         self.debug(event, peer=self.peer, **fields)
 
-    def reject(self, code, detail, reason, **fields):
+    def reject(self, code, detail, reason, *, blocking_packet=None, **fields):
         body = {"detail": detail, "reason": reason, "meeting_id": self.meeting_id,
                 "request_id": self.request_id, "accepted": False, **fields}
         self.log("request_rejected", level=logging.WARNING, status_code=code, reason=reason,
                  detail=detail, duration_ms=self.elapsed_ms(), **fields)
         self.debug("response", status_code=code, body=body)
         if self.archive is not None:
-            row = {"HTTP": code, "原因": REJECTIONS.get(reason, detail), "错误码": reason,
-                   "耗时_ms": self.elapsed_ms()}
+            row = {"HTTP": code, "原因": REJECTIONS.get(reason, detail), "错误码": reason}
             if reason in ("invalid_packet", "request_setup_failed"):
                 row["详情"] = detail
             if "blocking_request_id" in fields:
-                row["占用请求号"] = fields["blocking_request_id"]
-                row["占用阶段"] = "接收上传" if fields["blocking_phase"] == "upload" else "转录中"
-                row["上一请求已耗时_ms"] = fields["blocking_elapsed_ms"]
+                if blocking_packet is not None:
+                    row["占用包"] = blocking_packet
                 if "blocking_turn" in fields:
                     row["占用轮"] = fields["blocking_turn"]
-                    row["占用轮已耗时_ms"] = fields["blocking_turn_elapsed_ms"]
+                else:
+                    row["占用阶段"] = "接收上传" if fields["blocking_phase"] == "upload" else "处理中"
+                row["占用包已耗时_ms"] = fields["blocking_elapsed_ms"]
+            else:
+                row["耗时_ms"] = self.elapsed_ms()
             if "limit" in fields:
                 row["已占用"] = fields["used"]
                 row["上限"] = fields["limit"]
@@ -442,27 +444,23 @@ class Meeting:
             start = round(session.heard_seconds * SAMPLE_RATE)
             trace.debug("turn_started", turn=turn, start_sample=start, end_sample=start + len(audio),
                         sample_rate=SAMPLE_RATE, final_chunk=final_chunk, end_of_audio=False)
-            # Only this worker owns the session. The underlying batched engine is shared.
-            session.backend = DebugBackend(backend, lambda event, **fields: trace.debug(event, turn=turn, **fields))
-        # Measure the received audio, before any model-only padding of a short tail.
-        power = np.mean(np.square(audio, dtype=np.float64))
-        levels = {"音量RMS_dBFS": round(10 * math.log10(power), 1)} if power > 0 else {"全零音频": True}
+        interval = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
+        journal = LengthJournal(trace, session, turn, interval)
+        detail = (lambda event, **fields: trace.debug(event, turn=turn, **fields)) if trace.detailed else None
+        session.backend = DebugBackend(backend, detail, length_observer=journal)
         started = time.perf_counter()
         try:
-            with capture_decode_timings() as decodes:
+            with capture_decode_timings(enabled=trace.detailed) as decodes:
                 result = session.step(audio, final_chunk=final_chunk)
         except Exception as exc:
             fields = self.record_turn_audio(trace, turn, model_wait=False)
-            fields["新增音频_s"] = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
-            if decodes:
-                fields["解码明细"] = decodes
+            fields["新增音频_s"] = interval
             trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=exception_message(exc),
-                       本轮耗时_ms=round((time.perf_counter() - started) * 1000, 1), **levels, **fields)
-            trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc))
+                       本轮耗时_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
+            trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc), decodes=decodes)
             raise
         finally:
-            if trace.detailed:
-                session.backend = backend
+            session.backend = backend
         change = window_change_fields(result)
         if change:
             trace.note("窗口裁剪", include_id=False, **change)
@@ -470,14 +468,13 @@ class Meeting:
                       and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
         row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
-        row.update(levels)
-        if decodes:
-            row["解码明细"] = decodes
+        if journal.retry is not None:
+            row["重试"] = dict(journal.retry, 动作=row["动作"])
         row.update(self.record_turn_audio(trace, turn, model_wait=model_wait))
         if "音频文件" in row:
             row["模型正文"] = result["display_text"]
         trace.note("逐轮", include_id=False, **row)
-        trace.debug("turn_finished", turn=turn, turn_result=result)
+        trace.debug("turn_finished", turn=turn, turn_result=result, decodes=decodes)
         return result
 
     def process(self, audio, ending, trace, silence_ms=None):
@@ -735,6 +732,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 turn, start = active_turn
                 turn_info = {"blocking_turn": turn, "blocking_turn_elapsed_ms": round((time.monotonic() - start) * 1000, 1)}
             trace.reject(409, "A packet is still being processed for this meeting", "in_flight",
+                         blocking_packet=blocking.packet_number,
                          blocking_request_id=blocking.request_id, blocking_operation=blocking.operation,
                          blocking_phase=blocking.phase, blocking_elapsed_ms=blocking.elapsed_ms(), **turn_info)
         if not meeting and len(active.keys() | reserved.keys()) - len(reclaimable()) >= max_meetings:
@@ -787,8 +785,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                       src_chars=len(body["text"]), upload_ms=upload_ms, worker_wait_ms=worker_wait_ms,
                       duration_ms=trace.elapsed_ms())
             if trace.archive is not None:
-                trace.note("返回", **response_fields(code, body), 等待处理线程_ms=worker_wait_ms,
-                           整包耗时_ms=trace.elapsed_ms())
+                trace.note("返回", **response_fields(code, body), 整包耗时_ms=trace.elapsed_ms())
             if trace.detailed:
                 trace.debug("response", status_code=code, body={"src": body["text"]} if code == 200 else body,
                             heard_seconds=body.get("heard_seconds"), buffered_seconds=body.get("buffered_seconds"))
@@ -878,10 +875,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                                 max_new_tokens=getattr(backend, "max_new_tokens", None))
             if trace.archive is not None and not ending:
                 start = meeting.received_samples
-                trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, (start + len(pcm)) / SAMPLE_RATE],
-                           上报静音_ms=silence_ms, 读取请求体_ms=upload_ms, 音频解析_ms=decode_ms)
+                trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, (start + len(pcm)) / SAMPLE_RATE])
                 trace.debug("packet_audio", start_sample=start, end_sample=start + len(pcm),
-                            sample_rate=SAMPLE_RATE, silence_ms=silence_ms,
+                            sample_rate=SAMPLE_RATE, silence_ms=silence_ms, upload_ms=upload_ms, decode_ms=decode_ms,
                             buffered_before_samples=0 if meeting.tail is None else len(meeting.tail))
             trace.phase = "processing"
             job = meeting.job = asyncio.create_task(dispatch(meeting, pcm, ending, trace, upload_ms,

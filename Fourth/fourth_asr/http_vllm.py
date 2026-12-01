@@ -14,10 +14,10 @@ _turn_decodes = ContextVar("fourth_http_turn_decodes", default=None)
 
 
 @contextmanager
-def capture_decode_timings():
+def capture_decode_timings(enabled=True):
     """Collect only this meeting worker's calls, including forced/retried decodes."""
     calls = []
-    token = _turn_decodes.set(calls)
+    token = _turn_decodes.set(calls if enabled else None)
     try:
         yield calls
     finally:
@@ -129,7 +129,9 @@ class HttpVLLMWorker:
                 timing[phase] = _ms_since(started)
                 timing.update(_native_durations(getattr(final, "metrics", None)))
                 if final.outputs:
-                    timing["生成token"] = len(final.outputs[0].token_ids)
+                    completion = final.outputs[0]
+                    timing["生成token"] = len(completion.token_ids)
+                    timing["结束原因"] = completion.finish_reason
                 if final.prompt_token_ids is not None:
                     timing["输入token"] = len(final.prompt_token_ids)
                 if getattr(final, "num_cached_tokens", None) is not None:

@@ -336,7 +336,8 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
     if not detailed:
         # Full model prompts remain exclusive to detailed mode.
         from fourth_asr import http_service
-        monkeypatch.setattr(http_service, "DebugBackend", lambda *a: pytest.fail("verbose wrapper was installed"))
+        monkeypatch.setattr(http_service.DebugBackend, "_record",
+                            lambda *a, **kw: pytest.fail("a verbose model trace was requested"))
     options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, enable_recovery=False)
     api = create_app(lambda: GatedBackend([DIRECT + "我觉得", DIRECT + "可以。", WAIT, WAIT]), options,
                      debug_dir=tmp_path, packet_period_to_comma=True, **settings)
@@ -349,15 +350,17 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
             path, = (tmp_path / "replay-001").glob("*/events.jsonl")
             rows = read_events(path)
             assert [r["事件"] for r in rows] == ["收包", "逐轮", "逐轮"]
-            assert rows[0]["录音区间_s"] == [0, 3] and rows[0]["上报静音_ms"] == silence * 1000
-            assert rows[0]["读取请求体_ms"] >= 0 and rows[0]["音频解析_ms"] >= 0
-            assert rows[2]["全零音频"] is True and rows[2]["本轮耗时_ms"] >= 0
+            assert rows[0]["录音区间_s"] == [0, 3]
+            assert {"上报静音_ms", "读取请求体_ms", "音频解析_ms"}.isdisjoint(rows[0])
+            assert {"音量RMS_dBFS", "全零音频"}.isdisjoint(rows[2]) and rows[2]["本轮耗时_ms"] >= 0
             assert rows[2]["模型正文"] == "可以。" and rows[2]["新增音频_s"] == [1, 2]
             busy = post_samples(client, pcm)
             assert busy.status_code == 409
             rejected = read_events(path)[-1]
             assert (rejected["事件"], rejected["HTTP"], rejected["包"]) == ("拒绝", 409, 2)
-            assert rejected["占用请求号"] == rows[0]["请求号"] and rejected["占用阶段"] == "转录中"
+            assert (rejected["占用包"], rejected["占用轮"]) == (1, 3)
+            assert rejected["占用包已耗时_ms"] >= 0
+            assert "占用请求号" not in rejected and "占用轮已耗时_ms" not in rejected
         finally:
             release.set()
         reply = pending.result(timeout=3)
@@ -375,11 +378,16 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
     assert "模型正文" not in turns[-1]
     response, = [r for r in rows if r["事件"] == "返回" and r.get("包") == 1]
     assert response["src"] == reply.json()["src"] and response["请求号"] == reply.headers["X-Request-ID"]
-    assert 0 <= response["等待处理线程_ms"] <= response["整包耗时_ms"]
+    assert response["整包耗时_ms"] >= 0 and "等待处理线程_ms" not in response
     assert response["标点处理"] == f"第2轮{note}，{silence * 1000} ms < {threshold} ms"
     if detailed:
         event = "packet_period_removed" if silence < .1 else "packet_period_to_comma"
-        edit, = [r for r in read_events(path.with_name("trace.jsonl")) if r["event"] == event]
+        detailed_rows = read_events(path.with_name("trace.jsonl"))
+        edit, = [r for r in detailed_rows if r["event"] == event]
+        packet, = [r for r in detailed_rows if r["event"] == "packet_audio"]
+        assert packet["silence_ms"] == silence * 1000 and packet["upload_ms"] >= 0 and packet["decode_ms"] >= 0
+        finished, = [r for r in detailed_rows if r["event"] == "request_finished" and r["operation"] == "chunks"]
+        assert 0 <= finished["worker_wait_ms"] <= finished["duration_ms"]
         assert edit["threshold_ms"] == threshold
         assert edit["turn"] == 2 and edit["text"] == DIRECT + expected.removeprefix("我觉得")
     assert [r["事件"] for r in rows[-3:]] == ["收尾请求", "返回", "返回"]
@@ -401,7 +409,7 @@ def test_readable_journal_separates_reused_id_and_flushes_buffer(tmp_path):
         rows = read_events(file)
         packet, buffered, end, flushed, reply = rows[:5]
         assert not any(row["事件"] == "收尾轮" for row in rows)
-        assert packet["包"] == 1 and packet["上报静音_ms"] is None and packet["录音区间_s"] == [0, .5]
+        assert packet["包"] == 1 and "上报静音_ms" not in packet and packet["录音区间_s"] == [0, .5]
         assert buffered["暂存音频_s"] == .5 and buffered["src"] == ""
         assert end["事件"] == "收尾请求" and flushed["新增音频_s"] == [0, .5]
         assert reply["操作"] == "收尾" and reply["src"] == ""

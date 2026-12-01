@@ -140,6 +140,7 @@ class AsyncEngineFixture:
         self.errored = False
         self.shutdown_count = 0
         self.backend = None
+        self.completions = {}
 
     def build(self):
         self.loop = asyncio.get_running_loop()
@@ -167,8 +168,9 @@ class AsyncEngineFixture:
         if marker in self.entered:
             self.entered[marker].set()
         async with self.slots:
-            if marker in self.gates:
-                started, finish = self.gates[marker]
+            gate = self.gates.get((marker, len(waves)), self.gates.get(marker))
+            if gate:
+                started, finish = gate
                 started.set()
                 await asyncio.wrap_future(finish)
             if marker == 5:
@@ -179,6 +181,7 @@ class AsyncEngineFixture:
             if marker == 7:
                 raise ValueError("bad prompt")
             completion = SimpleNamespace(token_ids=[marker, 99], finish_reason="length" if marker == 4 else "stop")
+            completion = self.completions.get((marker, len(waves)), self.completions.get(marker, completion))
             yield SimpleNamespace(request_id=request_id, finished=True, outputs=[completion],
                                   prompt_token_ids=prompt["prompt_token_ids"] + [2] * len(waves),
                                   num_cached_tokens=0, metrics=SimpleNamespace(
@@ -199,7 +202,8 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm(tmp_path):
     short_started, finish_short = engine.hold(0)
     engine.entered[2] = threading.Event()
     app = create_app(lambda: HttpVLLMWorker(engine.build, max_batch_size=2, batch_wait_ms=25),
-                     FourthStreamOptions(enable_recovery=False, chunk_seconds=1), debug_dir=tmp_path)
+                     FourthStreamOptions(enable_recovery=False, chunk_seconds=1), debug_dir=tmp_path,
+                     event_log_mode="detailed")
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=3) as callers:
         def post(meeting, *markers):
             pcm = b"".join(np.full(16000, marker, dtype="<i2").tobytes() for marker in markers)
@@ -234,11 +238,86 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm(tmp_path):
         path, = (tmp_path / meeting).rglob("events.jsonl")
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         first = next(r for r in rows if r["事件"] == "逐轮")
-        call, = first["解码明细"]
+        assert first["本轮耗时_ms"] >= 0
+        assert {"解码明细", "全零音频", "音量RMS_dBFS"}.isdisjoint(first)
+        traces = [json.loads(line) for line in path.with_name("trace.jsonl").read_text(encoding="utf-8").splitlines()]
+        details = next(r["decodes"] for r in traces if r["event"] == "turn_finished")
+        call, = details
         assert call["在途解码数"] == active
         assert call["生成token"] == 2 and call["命中缓存token"] == 0
         assert (call["vLLM排队_ms"], call["调度至首token_ms"], call["首至末token_ms"]) == (2, 1, 0)
         assert all(call[k] >= 0 for k in ("主机投递等待_ms", "提示准备_ms", "引擎等待及生成_ms", "输出解析_ms"))
+
+
+def test_http_length_event_precedes_blocked_retry_and_keeps_candidate_out_of_transcript(tmp_path):
+    from fastapi.testclient import TestClient
+    from fourth_asr.http_service import create_app
+    from fourth_asr.service_session import FourthStreamOptions
+
+    text = DIRECT + "new meeting" * 24 + "\n<|SPK_CHANGE|>not-transcribed"
+    engine = AsyncEngineFixture()
+    engine.completions[4, 3] = SimpleNamespace(text=text, token_ids=[4] * 256, finish_reason="length")
+    engine.completions[4, 2] = SimpleNamespace(text="<|WAIT|>", token_ids=[0], finish_reason="stop")
+    retry_started, finish_retry = engine.hold((4, 2))
+    prompts = []
+
+    def build():
+        backend = engine.build()
+        backend.max_context_tokens, backend.max_new_tokens = 1024, 256
+        backend.sampling = SimpleNamespace(stop_token_ids=[0, 99])
+
+        def render(messages, **kwargs):
+            prompts.append(messages)
+            return "assistant"
+
+        backend.tokenizer.apply_chat_template = render
+        return backend
+
+    app = create_app(lambda: HttpVLLMWorker(build, max_batch_size=2),
+                     FourthStreamOptions(chunk_seconds=1, enable_recovery=False, context_policy="window"),
+                     debug_dir=tmp_path)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as callers:
+        def post(meeting, marker):
+            pcm = np.full(16000, marker, dtype="<i2").tobytes()
+            return client.post(f"/v1/meetings/{meeting}/chunks", headers={"Content-Type": "audio/pcm"},
+                               content=pcm)
+
+        assert post("A", 1).json() == {"src": "long reply"}
+        assert post("A", 2).json() == {"src": "new meeting"}
+        path, = (tmp_path / "A").rglob("events.jsonl")
+
+        def rows():
+            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+        request = callers.submit(post, "A", 4)
+        try:
+            assert retry_started.wait(3)
+            capped, = [row for row in rows() if row["事件"] == "解码触顶"]
+            assert capped["轮"] == 3 and capped["包"] == 3
+            assert capped["第几次推理"] == 1
+            assert capped["当前音频_s"] == [2, 3] and capped["历史范围_s"] == [0, 2]
+            assert capped["未提交的完整候选"] == text and capped["生成token"] == 256
+            assert capped["耗时_ms"] >= 0
+            assert capped["最近历史输出"][-1] == {"轮": 2, "文本": DIRECT + "new meeting"}
+            assert capped["历史匹配"]["轮"] == 2 and capped["历史匹配"]["次数"] == 24
+            assert capped["连续重复"]["次数"] == 24 and capped["连续重复"]["起始字符"] == len(DIRECT)
+            assert not any(row["事件"] == "逐轮" and row["轮"] == 3 for row in rows())
+            assert post("A", 1).status_code == 409
+            assert callers.submit(post, "B", 1).result(timeout=3).json() == {"src": "long reply"}
+            assert not request.done()
+        finally:
+            finish_retry.set_result(None)
+        response = request.result(timeout=3)
+        assert response.status_code == 200 and response.json() == {"src": ""}
+        assert response.headers["X-Request-ID"] == capped["请求号"]
+        final, = [row for row in rows() if row["事件"] == "逐轮" and row["轮"] == 3]
+        assert final["动作"] == "WAIT"
+        assert final["重试"]["动作"] == "WAIT" and final["重试"]["历史范围_s"] == [1, 2]
+        assert final["重试"]["耗时_ms"] >= 0
+        assert post("A", 2).json() == {"src": "new meeting"}
+        history = [part["text"] for msg in prompts[-1] if msg["role"] == "assistant" for part in msg["content"]]
+        assert history == [DIRECT + "new meeting", "<|WAIT|>"]
+        assert all("not-transcribed" not in json.dumps(r) for r in rows() if r["事件"] != "解码触顶")
 
 
 def wave(marker):

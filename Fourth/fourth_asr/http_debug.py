@@ -11,10 +11,70 @@ import threading
 import soundfile as sf
 
 from .http_logging import request_event
-from .runtime.streaming import SAMPLE_RATE
+from .protocol import DIRECT, WAIT
+from .runtime.streaming import GenerationTruncated, SAMPLE_RATE
 
 
 BEIJING = timezone(timedelta(hours=8))
+
+
+class LengthJournal:
+    """Called on the meeting worker before a capped attempt can trigger another decode."""
+
+    def __init__(self, trace, session, turn, interval):
+        self.trace = trace
+        self.session = session
+        self.turn = turn
+        self.interval = interval
+        self.capped = False
+        self.retry = None
+
+    def __call__(self, attempt, messages, audios, prefix, error, elapsed):
+        # Match the actual prompt's waveforms, including shortened retries and omitted WAITs.
+        by_audio = {id(t.audio): t for t in self.session.history}
+        waves = iter(audios)
+        history = []
+        replies = []
+        previous = None
+        for message in messages:
+            if message["role"] == "user":
+                previous = None
+                if message["content"] == "<audio>":
+                    previous = by_audio.get(id(next(waves)))
+                    if previous is not None:
+                        history.append(previous)
+            elif message["role"] == "assistant" and previous is not None:
+                replies.append({"轮": previous.number, "文本": message["content"]})
+        span = [round(history[0].start, 7), round(history[-1].end, 7)] if history else []
+        if self.capped:
+            self.retry = {"历史范围_s": span, "耗时_ms": elapsed}
+            if error is not None:
+                self.retry["结果"] = "再次触顶" if isinstance(error, GenerationTruncated) else "重试异常"
+        if not isinstance(error, GenerationTruncated):
+            return
+        self.capped = True
+        text = error.candidate_text
+        fields = {"轮": self.turn, "第几次推理": attempt, "当前音频_s": self.interval,
+                  "历史范围_s": span, "最近历史输出": replies[-3:], "生成token": error.generated_tokens,
+                  "上限token": error.max_new_tokens, "耗时_ms": elapsed, "未提交的完整候选": text}
+        if prefix:
+            fields["预填前缀"] = prefix
+        last_spoken = next((reply for reply in reversed(replies) if reply["文本"] != WAIT), None)
+        if last_spoken is not None and last_spoken not in replies[-3:]:
+            fields["上次有正文的历史轮"] = last_spoken
+        if text is not None:
+            runs = re.finditer(r"(.{1,48}?)\1{2,}", text, flags=re.DOTALL)
+            run = max(runs, key=lambda m: m.end() - m.start(), default=None)
+            if run is not None:
+                fields["连续重复"] = {"起始字符": run.start(), "片段": run[1],
+                                     "次数": (run.end() - run.start()) // len(run[1])}
+            longest = ""
+            for reply in reversed(replies):
+                phrase = reply["文本"].removeprefix(DIRECT).strip()
+                if phrase != WAIT and len(phrase) >= 2 and len(phrase) > len(longest) and phrase in text:
+                    longest = phrase
+                    fields["历史匹配"] = {"轮": reply["轮"], "片段": phrase, "次数": text.count(phrase)}
+        self.trace.note("解码触顶", **fields)
 
 
 def meeting_folder_name(meeting_id):

@@ -537,7 +537,7 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
             timeline, = (tmp_path / "upload").glob("*/events.jsonl")
             rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
             rejected, = [r for r in rows if r.get("请求号") == busy.headers["X-Request-ID"]]
-            assert (rejected["占用阶段"], rejected["占用请求号"]) == ("接收上传", accepted.headers["X-Request-ID"])
+            assert (rejected["占用阶段"], rejected["占用包"]) == ("接收上传", 1)
         for record in caplog.records:
             if record.name == "fourth_asr.http_requests":
                 line = record.getMessage()
