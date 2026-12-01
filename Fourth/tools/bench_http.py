@@ -126,7 +126,7 @@ def stream_meeting(url, audio, first, frames, step, meeting, gate, slo_ms, timeo
             try:
                 if stats.error:
                     client.close()  # A failed or timed-out read can leave an unusable socket.
-                client.post(path + "/end")
+                client.post(path + "/end", b'{"post_msg_end_msg":true}', content_type="application/json")
             except HTTPStatusError as exc:
                 if admitted or exc.status != 404:
                     stats.cleanup_error = str(exc)

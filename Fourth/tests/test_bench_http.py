@@ -46,6 +46,8 @@ def test_real_http_meetings_and_slo_counts(tmp_path, capsys, failure, wire_forma
             _, _, _, meeting, op = self.path.split("/")
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if op == "end":
+                assert self.headers["Content-Type"] == "application/json"
+                assert json.loads(body)["post_msg_end_msg"] is True
                 ended.append(meeting)
                 if failure in ("first_502", "later_429"):
                     self.send_json(404, dict(error="unknown meeting"))

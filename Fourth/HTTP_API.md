@@ -49,15 +49,20 @@ Fourth 在模型历史和逐轮日志的 `text` 中保留 `<|SPK_CHANGE|>`。需
 
 整包没有新增正文时返回 `{"src":""}`。同一会议使用同一 ID，等到这一包返回后再发送下一包。一次请求包含多秒音频时，服务依序完成各个模型步长再返回。同步耗时随音频长度、GPU 负载和生成的字数变化。
 
-### 用 `/end` 取出不足一步的尾音
+### 用 `/end` 处理尾音或结束会议
 
-`POST /v1/meetings/{meeting_id}/end` 无需请求体。它处理当前暂存的尾音，成功时返回 `200 {"src":"本次新增正文"}`。**同一会议稍后可以继续向 `/chunks` 发送音频。** 在当前场次仍保留时，新的音频轮沿用此前的转录历史和录音时钟。
+`POST /v1/meetings/{meeting_id}/end` 读取 JSON 请求体。gRPC 调用方通过 `json={"post_msg_end_msg": post_end_msg}` 传递布尔值。两种操作都返回 `200 {"src":"本次新增正文"}`，没有新增正文时 `src` 为空字符串。
 
-例如步长为 1 秒，调用方发送了 3.4 秒音频。该包返回前三个整秒的新增正文，余下 0.4 秒暂存。调用 `/end` 时，服务将这 0.4 秒作为一个音频轮处理。此后依次再发一次 `/end` 和一包 1 秒音频，前者返回 `200 {"src":""}`，后者接着处理第 3.4 至 4.4 秒。若此前发送的都是整秒包，缓冲区已空，调用 `/end` 直接返回空正文，模型轮号保持原值。整个过程只对实际收到的音频做推理。
+| 请求体 | 成功后的会议状态 |
+| --- | --- |
+| `{"post_msg_end_msg": false}`、`{}` 或空请求体 | 取出暂存尾音，同一会议号可以继续发音频。上下文仍在时沿用此前的转录历史和录音时钟。 |
+| `{"post_msg_end_msg": true}` | 取出暂存尾音，释放本场推理会话。在结束记录保留期间，重复调用 `/end` 返回 `200 {"src":""}`，同一 ID 再发 `/chunks` 返回 `409 ended`。 |
 
-已调用 `/end` 的闲置会议会在空闲到期时释放。达到会议容量上限、新会议需要位置时，服务优先回收这类闲置场次。释放后再次向原 ID 的 `/chunks` 送音频，会以新窗口建立场次。若希望区分两场实际不同的会议，调用方应分配不同 ID。
+例如步长为 1 秒，发送 3.4 秒音频后，余下 0.4 秒暂存。发送 `false` 会取出这 0.4 秒对应的新增正文。随后再发 1 秒，服务处理第 3.4 至 4.4 秒。此时发送 `true`，缓冲区已空，服务返回空正文并结束会议。若直接在 3.4 秒时发送 `true`，这 0.4 秒的新增正文随正式结束响应返回。字段使用 JSON 布尔值，字符串 `"true"`、`"false"` 会返回 `422`。
 
-同一会议正在处理 `/end` 时收到后续音频，服务等尾音处理完后再接收新包。若上一包音频仍在上传或转录，重叠发送的请求仍可能返回 `409 in_flight`，调用方应按接收顺序发送。
+普通收尾后闲置的会议会在空闲到期时释放。达到会议容量上限、新会议需要位置时，服务优先回收这类闲置场次。释放后再次向原 ID 的 `/chunks` 送音频，会以新窗口建立场次。两场实际不同的会议应分配不同 ID。
+
+同一会议应按顺序发送请求，等上一包 `/chunks` 返回再发 `/end`。上一包音频仍在上传或转录时，`/end` 可返回 `409 in_flight`，此时结束信号尚未生效。普通收尾过程中收到正式结束信号时，服务只处理一次尾音，最先处理尾音的请求返回新增正文。
 
 ### 按整包静音时长处理各语种的句末
 
@@ -113,9 +118,9 @@ def transcribe(audio_base64, tail_silence=None):
     response.raise_for_status()
     return response.json()["src"]
 
-# 取出暂存尾音对应的新增文字。返回后可继续用 transcribe() 发送本场音频。
-def flush_tail():
-    response = requests.post(meeting + "/end", timeout=60)
+# 暂时收尾时传 False，整场会议结束时传 True。
+def flush_tail(post_end_msg=False):
+    response = requests.post(meeting + "/end", json={"post_msg_end_msg": post_end_msg}, timeout=60)
     response.raise_for_status()
     return response.json()["src"]
 ~~~
@@ -127,7 +132,8 @@ def flush_tail():
 ~~~bash
 curl -fsS -H 'Content-Type: audio/wav' --data-binary @chunk.wav \
   http://127.0.0.1:18892/v1/meetings/demo-001/chunks
-curl -fsS -X POST http://127.0.0.1:18892/v1/meetings/demo-001/end
+curl -fsS -H 'Content-Type: application/json' -d '{"post_msg_end_msg":true}' \
+  http://127.0.0.1:18892/v1/meetings/demo-001/end
 ~~~
 
 ## 部署
@@ -188,7 +194,8 @@ jq -c --arg r '替换为请求ID' \
 ~~~
 
 - `request_rejected` 且 `reason=in_flight` 表示本次请求被拒绝。用 `blocking_request_id` 查上一条请求。`blocking_operation` 标识正在执行的操作，`blocking_phase=upload` 表示还在收包，`processing` 表示正在处理。每个会议串行发包，最后一包返回后再调用 `/end`。
-- `reason=expired` 表示处于转录中的场次空闲过期。诊断这一情况时，可用 `last_request_id` 查最近一次请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。上一次 `/end` 已成功返回时，可以继续用同一 ID 发送音频。
+- `reason=expired` 表示处于转录中的场次空闲过期。诊断这一情况时，可用 `last_request_id` 查最近一次请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
+- `reason=ended` 表示该会议已正式结束。可用 `last_request_id` 查相应的结束请求，检查调用方发送 `true` 的时机。
 - 成功请求的 `request_finished` 给出耗时 `duration_ms` 和新增文本的字符数 `src_chars`。`src_chars=0` 是有效结果。如果前一包在客户端超时，服务器可能仍在处理，先查该会议的日志或 `GET /v1/meetings/{meeting_id}/result`。该接口返回最近一包的状态，自动重发同一包可能重复转录。
 
 ### 按会议号查看逐轮转录
@@ -215,7 +222,7 @@ tail -n 20 -f "$file"
 | 开始保存音频 | 查起录的会议轮号 `触发轮` 和当时的 `连续WAIT轮数`。 |
 | 返回 | `HTTP` 为服务端响应码，成功时 `src` 是服务写入响应的字段值。若包末改了标点，同一行给出目标轮号、静音测量和阈值。遇到暂存、解码缺口或失败也在这一行注明。 |
 | 拒绝 | 写明状态码和具体原因。例如同一会议的请求重叠会记 409、占用请求号以及对方仍在上传还是转录。 |
-| 收尾请求 | 对应 `/end`。有暂存尾音时会多一条音频「逐轮」记录，缓冲区为空时直接返回。 |
+| 收尾请求 / 会议结束请求 | 记录 `/end` 的 `post_msg_end_msg` 布尔值。普通收尾后可续传。正式结束成功后释放活动会话。 |
 
 例如第 7 包的末轮是 `WAIT` 时，可以依次看到第 19 轮提交“我觉得”、第 20 轮提交“可以。”、第 21 轮等待。默认两档阈值下，上报 200 ms 时返回行会写出 `"src":"我觉得可以，"` 及第 20 轮的修改原因，上报 100 ms 时会记录“删除句号”。请求号对应响应头 `X-Request-ID`，可用来对照全局 `http-requests.jsonl`。包号按本场收到的音频请求依次编号，包含被拒绝的请求。
 

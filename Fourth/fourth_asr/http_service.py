@@ -22,7 +22,7 @@ import wave
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 from starlette.requests import ClientDisconnect
 
 from .debug_backend import DebugBackend
@@ -46,8 +46,12 @@ class Transcript(BaseModel):
     src: str
 
 
+class EndSignal(BaseModel):
+    post_msg_end_msg: StrictBool = False
+
+
 class HTTPStreamSession(FourthStreamSession):
-    # HTTP /end flushes buffered audio; the next packet continues this stream.
+    # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
 
     def _history_for_audio(self, duration):
@@ -195,6 +199,7 @@ class PacketRequest:
     request_id: str = field(default_factory=lambda: uuid4().hex)
     started: float = field(default_factory=time.monotonic)
     phase: str = "upload"
+    final_request_id: Optional[str] = None
 
     def elapsed_ms(self):
         return round((time.monotonic() - self.started) * 1000, 1)
@@ -447,12 +452,15 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
     if event_log_mode not in ("readable", "detailed"):
         raise ValueError("event_log_mode must be readable or detailed")
 
+    def remember_closed(key, outcome, request_id, archive):
+        terminal[key] = ClosedMeeting(time.monotonic(), outcome, request_id, archive)
+        while len(terminal) > 2 * max_meetings:
+            terminal.popitem(last=False)
+
     def retire(meeting, outcome):
         active.pop(meeting.meeting_id)
         meeting.session.close()
-        terminal[meeting.meeting_id] = ClosedMeeting(time.monotonic(), outcome, meeting.last_request_id, meeting.archive)
-        while len(terminal) > 2 * max_meetings:
-            terminal.popitem(last=False)
+        remember_closed(meeting.meeting_id, outcome, meeting.last_request_id, meeting.archive)
 
     def release_flushed(meeting, reason):
         active.pop(meeting.meeting_id)
@@ -548,10 +556,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             headers["X-Request-ID"] = request_id
         return JSONResponse(body, status_code=code, headers=headers)
 
-    def empty_flush(trace):
-        trace.log("request_finished", status_code=200, status="flushed", action=None,
+    def empty_end(trace, *, ended=False):
+        trace.log("request_finished", status_code=200, status="ended" if ended else "flushed", action=None,
                   audio_seconds=0., turns=0, src_chars=0, duration_ms=trace.elapsed_ms())
-        trace.note("返回", HTTP=200, src="", 说明="无待处理尾音，会议可继续", 整包耗时_ms=trace.elapsed_ms())
+        trace.note("返回", HTTP=200, src="", post_msg_end_msg=bool(trace.final_request_id),
+                   说明="会议已结束" if ended else "无待处理尾音，会议可继续",
+                   整包耗时_ms=trace.elapsed_ms())
         trace.debug("response", status_code=200, body={"src": ""})
         return respond((200, {"src": ""}), trace.request_id)
 
@@ -567,7 +577,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            trace.reject(409, "Meeting has expired. Use a new meeting_id", body["status"],
+            trace.reject(409, f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
@@ -602,6 +612,11 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             meeting.last_request_id = trace.request_id
             meeting.touched = time.monotonic()
             meeting.flushed = ending and code == 200
+            if meeting.flushed and trace.final_request_id:
+                body["status"] = "ended"
+                meeting.last_request_id = trace.final_request_id
+                retire(meeting, outcome)
+                trace.note("会议已结束", 终止请求号=trace.final_request_id)
             trace.log("request_finished", level=logging.ERROR if code >= 500 else logging.INFO,
                       status_code=code, status=body["status"], action=body["action"],
                       audio_seconds=round(len(pcm) / SAMPLE_RATE, 6), turns=len(body["turns"]),
@@ -617,8 +632,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             meeting.job = None
             reserved.pop(meeting.meeting_id, None)
 
-    async def post(key, request, ending):
+    async def post(key, request, ending, *, final=False):
         trace = PacketRequest(key, "end" if ending else "chunks", request.client.host if request.client else None)
+        if final:
+            trace.final_request_id = trace.request_id
         if not key.strip() or len(key) > 256 or key in {".", ".."}:
             trace.reject(422, "Invalid meeting_id", "invalid_meeting_id")
         expire()
@@ -636,17 +653,28 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         # A flush has no new audio. Wait until its tail commits before admitting
         # the next packet so a late model reply cannot overwrite newer history.
         while (blocker := reserved.get(key)) is not None and blocker.operation == "end":
+            if final and not blocker.final_request_id:
+                blocker.final_request_id = trace.request_id
             code, _ = await asyncio.shield(active[key].job)
             if ending and code == 200:
-                return empty_flush(trace)
-        if ending and key not in reserved and key not in terminal and (key not in active or active[key].flushed):
-            return empty_flush(trace)
+                return empty_end(trace, ended=bool(blocker.final_request_id))
+        if ending and key not in reserved:
+            if key in terminal and terminal[key].outcome[1]["status"] == "ended":
+                return empty_end(trace, ended=True)
+            if key not in active and key not in terminal:
+                if final:
+                    remember_closed(key, (200, {"meeting_id": key, "status": "ended", "text": "", "turns": [],
+                                               "action": None, "gaps": [], "heard_seconds": 0., "buffered_seconds": 0.}),
+                                    trace.request_id, trace.archive)
+                return empty_end(trace, ended=final)
+            if key in active and active[key].flushed and not final:
+                return empty_end(trace)
         reserve(trace)
         job = None
         try:
             trace.log("request_started")
             if ending:
-                trace.note("收尾请求", 说明="处理缓冲尾音，会议可继续")
+                trace.note("会议结束请求" if final else "收尾请求", post_msg_end_msg=final)
                 pcm = np.empty(0, dtype=np.float32)
                 silence_ms = None
                 upload_ms = 0.0
@@ -736,15 +764,15 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                       **{media: {"schema": {"type": "string", "format": "binary"}}
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
               responses={200: {"description": "New transcript text for this packet, empty when nothing was emitted"},
-                         409: {"description": "Outstanding audio request or expired meeting"},
+                         409: {"description": "Outstanding audio request, ended or expired meeting"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
         return await post(meeting_id, request, False)
 
     @app.post("/v1/meetings/{meeting_id}/end", response_model=Transcript,
-              summary="Flush buffered audio and keep the meeting open for more chunks")
-    async def end(meeting_id: str, request: Request):
-        return await post(meeting_id, request, True)
+              summary="Flush buffered audio; post_msg_end_msg=true also closes the meeting")
+    async def end(meeting_id: str, request: Request, signal: Optional[EndSignal] = None):
+        return await post(meeting_id, request, True, final=signal is not None and signal.post_msg_end_msg)
 
     @app.get("/v1/meetings/{meeting_id}/result", include_in_schema=False)
     async def result(meeting_id: str):
