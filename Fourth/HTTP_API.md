@@ -12,7 +12,7 @@
 
 如果已接收的包遇到逐轮保护之外的异常，HTTP 500 只表示本次处理失败，**下一包继续使用原会议号**。记录响应头 `X-Request-ID`，并把错误响应中 `text` 已提交的正文追加一次。服务放弃不可信的推理窗口，从该包末尾的录音时间接收新音频。直接发送下一包即可，重发整包可能导致重复转录。
 
-多会议并发时，如果 vLLM 丢失一条结束回复，且引擎的活动请求表能唯一定位该请求，其他会议继续转录。
+每次模型解码都有独立的 vLLM 请求 ID 和结果流。当前轮从自己的结果流读取最终回复，遇到该请求的生成异常时按上面的缺口规则处理。
 
 ### 连续 WAIT 后如何提交正文
 
@@ -163,9 +163,11 @@ HTTP 默认按 1 秒步长解码，单包最长 8 秒。如果对方每包最长
 
 若是解码重试缩短了历史，或解码缺口导致历史清空，查看同一行的 `原因` 和 `首次推理窗口起点_s`，再与 `轮后窗口_s` 对照。区间值为 `null` 表示该区间为空。
 
-vLLM 按会议独立交付解码结果。例如 A 的一秒音频得到 `WAIT`，会立即返回 `200 {"src":""}`，此时 B 可以继续生成正文。引擎在解码步之间把空位交给排队的会议。`--batch-size` 是同时解码的路数上限，`--batch-wait-ms` 只控制引擎空闲时的首次凑批。同一会议仍按顺序发包，一个多秒包在自身所有轮次结束后一次返回。
+HTTP 的 vLLM 后端使用 0.11.1 的 `AsyncLLM.generate()`。每个会议就绪的音频轮直接送给同一个引擎，由 vLLM 做连续批处理。例如 A 的一秒音频得到 `WAIT`，可以返回 `200 {"src":""}`，此时 B 仍可生成正文。同一会议按顺序发包，一个多秒包在自身所有轮次结束后一次返回。[vLLM 0.11.1 的异步生成接口](https://docs.vllm.ai/en/v0.11.1/api/vllm/v1/engine/async_llm/#vllm.v1.engine.async_llm.AsyncLLM.generate)
 
-启动后查看 `GET /health`，`scheduling_mode` 为 `continuous` 表示已启用。此模式下 `batch_stats.model_batches` 统计接入新解码请求的组数，`largest_batch` 是已交给引擎且尚未完成的请求数峰值，`queued_decodes` 是仍在服务队列中的轮数。
+`--batch-size` 对应 vLLM 的 `max_num_seqs`，限制每次迭代可调度的序列数。HTTP 的 `--max-in-flight` 另行限制同时接收或处理的会议请求。服务将已就绪的模型请求直接提交给 vLLM，引擎按可用的序列名额、token 预算和显存调度。旧命令中的 `--batch-wait-ms` 仍可解析，vLLM 模式下实际等待凑批时间为 0。
+
+查看 `GET /health`，`scheduling_mode: "async_llm"` 表示服务使用官方异步引擎。`batch_stats` 中的 `submitted_decodes`、`in_flight_decodes` 和 `peak_in_flight_decodes` 分别是服务接收的模型解码请求总数、尚未返回的数量、尚未返回数量的峰值。后两项可包含仍在等待引擎调度的请求。
 
 服务检测到共享 vLLM 引擎退出或底层调度失效后，`GET /health` 会报告 `ready: false`。当时正在解码或排队的请求可能返回 HTTP 500，引擎不可用期间新请求返回 HTTP 503。重启服务会清空内存中的会议上下文。
 

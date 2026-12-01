@@ -39,8 +39,8 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     ids = {token: i for i, token in enumerate(tokens, start=80)}
     manifest = {**metadata, "tokens": tokens, "token_ids": ids, "tokenizer_length": 80 + len(tokens)}
     (tmp_path / "omnicommit_tokens.json").write_text(json.dumps(manifest), encoding="utf-8")
-    engine = Mock(return_value=SimpleNamespace(llm=SimpleNamespace(llm_engine=Mock()),
-                                               generate_batch=lambda calls: [], max_batch_size=6))
+    engine = Mock(return_value=SimpleNamespace(llm=SimpleNamespace(errored=False, shutdown=Mock()),
+                                               max_batch_size=6))
     monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
     from fourth_asr.http_logging import request_event
 
@@ -60,7 +60,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         assert limits["save_wait_audio"] == ("--save-wait-audio" in extra)
         adapter = factory()
         try:
-            assert adapter.scheduling_mode == "continuous" and adapter.max_batch_size == 6
+            assert adapter.scheduling_mode == "async_llm" and adapter.max_batch_size == 6
         finally:
             adapter.close()
         return "app"
@@ -72,6 +72,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     assert (engine.call_args.kwargs["max_new_tokens"], engine.call_args.kwargs["max_context_tokens"]) == expected_budgets
     assert Path(engine.call_args.args[0]) == tmp_path
     assert engine.call_args.kwargs["manifest_validator"] is service_backend.validate_manifest
+    assert engine.call_args.kwargs["engine_factory"] is vllm_backend.create_async_engine
     assert engine.call_args.kwargs["max_audio_turns"] == 60
     assert engine.call_args.kwargs["max_audio_seconds"] == 1
     assert engine.call_args.kwargs["max_batch_size"] == 6

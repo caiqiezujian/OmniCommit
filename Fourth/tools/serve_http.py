@@ -52,7 +52,7 @@ def main(argv=None):
     parser.add_argument("--batch-size", dest="max_batch_size", type=int, default=4,
                         help="Maximum number of meeting decodes active in vLLM at once")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0,
-                        help="Maximum time an idle worker waits to group the first arrivals")
+                        help="Initial grouping delay for synchronous backends. vLLM schedules arrivals directly.")
     # Accept existing deployment commands; POST now waits for the transcription.
     parser.add_argument("--response-timeout-ms", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--upload-timeout-seconds", type=float, default=10,
@@ -97,9 +97,12 @@ def main(argv=None):
     import uvicorn
 
     def load_model():
-        worker = HttpVLLMWorker if args.backend == "vllm" else BatchBackend
-        return worker(lambda: build_backend(args), max_batch_size=args.max_batch_size,
-                      batch_wait_ms=args.batch_wait_ms)
+        if args.backend == "vllm":
+            from fourth_asr.runtime.vllm_backend import create_async_engine
+            return HttpVLLMWorker(lambda: build_backend(args, engine_factory=create_async_engine),
+                                  max_batch_size=args.max_batch_size, batch_wait_ms=args.batch_wait_ms)
+        return BatchBackend(lambda: build_backend(args), max_batch_size=args.max_batch_size,
+                            batch_wait_ms=args.batch_wait_ms)
 
     # Meeting histories and one copy of the GPU engine live in this process.
     with open_request_log(args.request_log):

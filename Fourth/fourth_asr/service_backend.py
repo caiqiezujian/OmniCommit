@@ -47,6 +47,6 @@ def validate_manifest(tokenizer, manifest):
     return validate_manifest_token_ids(tokenizer, manifest)
 
 
-def build_backend(args):
+def build_backend(args, *, engine_factory=None):
     from .runtime.stream_cli import build_backend as load_backend
-    return load_backend(args, manifest_validator=validate_manifest)
+    return load_backend(args, manifest_validator=validate_manifest, engine_factory=engine_factory)

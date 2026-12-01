@@ -46,7 +46,7 @@ def runtime_options(args, options_class=StreamOptions):
     return options_class(**{name: getattr(args, name) for name in names if hasattr(args, name)})
 
 
-def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0):
+def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0, engine_factory=None):
     if args.backend == "replay":
         replies = json.loads(args.replies.read_text(encoding="utf-8")) if args.replies else None
         if replies is not None and not isinstance(replies, list):
@@ -70,7 +70,7 @@ def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0):
             max_batch_size=getattr(args, "max_batch_size", 1),
             max_audio_seconds=max(.5, args.chunk_seconds, args.max_reference_seconds, max_audio_item_seconds),
             enable_prefix_caching=args.enable_prefix_caching, mm_processor_cache_gb=args.mm_processor_cache_gb,
-            image_slots=args.vllm_image_slots, dtype=args.dtype, **checks,
+            image_slots=args.vllm_image_slots, dtype=args.dtype, engine_factory=engine_factory, **checks,
         )
     from .inference_backend import HFBackend
     return HFBackend(args.model, max_context_tokens=args.max_context_tokens,

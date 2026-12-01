@@ -1,9 +1,9 @@
 """Cross-meeting batching with the real Fourth prompt/decoder path and a fake engine."""
+import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -125,76 +125,78 @@ def test_serial_fallback_creates_decodes_and_closes_on_the_same_owner_thread():
     assert len(owner) == 4 and len(set(owner)) == 1 and owner[0] != threading.get_ident()
 
 
-class ControlledStepEngine:
-    """vLLM 0.11.1 add_request/step interface. Tests choose which meetings may finish."""
+class DeadCore(Exception):
+    pass
+
+
+class AsyncEngineFixture:
+    """An AsyncLLM with two simulated decoding slots and caller-controlled completions."""
+
     def __init__(self):
-        self.requests = {}
+        self.entered = {}
         self.gates = {}
-        self.aborted = []
-        self.max_running = 0
+        self.request_ids = set()
+        self.errored = False
+        self.shutdown_count = 0
+        self.backend = None
+
+    def build(self):
+        self.loop = asyncio.get_running_loop()
+        self.slots = asyncio.Semaphore(2)
+        self.backend, _ = engine_fixture()
+        self.backend.llm = self
+        self.backend.engine_dead_error = DeadCore
+        self.backend.max_batch_size = 2
+        self.backend.max_audio_turns = 6
+        texts = {0: "<|WAIT|>", 1: DIRECT + "long reply", 2: DIRECT + "new meeting", 3: "continuation"}
+        self.backend.tokenizer.decode = lambda ids, **kwargs: texts[ids[0]]
+        return self.backend
 
     def hold(self, marker):
-        events = threading.Event(), threading.Event()
-        self.gates[marker] = events
-        return events
+        started, finish = threading.Event(), Future()
+        self.gates[marker] = (started, finish)
+        return started, finish
 
-    def add_request(self, request_id, prompt, sampling):
-        wave = prompt["multi_modal_data"]["audio"][-1]
-        marker = round(float(wave[0]) * 32768)
-        self.requests[request_id] = (marker, prompt)
-        self.max_running = max(self.max_running, len(self.requests))
-        if marker == 7:
-            raise ValueError("failed after registration")
-
-    def abort_request(self, request_ids):
-        for request_id in request_ids:
-            marker, _ = self.requests.pop(request_id)
-            self.aborted.append(marker)
-
-    def get_num_unfinished_requests(self):
-        return len(self.requests)
-
-    def step(self):
-        outputs = []
-        for request_id, (marker, prompt) in list(self.requests.items()):
+    async def generate(self, prompt, sampling_params, request_id):
+        assert asyncio.get_running_loop() is self.loop
+        assert request_id not in self.request_ids and sampling_params is self.backend.sampling
+        self.request_ids.add(request_id)
+        waves = prompt["multi_modal_data"]["audio"]
+        marker = round(float(waves[-1][0]) * 32768)
+        if marker in self.entered:
+            self.entered[marker].set()
+        async with self.slots:
             if marker in self.gates:
-                started, release = self.gates[marker]
-                if not started.is_set():
-                    outputs.append(SimpleNamespace(request_id=request_id, finished=False))
-                    started.set()
-                if not release.is_set():
-                    continue
+                started, finish = self.gates[marker]
+                started.set()
+                await asyncio.wrap_future(finish)
+            if marker == 5:
+                return  # Stream ended without a RequestOutput.
+            if marker == 6:
+                self.errored = True
+                raise DeadCore("model process exited")
+            if marker == 7:
+                raise ValueError("bad prompt")
             completion = SimpleNamespace(token_ids=[marker, 99], finish_reason="length" if marker == 4 else "stop")
-            count = len(prompt["multi_modal_data"]["audio"])
-            outputs.append(SimpleNamespace(request_id=request_id, finished=True, outputs=[completion],
-                                           prompt_token_ids=prompt["prompt_token_ids"] + [2] * count,
-                                           num_cached_tokens=0))
-            del self.requests[request_id]
-        if not outputs:
-            time.sleep(.002)  # Simulate a decode iteration that has no final outputs yet.
-        return outputs
+            yield SimpleNamespace(request_id=request_id, finished=True, outputs=[completion],
+                                  prompt_token_ids=prompt["prompt_token_ids"] + [2] * len(waves),
+                                  num_cached_tokens=0)
+
+    def shutdown(self):
+        assert asyncio.get_running_loop() is self.loop
+        self.shutdown_count += 1
 
 
-def stepped_backend():
-    backend, _ = engine_fixture()
-    engine = ControlledStepEngine()
-    backend.llm = SimpleNamespace(llm_engine=engine)
-    backend.max_batch_size = 2
-    backend.max_audio_turns = 6
-    texts = {0: "<|WAIT|>", 1: DIRECT + "long reply", 2: DIRECT + "new meeting", 3: "continuation"}
-    backend.tokenizer.decode = lambda ids, **kwargs: texts[ids[0]]
-    return backend, engine
-
-
-def test_http_wait_and_new_meeting_finish_while_long_reply_is_still_running():
+def test_http_newcomer_can_finish_before_long_reply_with_async_vllm():
     from fastapi.testclient import TestClient
     from fourth_asr.http_service import create_app
     from fourth_asr.service_session import FourthStreamOptions
 
-    backend, engine = stepped_backend()
+    engine = AsyncEngineFixture()
     long_started, finish_long = engine.hold(1)
     short_started, finish_short = engine.hold(0)
-    app = create_app(lambda: HttpVLLMWorker(lambda: backend, max_batch_size=2, batch_wait_ms=0),
+    engine.entered[2] = threading.Event()
+    app = create_app(lambda: HttpVLLMWorker(engine.build, max_batch_size=2, batch_wait_ms=25),
                      FourthStreamOptions(enable_recovery=False, chunk_seconds=1))
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=3) as callers:
         def post(meeting, *markers):
@@ -208,166 +210,79 @@ def test_http_wait_and_new_meeting_finish_while_long_reply_is_still_running():
             short = callers.submit(post, "A", 0)
             assert short_started.wait(3)
             newcomer = callers.submit(post, "C", 2)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                health = client.get("/health").json()
-                if health["batch_stats"]["queued_decodes"] == 1:
-                    break
-                time.sleep(.005)
-            assert health["scheduling_mode"] == "continuous" and health["batch_stats"]["queued_decodes"] == 1
+            assert engine.entered[2].wait(3), "vLLM must see the third request even while its slots are occupied"
+            health = client.get("/health").json()
+            assert health["scheduling_mode"] == "async_llm" and health["batch_wait_ms"] == 0
+            assert health["batch_stats"]["in_flight_decodes"] == 3
             assert post("B", 2).status_code == 409
-            finish_short.set()
-            for job, expected in [(short, ""), (newcomer, "new meeting")]:
-                response = job.result(timeout=3)
+            finish_short.set_result(None)
+            for future, expected in [(short, ""), (newcomer, "new meeting")]:
+                response = future.result(timeout=3)
                 assert response.status_code == 200 and response.json() == {"src": expected}
             response = callers.submit(post, "C", 2, 0).result(timeout=3)
             assert response.status_code == 200 and response.json() == {"src": "new meeting"}
-            assert not long.done() and engine.max_running == 2
-        finally:
-            finish_short.set()
-            finish_long.set()
-        assert long.result(timeout=3).json() == {"src": "long reply"}
-
-
-def test_bad_request_and_truncated_completion_only_fail_their_own_turn():
-    backend, engine = stepped_backend()
-    started, release = engine.hold(1)
-    worker = HttpVLLMWorker(lambda: backend, max_batch_size=2, batch_wait_ms=0)
-
-    def wave(marker):
-        return [np.array([marker / 32768], dtype=np.float32)]
-
-    with ThreadPoolExecutor(max_workers=1) as caller:
-        long = caller.submit(worker.generate, MESSAGES, wave(1))
-        try:
-            assert started.wait(3)
-            with pytest.raises(ValueError, match="failed after registration"):
-                worker.generate(MESSAGES, wave(7))
-            assert engine.aborted == [7]
-            with pytest.raises(GenerationTruncated):
-                worker.generate(MESSAGES, wave(4))
-            with pytest.raises(ValueError, match="Forced decoding"):
-                worker.generate_with_prefix(MESSAGES, wave(3), "invalid")
-            assert worker.generate_with_prefix(MESSAGES, wave(3), DIRECT)["text"] == DIRECT + "continuation"
             assert not long.done()
         finally:
-            release.set()
-            worker.close()
-        assert long.result(timeout=3)["text"] == DIRECT + "long reply"
+            if not finish_short.done():
+                finish_short.set_result(None)
+            finish_long.set_result(None)
+        assert long.result(timeout=3).json() == {"src": "long reply"}
+    assert engine.shutdown_count == 1
 
 
-@pytest.mark.parametrize("failure_site", ["admission", "step", "output_socket"])
-def test_unusable_engine_fails_active_and_queued_http_calls(failure_site):
-    from fastapi.testclient import TestClient
-    from fourth_asr.http_service import create_app
-    from fourth_asr.service_session import FourthStreamOptions
-
-    class DeadCore(Exception):
-        pass
-
-    backend, engine = stepped_backend()
-    backend.engine_dead_error = DeadCore
-    first_started, release_first = engine.hold(1)
-    failing, release_error = threading.Event(), threading.Event()
-    original_add, original_step = engine.add_request, engine.step
-
-    def fail():
-        failing.set()
-        assert release_error.wait(5)
-        if failure_site == "output_socket":
-            raise OSError("output socket closed")
-        raise DeadCore("model process exited")
-
-    def add(*args):
-        original_add(*args)
-        if failure_site == "admission" and len(engine.requests) == 2:
-            fail()
-
-    def step():
-        if failure_site in ("step", "output_socket") and len(engine.requests) == 2:
-            fail()
-        return original_step()
-
-    engine.add_request, engine.step = add, step
-    engine.abort_request = lambda ids: None  # Native MP client ignores aborts on a dead core.
-    app = create_app(lambda: HttpVLLMWorker(lambda: backend, max_batch_size=2, batch_wait_ms=0),
-                     FourthStreamOptions(enable_recovery=False, chunk_seconds=1))
-    with TestClient(app) as client, ThreadPoolExecutor(max_workers=3) as callers:
-        def post(key, marker):
-            return client.post(f"/v1/meetings/{key}/chunks", headers={"Content-Type": "audio/pcm"},
-                               content=np.full(16000, marker, dtype="<i2").tobytes())
-
-        try:
-            first = callers.submit(post, "first", 1)
-            assert first_started.wait(3)
-            second = callers.submit(post, "second", 2)
-            assert failing.wait(3)
-            queued = callers.submit(post, "queued", 0)
-            deadline = time.monotonic() + 3
-            while client.get("/health").json()["batch_stats"]["queued_decodes"] != 1:
-                assert time.monotonic() < deadline, "third request did not reach the queue"
-                time.sleep(.005)
-        finally:
-            release_error.set()
-            release_first.set()
-        assert [f.result(timeout=3).status_code for f in (first, second, queued)] == [500, 500, 500]
-        assert client.get("/health").json()["ready"] is False
-        assert post("new", 2).status_code == 503
+def wave(marker):
+    return [np.array([marker / 32768], dtype=np.float32)]
 
 
-def test_dropped_final_reply_fails_the_waiter_instead_of_stepping_an_idle_engine():
-    backend, engine = stepped_backend()
-
-    def drop_final():
-        assert engine.requests, "called step after the engine ran out of work"
-        engine.requests.clear()
-        return []
-
-    engine.step = drop_final
-    worker = HttpVLLMWorker(lambda: backend, max_batch_size=1)
+def test_async_request_failures_are_isolated_and_prefill_is_supported():
+    engine = AsyncEngineFixture()
+    started, finish = engine.hold(1)
+    worker = HttpVLLMWorker(engine.build, max_batch_size=2)
     try:
-        with pytest.raises(RuntimeError, match="unfinished request count"):
-            worker.generate(MESSAGES, [np.zeros(1)])
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            long = caller.submit(worker.generate, MESSAGES, wave(1))
+            try:
+                assert started.wait(3)
+                with pytest.raises(ValueError, match="bad prompt"):
+                    worker.generate(MESSAGES, wave(7))
+                with pytest.raises(GenerationTruncated):
+                    worker.generate(MESSAGES, wave(4))
+                with pytest.raises(RuntimeError, match="final"):
+                    worker.generate(MESSAGES, wave(5))
+                with pytest.raises(ValueError, match="Forced decoding"):
+                    worker.generate_with_prefix(MESSAGES, wave(3), "invalid")
+                assert worker.generate_with_prefix(MESSAGES, wave(3), DIRECT) == {
+                    "text": DIRECT + "continuation", "prompt_tokens": 3, "num_cached_tokens": 0}
+                assert not long.done() and worker.ready
+            finally:
+                finish.set_result(None)
+            assert long.result(timeout=3)["text"] == DIRECT + "long reply"
     finally:
         worker.close()
-    assert not worker.ready
+    assert engine.shutdown_count == 1
 
 
-def test_identified_dropped_final_does_not_stop_other_meetings():
-    backend, engine = stepped_backend()
-    engine.output_processor = SimpleNamespace(request_states=engine.requests)
-    started, release = engine.hold(1)
-    step = engine.step
-
-    def lose_one_reply():
-        return [out for out in step() if not out.finished or out.outputs[0].token_ids[0] != 4]
-
-    engine.step = lose_one_reply
-    worker = HttpVLLMWorker(lambda: backend, max_batch_size=2, batch_wait_ms=0)
-
-    def decode(marker):
-        return worker.generate(MESSAGES, [np.array([marker / 32768], dtype=np.float32)])["text"]
-
+@pytest.mark.parametrize("stop", ["close", "engine_death"])
+def test_worker_releases_all_waiters_and_rejects_later_requests_on_stop(stop):
+    engine = AsyncEngineFixture()
+    started, finish = engine.hold(1)
+    worker = HttpVLLMWorker(engine.build, max_batch_size=2)
     with ThreadPoolExecutor(max_workers=2) as callers:
-        long = callers.submit(decode, 1)
+        waiting = callers.submit(worker.generate, MESSAGES, wave(1))
         try:
             assert started.wait(3)
-            with pytest.raises(RuntimeError, match="ended without a final reply"):
-                callers.submit(decode, 4).result(timeout=3)
-            assert worker.ready and not long.done()
-            assert callers.submit(decode, 2).result(timeout=3) == DIRECT + "new meeting"
+            if stop == "close":
+                callers.submit(worker.close).result(timeout=3)
+            else:
+                with pytest.raises((DeadCore, RuntimeError)):
+                    callers.submit(worker.generate, MESSAGES, wave(6)).result(timeout=3)
+            with pytest.raises((RuntimeError, DeadCore)):
+                waiting.result(timeout=3)
+            assert not worker.ready
+            with pytest.raises(RuntimeError):
+                worker.generate(MESSAGES, wave(2))
         finally:
-            release.set()
+            if not finish.done():
+                finish.set_result(None)
             worker.close()
-        assert long.result(timeout=3) == DIRECT + "long reply"
-
-
-@pytest.mark.parametrize("live", [{}, {"untracked": object()}])
-def test_out_of_sync_engine_cannot_be_treated_as_one_failed_meeting(live):
-    _, engine = stepped_backend()
-    engine.requests = live.copy()
-    engine.output_processor = SimpleNamespace(request_states=engine.requests)
-    engine.step = lambda: []
-    pending = {"a": (Future(), None), "b": (Future(), None)}
-    with pytest.raises(RuntimeError, match="unfinished request count"):
-        HttpVLLMWorker._step(engine, pending)
+    assert engine.shutdown_count == 1

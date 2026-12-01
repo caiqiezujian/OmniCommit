@@ -21,13 +21,20 @@ from .streaming import ContextBudgetError, GenerationTruncated, WAIT
 AUDIO_PLACEHOLDER = "<|audio_start|><|audio_pad|><|audio_end|>"
 
 
+def create_async_engine(**options):
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    return AsyncLLM.from_engine_args(AsyncEngineArgs(disable_log_stats=True, **options))
+
+
 class VLLMBackend(AssistantPrefixDecoder):
     def __init__(self, model_path, *, max_context_tokens=DEFAULT_MAX_CONTEXT_TOKENS,
                  max_new_tokens=DEFAULT_MAX_NEW_TOKENS,
                  tensor_parallel_size=1, gpu_memory_utilization=.85,
                  max_audio_turns=80, max_audio_seconds=5.0,
                  enable_prefix_caching=True, mm_processor_cache_gb=1.0, image_slots=1, dtype="auto",
-                 manifest_validator=validate_manifest, max_batch_size=1):
+                 manifest_validator=validate_manifest, max_batch_size=1, engine_factory=None):
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         print("[Fourth vLLM] " + json.dumps(runtime_versions()), file=sys.stderr, flush=True)
         import vllm
@@ -69,24 +76,33 @@ class VLLMBackend(AssistantPrefixDecoder):
         if ("<|im_start|>user\n"+AUDIO_PLACEHOLDER+"<|im_end|>" not in rendered
                 or not rendered.endswith("<|im_start|>assistant\n")):
             raise ValueError("Tokenizer audio wrapper differs from FLEX/SWIFT SFT layout")
-        self.llm = LLM(model=str(path), dtype=dtype, tensor_parallel_size=tensor_parallel_size,
+        options = dict(model=str(path), dtype=dtype, tensor_parallel_size=tensor_parallel_size,
             gpu_memory_utilization=gpu_memory_utilization, max_model_len=max_context_tokens,
             max_num_seqs=max_batch_size, enforce_eager=True, enable_prefix_caching=enable_prefix_caching,
             limit_mm_per_prompt={"audio":{"count":max_audio_turns,
                 "length":round(max_audio_seconds*16000)},"image":image_slots,"video":0},
             mm_processor_cache_gb=mm_processor_cache_gb, seed=0)
-        config = self.llm.llm_engine.vllm_config
-        self.enable_prefix_caching = config.cache_config.enable_prefix_caching
-        self.mm_processor_cache_gb = config.model_config.multimodal_config.mm_processor_cache_gb
-        # Counting must not mutate the live engine's mirrored MM sender cache.
-        self.counter = InputPreprocessor(self.llm.llm_engine.model_config,
-                                          self.tokenizer, mm_processor_cache=None)
-        self.audio_counter = AudioTokenCounter.for_preprocessor(self.counter,
-            vllm_version=vllm.__version__, max_entries=64)
         self.sampling = SamplingParams(temperature=0.0, top_p=1.0, top_k=-1,
             max_tokens=max_new_tokens, stop_token_ids=self.stop_ids+[self.wait_id],
             skip_special_tokens=False, include_stop_str_in_output=True,
             output_kind=RequestOutputKind.FINAL_ONLY)
+        if engine_factory is None:
+            self.llm = LLM(**options)
+            config = self.llm.llm_engine.vllm_config
+        else:
+            self.llm = engine_factory(**options)
+            config = self.llm.vllm_config
+        try:
+            self.enable_prefix_caching = config.cache_config.enable_prefix_caching
+            self.mm_processor_cache_gb = config.model_config.multimodal_config.mm_processor_cache_gb
+            # Counting must not mutate the live engine's mirrored MM sender cache.
+            self.counter = InputPreprocessor(config.model_config, self.tokenizer, mm_processor_cache=None)
+            self.audio_counter = AudioTokenCounter.for_preprocessor(self.counter,
+                vllm_version=vllm.__version__, max_entries=64)
+        except BaseException:
+            if engine_factory is not None:
+                self.llm.shutdown()
+            raise
 
     def _encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False)

@@ -2,12 +2,13 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.runtime.audio_token_counter import AudioTokenCounter
-from fourth_asr.runtime.vllm_backend import VLLMBackend
+from fourth_asr.runtime.vllm_backend import AUDIO_PLACEHOLDER, VLLMBackend, create_async_engine
 
 
 @pytest.mark.parametrize("version", ["0.11.1", "0.11.1+cu129"])
@@ -20,6 +21,41 @@ def test_engine_accepts_the_web_release_and_cuda_build(tmp_path, monkeypatch, ve
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=object))
     with pytest.raises(FileNotFoundError, match="omnicommit_tokens.json"):
         VLLMBackend(tmp_path)
+
+
+def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, monkeypatch):
+    sync_llm = Mock(side_effect=AssertionError("HTTP loaded the offline engine"))
+    args_cls = Mock()
+    native = Mock()
+    counter = Mock()
+    sampling = Mock()
+    tokenizer = Mock(all_special_tokens=["<|im_end|>", "<|endoftext|>"])
+    tokenizer.encode.side_effect = lambda s, **kw: [12] if s == "<|im_end|>" else [13]
+    tokenizer.apply_chat_template.return_value = "<|im_start|>user\n" + AUDIO_PLACEHOLDER + "<|im_end|>\n<|im_start|>assistant\n"
+    modules = {
+        "vllm": SimpleNamespace(__version__="0.11.1+cu129", LLM=sync_llm, SamplingParams=sampling),
+        "vllm.inputs": SimpleNamespace(TokensPrompt=dict),
+        "vllm.inputs.preprocess": SimpleNamespace(InputPreprocessor=counter),
+        "vllm.sampling_params": SimpleNamespace(RequestOutputKind=SimpleNamespace(FINAL_ONLY=2)),
+        "vllm.v1.engine.exceptions": SimpleNamespace(EngineDeadError=RuntimeError),
+        "vllm.engine.arg_utils": SimpleNamespace(AsyncEngineArgs=args_cls),
+        "vllm.v1.engine.async_llm": SimpleNamespace(AsyncLLM=native),
+        "transformers": SimpleNamespace(AutoTokenizer=Mock(from_pretrained=Mock(return_value=tokenizer))),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    (tmp_path / "omnicommit_tokens.json").write_text('{"token_ids":{"<|WAIT|>":42}}', encoding="utf-8")
+    backend = VLLMBackend(tmp_path, engine_factory=create_async_engine, manifest_validator=lambda *a: {"<|WAIT|>"},
+                          max_audio_turns=60, max_audio_seconds=1, max_batch_size=4)
+    sync_llm.assert_not_called()
+    native.from_engine_args.assert_called_once_with(args_cls.return_value)
+    assert backend.llm is native.from_engine_args.return_value
+    args = args_cls.call_args.kwargs
+    assert args["max_num_seqs"] == 4 and args["enable_prefix_caching"]
+    assert args["limit_mm_per_prompt"]["audio"] == {"count": 60, "length": 16000}
+    assert sampling.call_args.kwargs["output_kind"] == 2
+    assert sampling.call_args.kwargs["stop_token_ids"] == [12, 13, 42]
+    counter.assert_called_once_with(backend.llm.vllm_config.model_config, tokenizer, mm_processor_cache=None)
 
 
 @pytest.mark.parametrize("version", ["0.19.1", "0.11.10", "0.11.1rc1+cu129", "0.11.1.dev1",
