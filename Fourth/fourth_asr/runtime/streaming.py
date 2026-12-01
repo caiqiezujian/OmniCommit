@@ -101,6 +101,7 @@ class AudioTurn:
 
 class StreamSession:
     retryable_errors = ()
+    requires_eos_after_short_tail = True
 
     def __init__(self, backend, options=None):
         self.backend = backend
@@ -250,7 +251,7 @@ class StreamSession:
                 raise ValueError("EOS is text-only and requires preceding audio")
             duration, pcm = 0.0, None
         else:
-            if self._short_tail:
+            if self._short_tail and self.requires_eos_after_short_tail:
                 raise ValueError("A partial final chunk must be followed by EOS")
             pcm = snapshot_audio(audio)
             if not len(pcm) or not np.isfinite(pcm).all():

@@ -119,10 +119,9 @@ def test_eleventh_wait_captures_only_new_model_audio_including_padded_tail(tmp_p
     assert all("音频文件" not in row for row in rows[:-1])
     row = rows[-1]
     assert row["音频文件"] == path.relative_to(folder).as_posix()
-    assert (row["操作"], row["动作"], row["模型正文"]) == ("结束", "WAIT", "")
+    assert (row["操作"], row["动作"], row["模型正文"]) == ("收尾", "WAIT", "")
     assert row["新增音频_s"] == pytest.approx([10., 10. + 13 / RATE])
-    eos, = events(folder, "收尾轮")
-    assert "音频文件" not in eos and "音频SHA256" not in eos
+    assert not events(folder, "收尾轮")
     assert row["音频SHA256"] == hashlib.sha256(tail.astype("<f4", copy=False).tobytes()).hexdigest()
     with sf.SoundFile(path) as wav:
         assert (wav.format, wav.subtype, wav.samplerate, wav.channels) == ("WAV", "FLOAT", RATE, 1)
@@ -186,7 +185,7 @@ def test_punctuation_edit_cannot_trigger_capture_and_a_trigger_is_sticky(tmp_pat
     assert trigger["触发轮"] == 23
 
 
-def test_gap_breaks_ten_waits_and_text_only_eos_cannot_trigger_capture(tmp_path):
+def test_gap_breaks_ten_waits_and_empty_flush_does_not_trigger_capture(tmp_path):
     class GapOnEleventh(ReplayBackend):
         def generate(self, messages, audios):
             if messages[-1]["content"] == "<audio>" and len(audios) == 11:
@@ -232,7 +231,7 @@ def test_only_a_gap_after_trigger_is_saved(tmp_path):
     assert [row["轮"] for row in gap_turns] == [1, 13]
     assert "音频文件" not in gap_turns[0]
     last = gap_turns[-1]
-    assert (last["音频文件"], last["模型正文"], last["操作"]) == ("audios/turn-000013.wav", "", "结束")
+    assert (last["音频文件"], last["模型正文"], last["操作"]) == ("audios/turn-000013.wav", "", "收尾")
     assert last["新增音频_s"] == pytest.approx([12., 12. + 7 / RATE])
     assert last["音频SHA256"] == hashlib.sha256(partial.astype("<f4", copy=False).tobytes()).hexdigest()
 
@@ -287,7 +286,7 @@ def test_interleaved_meetings_track_waits_independently(tmp_path):
 
 
 def test_identical_audio_has_matching_turn_hashes_across_wait_and_direct_meetings(tmp_path):
-    replies = [DIRECT + "word"] * 11 + [WAIT] * 13  # Eleven audio WAITs and both EOS replies.
+    replies = [DIRECT + "word"] * 11 + [WAIT] * 11
     samples = np.linspace(-.7, .9, 11 * RATE, dtype="<f4")
     with client_for(tmp_path, ReplayBackend(replies), save_wait_audio=True) as client:
         post(client, "direct", samples[:5 * RATE], expected="word" * 5)

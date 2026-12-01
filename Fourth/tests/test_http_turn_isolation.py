@@ -22,14 +22,12 @@ PCM = {"Content-Type": "audio/pcm"}
 class MarkedAudioBackend:
     """Use each block's first PCM16 sample to select the injected failure."""
 
-    def __init__(self, failed_reply=None, eos=WAIT):
+    def __init__(self, failed_reply=None):
         self.failed_reply = failed_reply
-        self.eos = eos
         self.calls = []
 
     def generate(self, messages, audios):
-        if messages[-1]["content"] == EOS:
-            return self.eos
+        assert messages[-1]["content"] != EOS
         markers = [round(float(pcm[0]) * 32768) for pcm in audios]
         prior = [m["content"] for m in messages if m["role"] == "assistant"]
         self.calls.append((markers, prior))
@@ -102,17 +100,26 @@ def test_context_budget_failure_releases_the_oversized_prompt_for_the_next_turn(
         assert_src(client.post(BASE + "budget/end"), "")
 
 
-def test_invalid_eos_reply_does_not_lose_text_from_the_last_short_audio_turn():
-    model = MarkedAudioBackend(eos=DIRECT + "invented after the end")
+def test_flush_decodes_only_pending_audio_then_reuses_history_and_clock():
+    model = MarkedAudioBackend()
     with client_for(model, max_meetings=1) as client:
-        # /end first decodes the buffered short tail, then issues a text-only EOS request.
+        path = BASE + "tail"
+        assert_src(client.post(path + "/end"), "")
+        assert model.calls == []
         partial = np.full(RATE // 4, 9, dtype="<i2").tobytes()
-        assert_src(client.post(BASE + "tail/chunks", content=partial, headers=PCM), "")
-        assert_src(client.post(BASE + "tail/end"), "9.")
-        result = client.get(BASE + "tail/result").json()
-        assert result["status"] == "ended" and result["heard_seconds"] == .25
-        final_audio, eos = result["turns"]
+        assert_src(client.post(path + "/chunks", content=partial, headers=PCM), "")
+        assert_src(client.post(path + "/end"), "9.")
+        result = client.get(path + "/result").json()
+        assert result["status"] == "flushed" and result["heard_seconds"] == .25
+        final_audio, = result["turns"]
         assert (final_audio["event"], final_audio["display_text"]) == ("audio", "9.")
-        assert eos["event"] == "end_of_audio" and eos["display_text"] == ""
-        assert eos["action"] is None and eos["truncation"]["status"] == "gap"
+        assert_src(client.post(path + "/end"), "")
+        assert_src(client.post(path + "/end"), "")
+        assert model.calls == [([9], [])]
+        assert_src(send(client, "tail", 10), "10.")
+        resumed, = client.get(path + "/result").json()["turns"]
+        assert (resumed["turn"], resumed["start_seconds"], resumed["end_seconds"]) == (2, .25, 1.25)
+        assert model.calls[-1] == ([9, 10], [DIRECT + "9."])
+        assert_src(client.post(path + "/end"), "")
         assert_src(send(client, "fresh", 11), "11.")
+        assert model.calls[-1] == ([11], [])

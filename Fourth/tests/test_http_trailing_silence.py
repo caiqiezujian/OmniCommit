@@ -88,6 +88,7 @@ def test_new_packet_of_waits_cannot_change_an_already_returned_sentence():
         assert_src(client.post(MEETING + "/chunks", json=packet(silence_ms=500)), "结束。")
         assert_src(client.post(MEETING + "/chunks", json=packet(silence_ms=100)), "")
         assert_src(client.post(MEETING + "/end"), "")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert [text for role, text in model.prompts[-1][0] if role == "assistant"] == [DIRECT + "结束。", WAIT]
 
 
@@ -134,6 +135,7 @@ def test_punctuation_and_threshold(silence, text, expected):
         assert row["text"] == DIRECT + expected
         assert row["action"] == "DIRECT"
         assert_src(client.post(MEETING + "/end"), "")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert model.prompts[-1][0][-2] == ("assistant", row["text"])
 
 
@@ -188,6 +190,7 @@ def test_legacy_measurements_follow_model_endpoints_across_packet_splits_and_flu
         # Turn 3 ends before the packet's measurement; only /end consumes the measured tail.
         assert_src(client.post(MEETING + "/chunks", json=packet(20000, trailing_silence_ms=100)), " Three.")
         assert_src(client.post(MEETING + "/end"), " Four,")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert [body for role, body in model.prompts[-1][0] if role == "assistant"] == [
         DIRECT + "One.", DIRECT + " Two,", DIRECT + " Three.", DIRECT + " Four,",
     ]
@@ -199,6 +202,7 @@ def test_separately_emitted_dot_completes_abbreviation_in_preceding_turn():
         assert_src(client.post(MEETING + "/chunks", json=packet()), "Please ask Dr")
         assert_src(client.post(MEETING + "/chunks", json=packet(trailing_silence_ms=30)), ".")
         assert_src(client.post(MEETING + "/end"), "")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert model.prompts[-1][0][-2] == ("assistant", DIRECT + ".")
 
 
@@ -262,12 +266,13 @@ def test_next_visible_text_resolves_word_spacing_after_a_deleted_period(previous
         assert row["text"] == DIRECT + marked
         assert row["transcript_parts"] == [{"text": expected, "speaker_change": changed_speaker}]
         assert_src(client.post(MEETING + "/end"), "")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     history = [text for role, text in model.prompts[-1][0] if role == "assistant"]
     assert history == [DIRECT + first_text, WAIT, WAIT, DIRECT + marked]
 
 
 def test_removed_standalone_period_is_a_wait_with_its_original_audio():
-    model = Capture([DIRECT + "I know", DIRECT + ".", WAIT, DIRECT + "why", WAIT])
+    model = Capture([DIRECT + "I know", DIRECT + ".", WAIT, DIRECT + "why"])
     with client_for(model, packet_period_to_comma=True) as client:
         assert_src(client.post(MEETING + "/chunks", json=packet(value=.1)), "I know")
         assert_src(client.post(MEETING + "/chunks", json=packet(2 * SAMPLE_RATE, value=.2, tail_silence=.05)), "")
@@ -283,7 +288,7 @@ def test_removed_standalone_period_is_a_wait_with_its_original_audio():
 
 
 def test_standalone_dot_cannot_borrow_language_from_an_earlier_speaker():
-    model = Capture([DIRECT + "We know ", DIRECT + SPK_CHANGE + "Paris", DIRECT + ".", WAIT])
+    model = Capture([DIRECT + "We know ", DIRECT + SPK_CHANGE + "Paris", DIRECT + "."])
     with client_for(model, packet_period_to_comma=True) as client:
         assert_src(client.post(MEETING + "/chunks", json=packet(2 * SAMPLE_RATE)), "We know Paris")
         assert_src(client.post(MEETING + "/chunks", json=packet(tail_silence=.05)), "")
@@ -298,14 +303,16 @@ def test_english_comma_followed_by_a_word_gets_one_separator():
         assert_src(client.post(MEETING + "/chunks", json=packet(tail_silence=.13)), "I know,")
         assert_src(client.post(MEETING + "/chunks", json=packet()), " what happened")
         assert_src(client.post(MEETING + "/end"), "")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert model.prompts[-1][0][-2] == ("assistant", DIRECT + " what happened")
 
 
-def test_partial_packet_applies_its_measurement_before_eos():
+def test_partial_packet_flush_preserves_its_corrected_text_in_the_next_prompt():
     model = Capture([DIRECT + "我知道。", WAIT])
     with client_for(model, packet_period_to_comma=True) as client:
         assert_src(client.post(MEETING + "/chunks", json=packet(8000, tail_silence=.09)), "")
         assert_src(client.post(MEETING + "/end"), "我知道")
+        assert_src(client.post(MEETING + "/chunks", json=packet()), "")
     assert model.prompts[-1][0][-2] == ("assistant", DIRECT + "我知道")
 
 
@@ -338,6 +345,7 @@ def test_same_packet_timing_for_all_languages_in_response_and_model_history(raw,
             assert turn["text"] == DIRECT + expected
             assert turn.get("packet_period_edit", {}).get("operation") == operation
             assert_src(client.post(url + "/end"), "")
+            assert_src(client.post(url + "/chunks", json=packet()), "")
             assert model.prompts[-1][0][-2] == ("assistant", DIRECT + expected)
     assert len(model.prompts) == 2 * len(cases)
 

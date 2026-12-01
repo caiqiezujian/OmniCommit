@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import create_app
-from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT
+from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
 from fourth_asr.runtime.audio_identity import audio_uuid
 from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
@@ -54,6 +54,23 @@ def test_inline_recovery_journal_and_next_http_prompt(tmp_path, forced, status):
     assert len(calls[9]["audio_samples"]) == 10
     previous = [m["content"] for m in calls[9]["messages"] if m["role"] == "assistant"]
     assert previous == replies[:3] + ([forced] if status == "accepted" else [WAIT] * 6)
+
+
+def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
+    replies = [DIRECT + "ready"] + [WAIT] * 5 + [DIRECT + "continued"]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True, recovery_wait_turns=5)
+    api = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
+    with TestClient(api) as client:
+        pcm = np.zeros(16000, np.float32)
+        assert post_samples(client, pcm).json() == {"src": "ready"}
+        for _ in range(5):
+            assert post_samples(client, pcm).json() == {"src": ""}
+        for _ in range(2):
+            assert client.post(URL + "/end").json() == {"src": ""}
+        assert post_samples(client, pcm).json() == {"src": "continued"}
+    calls = [row for row in read_archive(tmp_path) if row["event"] == "model_call"]
+    assert [r["turn"] for r in calls] == list(range(1, 8))
+    assert calls[-1]["prefix"] == DIRECT and len(calls[-1]["audio_samples"]) == 7
 
 
 def post_samples(client, samples, **metadata):
@@ -94,7 +111,7 @@ def test_empty_direct_returns_wait_and_preserves_the_next_http_prefix(tmp_path, 
             audio_ids.append([audio_uuid(pcm) for pcm in audios])
             return super().generate(messages, audios)
 
-    replies = [DIRECT + "甲", WAIT, DIRECT + "乙", empty, DIRECT + "继续", WAIT]
+    replies = [DIRECT + "甲", WAIT, DIRECT + "乙", empty, DIRECT + "继续"]
     options = FourthStreamOptions(protocol=protocol, chunk_seconds=.5, enable_recovery=False)
     app = create_app(lambda: InspectBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     chunks = [np.full(STEP, (i + 1) / 8, dtype="<f4") for i in range(5)]
@@ -145,7 +162,7 @@ def test_empty_direct_in_multi_turn_packet_keeps_commits_and_allows_end(tmp_path
         assert ended.status_code == 200
         assert ended.json() == {"src": ""}
     turns = [row["turn_result"] for row in read_archive(tmp_path) if row["event"] == "turn_finished"]
-    assert [turn["text"] for turn in turns] == [replies[0], WAIT, replies[2], WAIT]
+    assert [turn["text"] for turn in turns] == [replies[0], WAIT, replies[2]]
 
 
 def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_path):
@@ -184,18 +201,20 @@ def test_text_archive_preserves_packet_boundaries_turns_and_http_results(tmp_pat
     # One model turn spans both packets.
     first = np.resize(np.array([1e-9, -.12345678], dtype="f4"), 128)
     second = np.resize(np.array([.99999, -.00000034, .25], dtype="f4"), 2 * STEP)
-    replies = [WAIT, DIRECT + "谢谢。", DIRECT + " Bye.", WAIT]
+    replies = [WAIT, DIRECT + "谢谢。", DIRECT + " Bye.", DIRECT + "继续"]
+    third = np.zeros(STEP, dtype="f4")
     with TestClient(make_app(tmp_path, replies)) as client:
         buffered = post_samples(client, first)
         spoken = post_samples(client, second)
         ended = client.post(URL + "/end")
-        rejected = post_samples(client, second)
+        resumed = post_samples(client, third)
 
-    assert [r.status_code for r in [buffered, spoken, ended, rejected]] == [200, 200, 200, 409]
-    assert [r.json() for r in [buffered, spoken, ended]] == [{"src": ""}, {"src": "谢谢。"}, {"src": " Bye."}]
+    requests = (buffered, spoken, ended, resumed)
+    assert all(r.status_code == 200 for r in requests)
+    assert [r.json()["src"] for r in requests] == ["", "谢谢。", " Bye.", "继续"]
     events = read_archive(tmp_path)
     start = 0
-    for response, samples in [(buffered, first), (spoken, second)]:
+    for response, samples in [(buffered, first), (spoken, second), (resumed, third)]:
         packet, = for_request(events, response, "packet_audio")
         assert (packet["start_sample"], packet["end_sample"]) == (start, start + len(samples))
         assert "audio_file" not in packet
@@ -203,25 +222,22 @@ def test_text_archive_preserves_packet_boundaries_turns_and_http_results(tmp_pat
         assert "body_file" not in body
         assert base64.b64encode(samples.astype("<f4").tobytes()).decode("ascii") not in json.dumps(events)
         start += len(samples)
-    assert not for_request(events, rejected, "packet_audio")
     assert not for_request(events, ended, "packet_audio")
     assert not for_request(events, buffered, "model_call")
-    for response in (buffered, spoken, ended, rejected):
+    for response in requests:
         check_response(events, response)
-    conflict, = for_request(events, rejected, "request_rejected")
-    assert conflict["reason"] == "ended"
     turns = [row["turn_result"] for row in events if row["event"] == "turn_finished"]
     assert [turn["text"] for turn in turns] == replies
-    assert [turn["event"] for turn in turns] == ["audio", "audio", "audio", "end_of_audio"]
-    assert turns[-1]["end_seconds"] == pytest.approx((len(first) + len(second)) / 16000)
+    assert [turn["event"] for turn in turns] == ["audio"] * 4
+    assert turns[-1]["end_seconds"] == pytest.approx(start / 16000)
     starts = [row for row in events if row["event"] == "turn_started"]
     assert [(row["start_sample"], row["end_sample"]) for row in starts] == [
-        (0, STEP), (STEP, 2 * STEP), (2 * STEP, start), (start, start)]
+        (0, STEP), (STEP, 2 * STEP), (2 * STEP, start - STEP), (start - STEP, start)]
     calls = [row for row in events if row["event"] == "model_call"]
     assert len(calls) == 4
     assert [call["audio_samples"] for call in calls] == [
-        [STEP], [STEP, STEP], [STEP, STEP, STEP], [STEP, STEP, STEP]]
-    assert calls[-1]["messages"][-1] == {"role": "user", "content": EOS}
+        [STEP], [STEP, STEP], [STEP, STEP, STEP], [STEP, STEP, STEP, STEP]]
+    assert calls[-1]["messages"][-1] == {"role": "user", "content": "<audio>"}
     assert [m["content"] for m in calls[-1]["messages"] if m["role"] == "assistant"] == replies[:-1]
     raw = [row for row in events if row["event"] == "model_reply"]
     assert [row["raw_text"] for row in raw] == replies
@@ -231,7 +247,8 @@ def test_text_archive_preserves_packet_boundaries_turns_and_http_results(tmp_pat
     with TestClient(make_app(None, [row["raw_text"] for row in raw])) as replay:
         recovered = [post_samples(replay, data).json() for data in (first, second)]
         recovered.append(replay.post(URL + "/end").json())
-    assert recovered == [r.json() for r in (buffered, spoken, ended)]
+        recovered.append(post_samples(replay, third).json())
+    assert recovered == [r.json() for r in requests]
 
 
 def test_malformed_model_reply_keeps_partial_commit_and_journals_gap(tmp_path):
@@ -348,7 +365,7 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
         reply = pending.result(timeout=3)
         assert reply.json() == {"src": expected}
         assert client.post(URL + "/end").json() == {"src": ""}
-        assert client.post(URL + "/end").status_code == 409
+        assert client.post(URL + "/end").status_code == 200
 
     rows = read_events(path)
     assert list(tmp_path.rglob("events.jsonl")) == [path]
@@ -366,8 +383,8 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
         edit, = [r for r in read_events(path.with_name("trace.jsonl")) if r["event"] == event]
         assert edit["threshold_ms"] == threshold
         assert edit["turn"] == 2 and edit["text"] == DIRECT + expected.removeprefix("我觉得")
-    assert [r["事件"] for r in rows[-4:]] == ["结束请求", "收尾轮", "返回", "拒绝"]
-    assert rows[-1]["原因"] == "会议已结束"
+    assert [r["事件"] for r in rows[-3:]] == ["收尾请求", "返回", "返回"]
+    assert rows[-1]["HTTP"] == 200 and rows[-1]["src"] == ""
 
 
 def test_readable_journal_separates_reused_id_and_flushes_buffer(tmp_path):
@@ -382,8 +399,10 @@ def test_readable_journal_separates_reused_id_and_flushes_buffer(tmp_path):
     runs = list((tmp_path / "again").glob("*/events.jsonl"))
     assert len(runs) == 2
     for file in runs:
-        packet, buffered, end, flushed, eos, reply = read_events(file)
+        rows = read_events(file)
+        packet, buffered, end, flushed, reply = rows[:5]
+        assert not any(row["事件"] == "收尾轮" for row in rows)
         assert packet["包"] == 1 and packet["上报静音_ms"] is None and packet["录音区间_s"] == [0, .5]
         assert buffered["暂存音频_s"] == .5 and buffered["src"] == ""
-        assert end["事件"] == "结束请求" and flushed["新增音频_s"] == [0, .5]
-        assert eos["事件"] == "收尾轮" and "新增音频_s" not in eos and reply["操作"] == "结束"
+        assert end["事件"] == "收尾请求" and flushed["新增音频_s"] == [0, .5]
+        assert reply["操作"] == "收尾" and reply["src"] == ""

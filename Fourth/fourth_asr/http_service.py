@@ -47,6 +47,19 @@ class Transcript(BaseModel):
 
 
 class HTTPStreamSession(FourthStreamSession):
+    # HTTP /end flushes buffered audio; the next packet continues this stream.
+    requires_eos_after_short_tail = False
+
+    def _history_for_audio(self, duration):
+        history = super()._history_for_audio(duration)
+        if self.options.context_policy == "window":
+            # Frequent short flushes can fill the audio slots before the time window.
+            limit = math.ceil(self.options.window_seconds / self.options.chunk_seconds)
+            limit = min(limit, getattr(self.backend, "max_audio_turns", None) or limit)
+            if len(history) >= limit:
+                return history[len(history) - limit + 1:]
+        return history
+
     def _decode_turn(self, history, pcm, end_of_audio):
         try:
             return super()._decode_turn(history, pcm, end_of_audio)
@@ -192,7 +205,7 @@ class PacketRequest:
 
     def note(self, event, *, include_id=True, **fields):
         if self.archive is not None:
-            packet = {"包": self.packet_number} if self.operation == "chunks" else {"操作": "结束"}
+            packet = {"包": self.packet_number} if self.operation == "chunks" else {"操作": "收尾"}
             self.archive.note(event, self.request_id if include_id else None, **packet, **fields)
 
     def debug(self, event, **fields):
@@ -257,6 +270,7 @@ class Meeting:
     consecutive_waits: int = 0
     recording_audio: bool = False
     save_wait_audio: bool = False
+    flushed: bool = False
 
     def resume_after_packet_error(self):
         """Discard uncertain context while keeping this meeting's clock, ID and journal."""
@@ -300,25 +314,24 @@ class Meeting:
             fields["音频留档异常"] = "该轮 WAV 尚不可用，详情见请求日志的 debug_archive_error"
         return fields
 
-    def step(self, trace, audio=None, *, final_chunk=False, end_of_audio=False):
+    def step(self, trace, audio, *, final_chunk=False):
         session = self.session
         if trace.archive is None:
-            return session.step(audio, final_chunk=final_chunk, end_of_audio=end_of_audio)
+            return session.step(audio, final_chunk=final_chunk)
         turn = session.turn_count + 1
         start_seconds = session.heard_seconds
         backend = session.backend
         if trace.detailed:
             start = round(session.heard_seconds * SAMPLE_RATE)
-            trace.debug("turn_started", turn=turn, start_sample=start, end_sample=start + (0 if audio is None else len(audio)),
-                        sample_rate=SAMPLE_RATE, final_chunk=final_chunk, end_of_audio=end_of_audio)
+            trace.debug("turn_started", turn=turn, start_sample=start, end_sample=start + len(audio),
+                        sample_rate=SAMPLE_RATE, final_chunk=final_chunk, end_of_audio=False)
             # Only this worker owns the session. The underlying batched engine is shared.
             session.backend = DebugBackend(backend, lambda event, **fields: trace.debug(event, turn=turn, **fields))
         try:
-            result = session.step(audio, final_chunk=final_chunk, end_of_audio=end_of_audio)
+            result = session.step(audio, final_chunk=final_chunk)
         except Exception as exc:
             fields = self.record_turn_audio(trace, turn, model_wait=False)
-            if audio is not None:
-                fields["新增音频_s"] = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
+            fields["新增音频_s"] = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
             trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=str(exc), **fields)
             trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc))
             raise
@@ -334,7 +347,7 @@ class Meeting:
         row.update(self.record_turn_audio(trace, turn, model_wait=model_wait))
         if "音频文件" in row:
             row["模型正文"] = result["display_text"]
-        trace.note("收尾轮" if end_of_audio else "逐轮", include_id=False, **row)
+        trace.note("逐轮", include_id=False, **row)
         trace.debug("turn_finished", turn=turn, turn_result=result)
         return result
 
@@ -376,9 +389,7 @@ class Meeting:
                     event = "packet_period_removed" if edit.operation == "remove" else "packet_period_to_comma"
                     trace.debug(event, turn=target["turn"], silence_ms=silence_ms,
                                 threshold_ms=edit.threshold_ms, language=edit.language, text=target["text"])
-            if ending:
-                turns.append(self.step(trace, end_of_audio=True))
-            status = "ended" if ending else ("ok" if turns else "buffered")
+            status = "flushed" if ending else ("ok" if turns else "buffered")
             code, error = 200, None
         except Exception as exc:
             # Some earlier turns in this same HTTP packet may have committed.
@@ -443,6 +454,17 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         while len(terminal) > 2 * max_meetings:
             terminal.popitem(last=False)
 
+    def release_flushed(meeting, reason):
+        active.pop(meeting.meeting_id)
+        meeting.session.close()
+        request_event("flushed_context_released", meeting_id=meeting.meeting_id, reason=reason)
+        if meeting.archive is not None:
+            meeting.archive.note("释放收尾后闲置上下文", 原因=reason)
+
+    def reclaimable():
+        return [meeting for key, meeting in active.items()
+                if meeting.flushed and key not in reserved and meeting.job is None]
+
     def expire():
         cutoff = time.monotonic() - idle_timeout_seconds
         for key, closed in list(terminal.items()):
@@ -450,6 +472,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 del terminal[key]
         for key, meeting in list(active.items()):
             if key not in reserved and meeting.job is None and meeting.touched < cutoff:
+                if meeting.flushed:
+                    release_flushed(meeting, "idle_timeout")
+                    continue
                 idle_seconds = round(time.monotonic() - meeting.touched, 3)
                 request_event("meeting_expired", meeting_id=key, last_request_id=meeting.last_request_id,
                               idle_seconds=idle_seconds)
@@ -523,6 +548,13 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             headers["X-Request-ID"] = request_id
         return JSONResponse(body, status_code=code, headers=headers)
 
+    def empty_flush(trace):
+        trace.log("request_finished", status_code=200, status="flushed", action=None,
+                  audio_seconds=0., turns=0, src_chars=0, duration_ms=trace.elapsed_ms())
+        trace.note("返回", HTTP=200, src="", 说明="无待处理尾音，会议可继续", 整包耗时_ms=trace.elapsed_ms())
+        trace.debug("response", status_code=200, body={"src": ""})
+        return respond((200, {"src": ""}), trace.request_id)
+
     def pending(key):
         url = "/v1/meetings/" + quote(key, safe="") + "/result"
         return JSONResponse({"meeting_id": key, "status": "processing", "action": None, "result_url": url},
@@ -530,14 +562,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
 
     def reserve(trace):
         key = trace.meeting_id
-        if not key.strip() or len(key) > 256 or key in {".", ".."}:
-            trace.reject(422, "Invalid meeting_id", "invalid_meeting_id")
         if not getattr(backend, "ready", True):
             trace.reject(503, "Model worker is unavailable", "model_unavailable")
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            trace.reject(409, "Meeting has ended or expired. Use a new meeting_id", body["status"],
+            trace.reject(409, "Meeting has expired. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
@@ -545,9 +575,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             trace.reject(409, "A packet is still being processed for this meeting", "in_flight",
                          blocking_request_id=blocking.request_id, blocking_operation=blocking.operation,
                          blocking_phase=blocking.phase, blocking_elapsed_ms=blocking.elapsed_ms())
-        if trace.operation == "end" and meeting is None:
-            trace.reject(404, "Unknown meeting", "unknown_meeting")
-        if not meeting and len(active.keys() | reserved.keys()) >= max_meetings:
+        if not meeting and len(active.keys() | reserved.keys()) - len(reclaimable()) >= max_meetings:
             trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity")
         if len(reserved) >= max_in_flight:
             trace.reject(429, "Inference capacity reached; packet not accepted", "inference_capacity")
@@ -573,8 +601,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             meeting.last = outcome
             meeting.last_request_id = trace.request_id
             meeting.touched = time.monotonic()
-            if ending and code == 200:
-                retire(meeting, outcome)
+            meeting.flushed = ending and code == 200
             trace.log("request_finished", level=logging.ERROR if code >= 500 else logging.INFO,
                       status_code=code, status=body["status"], action=body["action"],
                       audio_seconds=round(len(pcm) / SAMPLE_RATE, 6), turns=len(body["turns"]),
@@ -592,22 +619,34 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
 
     async def post(key, request, ending):
         trace = PacketRequest(key, "end" if ending else "chunks", request.client.host if request.client else None)
+        if not key.strip() or len(key) > 256 or key in {".", ".."}:
+            trace.reject(422, "Invalid meeting_id", "invalid_meeting_id")
         expire()
         if debug_dir is not None:
             # A conflict may arrive while the first upload is still creating its meeting.
             owner = reserved.get(key) or active.get(key) or terminal.get(key)
-            trace.archive = owner.archive if owner is not None else DebugArchive(
-                debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
-            if not ending:
+            if owner is not None:
+                trace.archive = owner.archive
+            elif not ending:
+                trace.archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
+            if trace.archive is not None and not ending:
                 trace.packet_number = next(trace.archive.packet_numbers)
             trace.debug("request_received", peer=trace.peer, content_type=request.headers.get("content-type"),
                         content_length=request.headers.get("content-length"))
+        # A flush has no new audio. Wait until its tail commits before admitting
+        # the next packet so a late model reply cannot overwrite newer history.
+        while (blocker := reserved.get(key)) is not None and blocker.operation == "end":
+            code, _ = await asyncio.shield(active[key].job)
+            if ending and code == 200:
+                return empty_flush(trace)
+        if ending and key not in reserved and key not in terminal and (key not in active or active[key].flushed):
+            return empty_flush(trace)
         reserve(trace)
         job = None
         try:
             trace.log("request_started")
             if ending:
-                trace.note("结束请求")
+                trace.note("收尾请求", 说明="处理缓冲尾音，会议可继续")
                 pcm = np.empty(0, dtype=np.float32)
                 silence_ms = None
                 upload_ms = 0.0
@@ -626,6 +665,11 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                     trace.reject(exc.status_code, exc.detail, "invalid_packet", detail_message=exc.detail)
             meeting = active.get(key)
             if meeting is None:
+                if len(active) >= max_meetings:
+                    candidates = reclaimable()
+                    if not candidates:
+                        trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity")
+                    release_flushed(min(candidates, key=lambda item: item.touched), "meeting_capacity")
                 meeting = active[key] = Meeting(key, HTTPStreamSession(backend, options), time.monotonic(),
                                                 archive=trace.archive, save_wait_audio=save_wait_audio,
                                                 packet_period_to_comma=packet_period_to_comma,
@@ -692,13 +736,13 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                       **{media: {"schema": {"type": "string", "format": "binary"}}
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
               responses={200: {"description": "New transcript text for this packet, empty when nothing was emitted"},
-                         409: {"description": "Outstanding operation or closed meeting"},
+                         409: {"description": "Outstanding audio request or expired meeting"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
         return await post(meeting_id, request, False)
 
     @app.post("/v1/meetings/{meeting_id}/end", response_model=Transcript,
-              summary="Finish the meeting and return any final transcript text")
+              summary="Flush buffered audio and keep the meeting open for more chunks")
     async def end(meeting_id: str, request: Request):
         return await post(meeting_id, request, True)
 

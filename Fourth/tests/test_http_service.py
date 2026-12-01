@@ -157,10 +157,10 @@ def test_invalid_float32_requests_leave_buffer_and_capacity_intact():
         assert limit["buffered_seconds"] == 1 / 16000 and limit["heard_seconds"] == .5
 
 
-def test_reblocking_buffered_partial_and_wav_tail_with_eos():
+def test_reblocking_and_flushing_a_short_tail_before_resuming():
     class Model(ReplayBackend):
         def __init__(self):
-            super().__init__(["a", WAIT, " b", WAIT])
+            super().__init__(["a", WAIT, " b", " c"])
             self.heard = []
 
         def generate(self, messages, audios):
@@ -181,14 +181,19 @@ def test_reblocking_buffered_partial_and_wav_tail_with_eos():
         assert row["buffered_seconds"] == 200 / 16000 and row["heard_seconds"] == 1
         assert_src(client.post(BASE+"abc/end"), " b")
         end = client.get(BASE+"abc/result").json()
-        assert end["status"] == "ended" and end["text"] == " b"
+        assert end["status"] == "flushed" and end["text"] == " b"
         assert end["heard_seconds"] == pytest.approx(1 + 200 / 16000)
-        assert [t["event"] for t in end["turns"]] == ["audio", "end_of_audio"]
+        assert [t["event"] for t in end["turns"]] == ["audio"]
         np.testing.assert_array_equal(model.heard[0][:100], np.full(100, 33 / 32768))
         assert np.all(model.heard[0][100:] == 44/32768)
         assert np.all(model.heard[2][:200] == 44/32768) and not np.any(model.heard[2][200:])
-        assert audio(client, "abc").status_code == 409
-        assert client.get("/health").json()["active_meetings"] == 0
+        assert_src(client.post(BASE+"abc/end"), "")
+        assert len(model.heard) == 3
+        assert_src(audio(client, "abc", value=77), " c")
+        resumed, = client.get(BASE+"abc/result").json()["turns"]
+        assert resumed["turn"] == 4 and resumed["start_seconds"] == pytest.approx(1 + 200 / 16000)
+        assert resumed["end_seconds"] == pytest.approx(1.5 + 200 / 16000)
+        assert client.get("/health").json()["active_meetings"] == 1
 
 
 def test_slow_inference_waits_on_same_post_and_keeps_its_capacity():
@@ -295,7 +300,7 @@ def test_failed_packet_keeps_commits_and_next_packet_uses_same_meeting(request_r
         turn, = client.get(path + "/result").json()["turns"]
         assert (turn["turn"], turn["start_seconds"], turn["end_seconds"]) == (4, 1.5, 2)
         assert_src(client.post(path + "/end"), "")
-        assert client.get("/health").json()["active_meetings"] == 0
+        assert client.get("/health").json()["active_meetings"] == 1
         log, = tmp_path.rglob("events.jsonl")
         assert any(json.loads(row)["事件"] == "会议继续" for row in log.read_text(encoding="utf-8").splitlines())
 
@@ -356,7 +361,7 @@ def test_unexpected_end_worker_exception_keeps_same_meeting(monkeypatch, resume_
             turn, = client.get(path + "/result").json()["turns"]
             assert (turn["turn"], turn["start_seconds"], turn["end_seconds"]) == (3, .75, 1.25)
         assert_src(client.post(path + "/end"), "")
-        assert client.get("/health").json()["active_meetings"] == 0
+        assert client.get("/health").json()["active_meetings"] == 1
 
 
 def test_length_gap_in_a_multi_turn_packet_preserves_commits_and_continues():
@@ -378,10 +383,10 @@ def test_length_gap_in_a_multi_turn_packet_preserves_commits_and_continues():
         assert_src(audio(client, "long", count=100), "")
         assert_src(client.post(BASE+"long/end"), "")
         end = client.get(BASE+"long/result").json()
-        assert end["status"] == "ended" and end["action"] is None and len(end["gaps"]) == 1
+        assert end["status"] == "flushed" and end["action"] is None and len(end["gaps"]) == 1
         assert end["gaps"][0]["start_seconds"] == 2
         assert end["gaps"][0]["end_seconds"] == pytest.approx(2 + 100/16000)
-        assert end["turns"][-1]["end_reason"] == "gap_already_reported"
+        assert [t["event"] for t in end["turns"]] == ["audio"]
 
 
 def test_gap_only_response_and_following_end_do_not_claim_model_wait(tmp_path):
@@ -395,18 +400,18 @@ def test_gap_only_response_and_following_end_do_not_claim_model_wait(tmp_path):
         assert len(row["gaps"]) == 1
         assert_src(client.post(BASE+"only-gap/end"), "")
         end = client.get(BASE+"only-gap/result").json()
-        assert end["status"] == "ended" and end["action"] is None and end["gaps"] == []
+        assert end["status"] == "flushed" and end["action"] is None and end["gaps"] == []
         log, = tmp_path.rglob("events.jsonl")
         rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         turn, = (r for r in rows if r["事件"] == "逐轮")
         response, = (r for r in rows if r["事件"] == "返回" and r.get("包") == 1)
         assert turn["动作"] == "解码缺口" and response["解码缺口轮"] == [1]
-        assert rows[-2]["动作"] == "跳过收尾（缺口已记录）"
+        assert end["turns"] == [] and all(row["事件"] != "收尾轮" for row in rows)
 
 
 def test_invalid_audio_does_not_allocate_or_modify_a_meeting():
     with TestClient(app(ReplayBackend(), max_packet_seconds=1.0)) as client:
-        assert client.post(BASE+"test/end").status_code == 404
+        assert_src(client.post(BASE+"test/end"), "")
         for content, kind, expected in [
             (b"bad", "audio/pcm", 400), (b"", "audio/wav", 400), (b"bad", "audio/mp3", 415),
             (wav(bytes(200), 8000), "audio/wav", 415), (bytes(32002), "audio/pcm", 413),
@@ -435,6 +440,19 @@ def test_idle_meeting_expiry_and_bounded_terminal_cache(request_records):
         assert client.get(BASE+"0/result").status_code == 404
 
 
+def test_idle_flushed_meeting_can_resume_with_same_id_after_context_expiry():
+    with TestClient(app(ReplayBackend(["first", "again"]), idle_timeout_seconds=.1)) as client:
+        path = BASE + "paused"
+        assert_src(audio(client, "paused"), "first")
+        assert_src(client.post(path + "/end"), "")
+        time.sleep(.12)
+        assert_src(client.post(path + "/end"), "")
+        assert client.get("/health").json()["active_meetings"] == 0
+        assert_src(audio(client, "paused"), "again")
+        fresh, = client.get(path + "/result").json()["turns"]
+        assert (fresh["turn"], fresh["start_seconds"]) == (1, 0)
+
+
 def test_slow_upload_does_not_hold_an_inference_slot_or_consume_audio():
     import httpx
 
@@ -456,7 +474,7 @@ def test_slow_upload_does_not_hold_an_inference_slot_or_consume_audio():
     asyncio.run(exercise())
 
 
-def test_conflict_during_upload_links_both_requests_and_terminal_state(request_records, caplog, tmp_path):
+def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(request_records, caplog, tmp_path):
     import httpx
 
     async def exercise():
@@ -497,11 +515,10 @@ def test_conflict_during_upload_links_both_requests_and_terminal_state(request_r
             assert finished["src_chars"] == len(transcript)
             end = await client.post(path + "/end")
             assert_src(end, "")
-            closed = await client.post(path + "/end")
-            assert closed.status_code == 409
-            closed_log, = request_records("request_rejected", response=closed)
-            assert (closed_log["reason"], closed_log["last_request_id"]) == ("ended", end.headers["X-Request-ID"])
-            assert len({r.headers["X-Request-ID"] for r in (accepted, busy, end, closed)}) == 4
+            second_flush = await client.post(path + "/end")
+            assert_src(second_flush, "")
+            assert not request_records("request_rejected", response=second_flush)
+            assert len({r.headers["X-Request-ID"] for r in (accepted, busy, end, second_flush)}) == 4
             timeline, = (tmp_path / "upload").glob("*/events.jsonl")
             rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
             rejected, = [r for r in rows if r.get("请求号") == busy.headers["X-Request-ID"]]
