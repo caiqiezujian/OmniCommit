@@ -28,6 +28,7 @@ from starlette.requests import ClientDisconnect
 from .debug_backend import DebugBackend
 from .http_debug import DebugArchive, LengthJournal, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
+from .http_output_guard import repeated_tail
 from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
@@ -65,20 +66,62 @@ class HTTPStreamSession(FourthStreamSession):
     # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
 
-    def __init__(self, backend, options, *, repetition_turns=DEFAULT_REPETITION_TURNS):
+    def __init__(self, backend, options, *, repetition_turns=DEFAULT_REPETITION_TURNS, repeat_early_stop_count=3):
         super().__init__(backend, options)
         self.repeated_turns = RepeatedTurns(repetition_turns)
+        self.repeat_early_stop_count = repeat_early_stop_count
+        self._thank_you_wait_turn = None
+
+    def _parse_generation(self, generated, end_of_audio):
+        raw = generated["text"] if isinstance(generated, dict) else generated
+        early = generated.get("early_stop") if isinstance(generated, dict) else None
+        if early:
+            before = early["candidate_text"]
+            prefix = early.get("prefix", "")
+            if prefix and not before.startswith(prefix):
+                before = prefix + before
+            guard = {k: v for k, v in early.items() if k not in ("candidate_text", "prefix")}
+            guard.update(reason="generation_loop", before=before,
+                         during_generation=early.get("engine_finish_reason") is None)
+        else:
+            parsed = self._model_reply(raw, end_of_audio=False)
+            if parsed["action"] == "WAIT":
+                return parsed
+            if parsed["display_text"].strip() == "Thank you.":
+                # turn_count still identifies the previous committed audio turn here.
+                if not end_of_audio and self._thank_you_wait_turn == self.turn_count:
+                    parsed["thank_you_confirmed_after"] = self._thank_you_wait_turn
+                    return parsed
+                guard = {"reason": "exact_thank_you", "before": raw, "during_generation": False}
+            else:
+                # Also cover backends that deliver the entire turn in one reply.
+                match = repeated_tail(parsed["text"], self.repeat_early_stop_count, final=True)
+                if match is None:
+                    return self._model_reply(raw, True) if end_of_audio else parsed
+                unit, repeats = match
+                guard = {"reason": "generation_loop", "before": raw, "during_generation": False,
+                         "unit": unit, "repeats": repeats, "threshold": self.repeat_early_stop_count}
+        waiting = self._model_reply(WAIT, end_of_audio)
+        guard["after"] = WAIT
+        waiting["output_guard"] = guard
+        return waiting
 
     def step(self, *args, **kwargs):
         result = super().step(*args, **kwargs)
-        if self.recovery and result.get("repetition"):
+        if result["event"] == "audio":
+            # Only a committed, filtered turn arms the following one. Retries within
+            # this turn and other meetings must never confirm this phrase.
+            self._thank_you_wait_turn = (result["turn"]
+                                         if result.get("output_guard", {}).get("reason") == "exact_thank_you"
+                                         else None)
+        if self.recovery and (result.get("repetition") or result.get("output_guard")):
             # Suppressed boilerplate is a service decision, not a naturally decoded WAIT.
             self.recovery.reset()
         return result
 
     def _decode_live_audio(self, history, pcm, source_samples):
         generated, parsed, history = super()._decode_live_audio(history, pcm, source_samples)
-        if parsed["action"] is None:
+        if parsed["action"] is None or "thank_you_confirmed_after" in parsed:
             self.repeated_turns.reset()
         if not self.protocol.prefix or parsed["action"] != "DIRECT":
             return generated, parsed, history
@@ -89,13 +132,17 @@ class HTTPStreamSession(FourthStreamSession):
             return generated, parsed, history
 
         local_history = self._pending_repeat_audio(history)
-        self._text_tail = ""
         info = {"kind": kind, "candidate": parsed["display_text"],
                 "threshold": self.repeated_turns.threshold, "matched_turns": list(self.repeated_turns.turns),
                 "current_turn": number, "history_start_turn": local_history[0].number if local_history else number,
                 "history_cropped": len(local_history) < len(history), "retry_wait_turns": [], "retry_attempted": False,
                 "retry_text": "", "retry_seconds": 0.}
-        return self._retry_repeated(generated, parsed, local_history, pcm, info)
+        retry, corrected, next_history = self._retry_repeated(generated, parsed, local_history, pcm, info)
+        if corrected.get("output_guard") or "thank_you_confirmed_after" in corrected:
+            info.update(history_start_turn=history[0].number if history else number, history_cropped=False)
+            return retry, corrected, history
+        self._text_tail = ""
+        return retry, corrected, next_history
 
     def _pending_repeat_audio(self, history):
         """Keep contiguous WAIT audio after the last commit or gap, with explicit WAIT replies."""
@@ -123,13 +170,19 @@ class HTTPStreamSession(FourthStreamSession):
                 messages, audios = self._context(history, pcm)
                 info.update(retry_attempted=True, retry_wait_turns=[turn.number for turn in history])
                 retry = self.backend.generate_with_prefix(messages, audios, DIRECT)
-                raw = retry["text"] if isinstance(retry, dict) else retry
-                corrected = self._model_reply(raw, False)
+                corrected = self._parse_generation(retry, False)
+                if corrected.get("output_guard"):
+                    guard = corrected["output_guard"]
+                    info.update(status="suppressed", reason=guard["reason"], retry_text=guard["before"])
+                    corrected["repetition"] = info
+                    return retry, corrected, history
                 info["retry_text"] = corrected["display_text"]
                 # The client sees plain text. A speaker token added during a forced
                 # retry cannot by itself make the already displayed words new.
                 marked = corrected["text"].removeprefix(DIRECT)
                 retry_phrase = phrase_key(marked) if corrected["action"] == "DIRECT" else ()
+                if "thank_you_confirmed_after" in corrected:
+                    self.repeated_turns.reset()
                 if retry_phrase and retry_phrase != self.repeated_turns.phrase:
                     info["status"] = "accepted"
                     corrected["repetition"] = info
@@ -166,7 +219,10 @@ class HTTPStreamSession(FourthStreamSession):
 
     def _decode_turn(self, history, pcm, end_of_audio):
         try:
-            return super()._decode_turn(history, pcm, end_of_audio)
+            generated, parsed, selected = super()._decode_turn(history, pcm, end_of_audio)
+            if parsed.get("output_guard") or "thank_you_confirmed_after" in parsed:
+                return generated, parsed, history
+            return generated, parsed, selected
         except Exception as exc:
             if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
                 raise
@@ -400,7 +456,8 @@ class Meeting:
         # A failure can happen before decoding, after committing a turn or during EOS.
         # Count only the accepted audio that has not already advanced the stream.
         resume_turn = old.turn_count + (missing + step - 1) // step
-        fresh = HTTPStreamSession(old.backend, old.options, repetition_turns=old.repeated_turns.threshold)
+        fresh = HTTPStreamSession(old.backend, old.options, repetition_turns=old.repeated_turns.threshold,
+                                  repeat_early_stop_count=old.repeat_early_stop_count)
         fresh.turn_count = resume_turn
         fresh.heard_seconds = self.received_samples / SAMPLE_RATE
         fresh._last_gap_end = fresh.heard_seconds
@@ -465,6 +522,7 @@ class Meeting:
         if change:
             trace.note("窗口裁剪", include_id=False, **change)
         model_wait = (result["action"] == "WAIT" and "recovery" not in result and "repetition" not in result
+                      and "output_guard" not in result
                       and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
         row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
@@ -535,12 +593,15 @@ class Meeting:
 
 
 def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, repetition_turns=DEFAULT_REPETITION_TURNS,
+               repeat_early_stop_count=3,
                idle_timeout_seconds=600, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
                save_wait_audio=False):
     """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
     if type(repetition_turns) is not int or repetition_turns < 2:
         raise ValueError("repetition_turns must be an integer of at least 2")
+    if type(repeat_early_stop_count) is not int or (repeat_early_stop_count != 0 and repeat_early_stop_count < 2):
+        raise ValueError("repeat_early_stop_count must be zero or at least two")
     for name, value in (("max_meetings", max_meetings), ("max_in_flight", max_in_flight)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -653,6 +714,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 "scheduling_mode": getattr(backend, "scheduling_mode", "synchronous"),
                 "backend": getattr(backend, "backend_name", type(backend).__name__),
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
+                "forced_max_new_tokens": getattr(backend, "forced_max_new_tokens", None),
+                "repeat_early_stop_count": getattr(backend, "repeat_early_stop_count", repeat_early_stop_count),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "action_protocol": options.protocol, "context_policy": options.context_policy,
                 "repetition_turns": repetition_turns,
@@ -842,7 +905,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                         trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity",
                                      used=len(active), limit=max_meetings)
                     release_flushed(min(candidates, key=lambda item: item.touched), "meeting_capacity")
-                session = HTTPStreamSession(backend, options, repetition_turns=repetition_turns)
+                session = HTTPStreamSession(backend, options, repetition_turns=repetition_turns,
+                                            repeat_early_stop_count=getattr(backend, "repeat_early_stop_count",
+                                                                            repeat_early_stop_count))
                 meeting = active[key] = Meeting(key, session, time.monotonic(),
                                                 archive=trace.archive, save_wait_audio=save_wait_audio)
                 if trace.detailed:
@@ -850,7 +915,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                 repetition_turns=repetition_turns,
                                 backend=getattr(backend, "backend_name", type(backend).__name__),
                                 max_context_tokens=getattr(backend, "max_context_tokens", None),
-                                max_new_tokens=getattr(backend, "max_new_tokens", None))
+                                max_new_tokens=getattr(backend, "max_new_tokens", None),
+                                forced_max_new_tokens=getattr(backend, "forced_max_new_tokens", None),
+                                repeat_early_stop_count=session.repeat_early_stop_count)
             if trace.archive is not None and not ending:
                 start = meeting.received_samples
                 trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, (start + len(pcm)) / SAMPLE_RATE])

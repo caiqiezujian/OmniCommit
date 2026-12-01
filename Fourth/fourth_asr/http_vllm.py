@@ -3,11 +3,16 @@ import asyncio
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 import logging
 import math
 import threading
 import time
 from uuid import uuid4
+
+from .http_output_guard import repeated_tail
+from .protocol import WAIT
+from .runtime.streaming import GenerationTruncated
 
 
 _turn_decodes = ContextVar("fourth_http_turn_decodes", default=None)
@@ -48,11 +53,18 @@ class HttpVLLMWorker:
 
     scheduling_mode = "async_llm"
 
-    def __init__(self, backend_factory, *, max_batch_size=4, batch_wait_ms=2.0):
+    def __init__(self, backend_factory, *, max_batch_size=4, batch_wait_ms=2.0,
+                 forced_max_new_tokens=64, repeat_early_stop_count=3):
         if type(max_batch_size) is not int or max_batch_size < 1:
             raise ValueError("max_batch_size must be a positive integer")
         if not math.isfinite(batch_wait_ms) or batch_wait_ms < 0:
             raise ValueError("batch_wait_ms must be nonnegative and finite")
+        if type(forced_max_new_tokens) is not int or forced_max_new_tokens < 1:
+            raise ValueError("forced_max_new_tokens must be a positive integer")
+        if type(repeat_early_stop_count) is not int or repeat_early_stop_count < 0 or repeat_early_stop_count == 1:
+            raise ValueError("repeat_early_stop_count must be zero or at least two")
+        self.forced_max_new_tokens = forced_max_new_tokens
+        self.repeat_early_stop_count = repeat_early_stop_count
         self.max_batch_size = max_batch_size
         self.batch_wait_ms = 0.0  # AsyncLLM schedules arrivals immediately.
         self._lock = threading.Lock()
@@ -84,6 +96,8 @@ class HttpVLLMWorker:
         try:
             self.backend_name = type(backend).__name__
             self.max_new_tokens = getattr(backend, "max_new_tokens", None)
+            if self.max_new_tokens is not None:
+                self.forced_max_new_tokens = min(self.forced_max_new_tokens, self.max_new_tokens)
             self.max_context_tokens = getattr(backend, "max_context_tokens", None)
             self.max_audio_turns = getattr(backend, "max_audio_turns", None)
             self.allowed_tokens = getattr(backend, "allowed_tokens", None)
@@ -101,6 +115,43 @@ class HttpVLLMWorker:
             finally:
                 backend.llm.shutdown()
 
+    def _loop_result(self, output, text, budget, prefix):
+        if not self.repeat_early_stop_count or not text:
+            return None
+        match = repeated_tail(text, self.repeat_early_stop_count, final=output.finished)
+        if match is None:
+            return None
+        unit, repeats = match
+        completion = output.outputs[0]
+        info = {"unit": unit, "repeats": repeats, "generated_tokens": len(completion.token_ids),
+                "candidate_text": text, "max_new_tokens": budget, "threshold": self.repeat_early_stop_count,
+                "engine_finish_reason": completion.finish_reason}
+        if prefix:
+            info["prefix"] = prefix
+        return {"text": WAIT, "early_stop": info,
+                "prompt_tokens": len(output.prompt_token_ids) if output.prompt_token_ids is not None else None,
+                "num_cached_tokens": getattr(output, "num_cached_tokens", None)}
+
+    async def _read_stream(self, stream, request_id, budget, prefix):
+        final = None
+        try:
+            async for output in stream:
+                if output.request_id != request_id:
+                    raise RuntimeError("AsyncLLM returned a different request ID")
+                if output.finished:
+                    final = output
+                elif self.repeat_early_stop_count and len(output.outputs) == 1:
+                    early = self._loop_result(output, output.outputs[0].text, budget, prefix)
+                    if early is not None:
+                        return output, early
+        finally:
+            # vLLM 0.11.1 generate() handles GeneratorExit by awaiting abort(request_id).
+            # Exhausted streams are already cleaned up; interim matches release only this slot.
+            await stream.aclose()
+        if final is None:
+            raise RuntimeError(f"vLLM request {request_id} ended without a final reply")
+        return final, None
+
     async def _generate(self, messages, audios, prefix, timing, submitted):
         backend = self._backend
         task = asyncio.current_task()
@@ -112,32 +163,44 @@ class HttpVLLMWorker:
         try:
             if self._closed:
                 raise RuntimeError("Model worker is closed")
-            prompt, decode = backend.prepare_decode(messages, audios, prefix)
+            budget = self.forced_max_new_tokens if prefix else self.max_new_tokens
+            budget_override = {"max_new_tokens": budget} if budget != self.max_new_tokens else {}
+            prompt, decode = backend.prepare_decode(messages, audios, prefix, **budget_override)
+            # Never mutate shared parameters: simultaneous meetings can use different budgets.
+            sampling = copy(backend.sampling)
+            sampling.max_tokens = budget
+            if self.repeat_early_stop_count:
+                sampling.output_kind = type(sampling.output_kind).CUMULATIVE
             request_id = uuid4().hex
-            final = None
             if timing is not None:
                 timing[phase] = _ms_since(started)
             phase, started = "引擎等待及生成_ms", time.perf_counter()
-            async for output in backend.llm.generate(prompt, backend.sampling, request_id):
-                if output.finished:
-                    if output.request_id != request_id:
-                        raise RuntimeError("AsyncLLM returned a different request ID")
-                    final = output
-            if final is None:
-                raise RuntimeError(f"vLLM request {request_id} ended without a final reply")
+            stream = backend.llm.generate(prompt, sampling, request_id)
+            final, early = await self._read_stream(stream, request_id, budget, prefix)
             if timing is not None:
                 timing[phase] = _ms_since(started)
                 timing.update(_native_durations(getattr(final, "metrics", None)))
                 if final.outputs:
                     completion = final.outputs[0]
                     timing["生成token"] = len(completion.token_ids)
-                    timing["结束原因"] = completion.finish_reason
+                    timing["结束原因"] = "repeat_early_stop" if early else completion.finish_reason
                 if final.prompt_token_ids is not None:
                     timing["输入token"] = len(final.prompt_token_ids)
                 if getattr(final, "num_cached_tokens", None) is not None:
                     timing["命中缓存token"] = final.num_cached_tokens
             phase, started = "输出解析_ms", time.perf_counter()
-            return decode(final)
+            if early is not None:
+                decode(final, audit_only=True)
+                return early
+            try:
+                result = decode(final)
+            except GenerationTruncated as exc:
+                # A busy consumer may first observe the triplet at the final frame.
+                early = self._loop_result(final, exc.candidate_text, budget, prefix)
+                if early is None:
+                    raise
+                return early
+            return self._loop_result(final, result["text"], budget, prefix) or result
         except asyncio.CancelledError as exc:
             raise RuntimeError("AsyncLLM request was cancelled during shutdown") from exc
         except Exception as exc:

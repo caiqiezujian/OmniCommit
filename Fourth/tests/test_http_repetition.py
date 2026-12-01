@@ -49,7 +49,10 @@ def prompt(*replies):
 
 def client_for(model, *, repetition_turns=None, **options):
     kwargs = {"repetition_turns": repetition_turns} if repetition_turns is not None else {}
-    return TestClient(create_app(lambda: model, FourthStreamOptions(**options), **kwargs))
+    # These fixtures deliberately return whole-turn triples to exercise the separate
+    # cross-turn retry. Single-decode interception is covered in test_http_early_stop.
+    return TestClient(create_app(lambda: model, FourthStreamOptions(**options),
+                                 repeat_early_stop_count=0, **kwargs))
 
 
 def packet(client, *audio_ids, meeting=MEETING):

@@ -18,7 +18,7 @@ from fourth_asr.service_session import FourthStreamOptions
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_runtime_arguments(parser, include_legacy_policies=False)
-    parser.set_defaults(backend="vllm", number_format="normalized")
+    parser.set_defaults(backend="vllm", number_format="normalized", max_new_tokens=64)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18892)
     parser.add_argument("--request-log", type=Path, default=DEFAULT_REQUEST_LOG, metavar="FILE",
@@ -43,6 +43,11 @@ def main(argv=None):
                         help="Maximum number of simultaneous meeting operations accepted")
     parser.add_argument("--repetition-turns", type=int, default=DEFAULT_REPETITION_TURNS,
                         help="Retry after this many nonempty turns repeat one phrase (minimum 2; WAITs do not count)")
+    parser.add_argument("--forced-max-new-tokens", type=int, default=64,
+                        help="vLLM token budget per forced DIRECT, capped by --max-new-tokens (default: %(default)s)")
+    parser.add_argument("--repeat-early-stop-count", type=int, default=3,
+                        help="Suppress a repeating tail after this many copies; vLLM also stops during generation "
+                             "(0 off; default: %(default)s)")
     parser.add_argument("--batch-size", dest="max_batch_size", type=int, default=4,
                         help="Maximum number of meeting decodes active in vLLM at once")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0,
@@ -60,6 +65,10 @@ def main(argv=None):
         parser.error("--port must be in 1..65535")
     if args.repetition_turns < 2:
         parser.error("--repetition-turns must be at least 2")
+    if args.max_new_tokens < 1 or args.forced_max_new_tokens < 1:
+        parser.error("--max-new-tokens and --forced-max-new-tokens must be positive")
+    if args.repeat_early_stop_count < 0 or args.repeat_early_stop_count == 1:
+        parser.error("--repeat-early-stop-count must be 0 or at least 2")
     if args.backend != "replay" and args.model is None:
         parser.error("--model is required for real inference")
     if min(args.max_meetings, args.max_in_flight, args.max_batch_size) < 1:
@@ -95,7 +104,9 @@ def main(argv=None):
             from fourth_asr.runtime.vllm_backend import create_async_engine
             engine_factory = partial(create_async_engine, collect_request_metrics=args.debug_dir is not None)
             return HttpVLLMWorker(lambda: build_backend(args, engine_factory=engine_factory),
-                                  max_batch_size=args.max_batch_size, batch_wait_ms=args.batch_wait_ms)
+                                  max_batch_size=args.max_batch_size, batch_wait_ms=args.batch_wait_ms,
+                                  forced_max_new_tokens=min(args.max_new_tokens, args.forced_max_new_tokens),
+                                  repeat_early_stop_count=args.repeat_early_stop_count)
         return BatchBackend(lambda: build_backend(args), max_batch_size=args.max_batch_size,
                             batch_wait_ms=args.batch_wait_ms)
 
@@ -107,6 +118,7 @@ def main(argv=None):
                   file=sys.stderr, flush=True)
         app = create_app(load_model, options, max_meetings=args.max_meetings, max_in_flight=args.max_in_flight,
                          idle_timeout_seconds=args.idle_timeout_seconds, repetition_turns=args.repetition_turns,
+                         repeat_early_stop_count=args.repeat_early_stop_count,
                          max_packet_seconds=args.max_packet_seconds, upload_timeout_seconds=args.upload_timeout_seconds,
                          debug_dir=args.debug_dir, debug_model=str(args.model) if args.model is not None else None,
                          event_log_mode=args.event_log_mode, save_wait_audio=args.save_wait_audio)

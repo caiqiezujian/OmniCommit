@@ -118,7 +118,7 @@ class VLLMBackend(AssistantPrefixDecoder):
             raise RuntimeError("Audio preprocessor modified non-audio tokens")
         return len(expanded)-len(self.audio_turn)
 
-    def _prepare_request(self, messages, audios, prefix):
+    def _prepare_request(self, messages, audios, prefix, *, max_new_tokens=None):
         if sum(m["content"].count("<audio>") for m in messages) != len(audios):
             raise ValueError("Audio placeholders and waveform count disagree")
         max_frames = round(self.max_audio_seconds * 16000)
@@ -129,7 +129,8 @@ class VLLMBackend(AssistantPrefixDecoder):
         ids = self._encode(prompt + prefix)
         extra = sum(self.audio_counter.count(a,self._exact_audio_expansion)[0] for a in audios)
         expected = len(ids)+extra
-        if expected+self.max_new_tokens>self.max_context_tokens:
+        reserve = self.max_new_tokens if max_new_tokens is None else max_new_tokens
+        if expected + reserve > self.max_context_tokens:
             raise ContextBudgetError("Expanded prompt plus generation reserve exceeds context budget")
         uuids = [audio_uuid(audio) for audio in audios]
         request = self.TokensPrompt(prompt_token_ids=ids, multi_modal_data={"audio":audios},
@@ -143,18 +144,22 @@ class VLLMBackend(AssistantPrefixDecoder):
         self.last_batch_size = len(requests)
         return outputs
 
-    def _decode_reply(self, output, expected):
+    def _validate_expansion(self, output, expected):
+        actual_ids = getattr(output, "prompt_token_ids", None)
+        if actual_ids is None or len(actual_ids) != expected:
+            self.audio_counter.disable("actual expansion mismatch")
+            raise RuntimeError("Actual multimodal prompt expansion differs from audited counter")
+
+    def _decode_reply(self, output, expected, *, max_new_tokens=None):
         if len(output.outputs) != 1:
             raise RuntimeError("Unexpected vLLM completion count")
         completion = output.outputs[0]
         if completion.finish_reason not in ("stop", "length"):
             raise RuntimeError(f"Unexpected vLLM finish reason {completion.finish_reason!r}; no partial output committed")
-        actual_ids = getattr(output, "prompt_token_ids", None)
-        if actual_ids is None or len(actual_ids)!=expected:
-            self.audio_counter.disable("actual expansion mismatch")
-            raise RuntimeError("Actual multimodal prompt expansion differs from audited counter")
+        self._validate_expansion(output, expected)
         if completion.finish_reason == "length":
-            raise GenerationTruncated("vLLM", len(completion.token_ids), len(actual_ids), self.max_new_tokens,
+            limit = self.max_new_tokens if max_new_tokens is None else max_new_tokens
+            raise GenerationTruncated("vLLM", len(completion.token_ids), expected, limit,
                                       self.max_context_tokens, candidate_text=getattr(completion, "text", None))
         tokens=list(completion.token_ids)
         while tokens and tokens[-1] in self.stop_ids:
@@ -168,14 +173,20 @@ class VLLMBackend(AssistantPrefixDecoder):
         output, = self._run_requests([request])
         return self._decode_reply(output, expected)
 
-    def prepare_decode(self, messages, audios, prefix):
+    def prepare_decode(self, messages, audios, prefix, *, max_new_tokens=None):
         """Build one vLLM prompt and its matching final-output decoder."""
         if prefix and (prefix != "<|DIRECT|>" or prefix not in self.allowed_tokens):
             raise ValueError("Forced decoding requires a trained DIRECT token")
-        request, expected = self._prepare_request(messages, audios, prefix)
+        if max_new_tokens is not None and (type(max_new_tokens) is not int or not 1 <= max_new_tokens <= self.max_new_tokens):
+            raise ValueError("Per-request max_new_tokens must fit the model generation budget")
+        limits = {} if max_new_tokens is None else {"max_new_tokens": max_new_tokens}
+        request, expected = self._prepare_request(messages, audios, prefix, **limits)
 
-        def decode(output):
-            reply = self._decode_reply(output, expected)
+        def decode(output, *, audit_only=False):
+            if audit_only:
+                self._validate_expansion(output, expected)
+                return
+            reply = self._decode_reply(output, expected, **limits)
             reply["text"] = prefix + reply["text"]
             return reply
 

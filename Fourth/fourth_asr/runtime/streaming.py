@@ -170,8 +170,11 @@ class StreamSession:
     def _generate_turn(self, history, pcm, end_of_audio):
         messages, audios = self._context(history, pcm, end_of_audio)
         generated = self.backend.generate(messages, audios)
+        return generated, self._parse_generation(generated, end_of_audio)
+
+    def _parse_generation(self, generated, end_of_audio):
         reply = generated["text"] if isinstance(generated, dict) else generated
-        return generated, self._model_reply(reply, end_of_audio)
+        return self._model_reply(reply, end_of_audio)
 
     def _decode_audio_turn(self, history, pcm, source_samples, final_chunk):
         return self._decode_turn(history, pcm, False)

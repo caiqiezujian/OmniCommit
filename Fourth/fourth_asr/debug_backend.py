@@ -76,6 +76,12 @@ class DebugBackend:
             raw = reply.get("text")
             metadata = {key: reply[key] for key in ("prompt_tokens", "num_cached_tokens", "generated_tokens",
                                                     "finish_reason") if key in reply}
+            if reply.get("early_stop"):
+                early = reply["early_stop"]
+                raw = early["candidate_text"]
+                if prefix and not raw.startswith(prefix):
+                    raw = prefix + raw
+                metadata.update(finish_reason="repeat_early_stop", generated_tokens=early["generated_tokens"])
         else:
             raw = reply
         self._record("model_reply", **ref, raw_text=raw, elapsed_ms=round((time.perf_counter() - started) * 1000, 3),

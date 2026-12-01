@@ -130,6 +130,29 @@ def check_response(events, response):
     assert saved["body"] == response.json()
 
 
+@pytest.mark.parametrize("candidate, reason", [
+    ("Thank you.", "整轮正文匹配 Thank you."), ("好，对，对，对，", "本轮生成尾部连续重复"),
+])
+def test_filtered_candidate_journal_matches_actual_history_and_packet_src(tmp_path, candidate, reason):
+    reply = DIRECT + candidate
+    with TestClient(make_app(tmp_path, [DIRECT + "先。", reply, DIRECT + "后。"])) as client:
+        packet = post_samples(client, np.zeros(3 * STEP, dtype="f4"))
+        assert packet.json() == {"src": "先。后。"}
+    rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    entry, = [r["本轮输出拦截"] for r in rows if "本轮输出拦截" in r]
+    assert entry["修改前"] == reply and entry["修改后"] == WAIT
+    assert entry["原因"] == reason and entry["本轮提交正文"] == ""
+    assert entry["生成中提前停止"] is False
+    if candidate.startswith("好"):
+        assert entry["重复片段"] == "对" and entry["连续次数"] == entry["触发阈值"] == 3
+    else:
+        assert "重复片段" not in entry
+    events = read_archive(tmp_path)
+    assert [r["raw_text"] for r in for_request(events, packet, "model_reply")] == [DIRECT + "先。", reply, DIRECT + "后。"]
+    last_call = for_request(events, packet, "model_call")[-1]
+    assert [m["content"] for m in last_call["messages"] if m["role"] == "assistant"] == [DIRECT + "先。", WAIT]
+
+
 @pytest.mark.parametrize(("protocol", "empty"), [
     ("speaker", DIRECT), ("explicit", DIRECT + " \t"), ("speaker", DIRECT + SPK_CHANGE),
     ("explicit", "\n" + DIRECT + "  "), ("speaker", DIRECT + WAIT),

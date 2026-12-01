@@ -14,14 +14,16 @@ from unittest.mock import Mock
 import pytest
 
 
-@pytest.mark.parametrize("protocol, extra, expected_budgets", [
-    ("speaker", [], (512, 4352)),
+@pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats", [
+    ("speaker", [], (64, 4352), 64, 3),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4",
-                  "--save-wait-audio", "--recovery-wait-turns", "3"], (768, 4608)),
+                  "--save-wait-audio", "--recovery-wait-turns", "3",
+                  "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8),
+    ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0),
 ])
 def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
-        tmp_path, monkeypatch, protocol, extra, expected_budgets):
+        tmp_path, monkeypatch, protocol, extra, expected_budgets, expected_forced, expected_repeats):
     uvicorn = pytest.importorskip("uvicorn")
     pytest.importorskip("fastapi")
     path = Path(__file__).resolve().parents[1] / "tools" / "serve_http.py"
@@ -39,7 +41,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     manifest = {**metadata, "tokens": tokens, "token_ids": ids, "tokenizer_length": 80 + len(tokens)}
     (tmp_path / "omnicommit_tokens.json").write_text(json.dumps(manifest), encoding="utf-8")
     engine = Mock(return_value=SimpleNamespace(llm=SimpleNamespace(errored=False, shutdown=Mock()),
-                                               max_batch_size=6))
+                                               max_batch_size=6, max_new_tokens=expected_budgets[0]))
     monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
     from fourth_asr.http_logging import request_event
 
@@ -50,6 +52,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         assert options.protocol == protocol and options.enable_recovery
         assert options.recovery_wait_turns == (3 if "--recovery-wait-turns" in extra else 5)
         assert limits["repetition_turns"] == (4 if "--repetition-turns" in extra else 3)
+        assert limits["repeat_early_stop_count"] == expected_repeats
         assert options.chunk_seconds == 1 and options.context_policy == "window"
         assert (options.window_seconds, options.discard_seconds) == (60, 50)
         assert limits["max_in_flight"] == 8 and "response_timeout_ms" not in limits
@@ -58,6 +61,8 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         adapter = factory()
         try:
             assert adapter.scheduling_mode == "async_llm" and adapter.max_batch_size == 6
+            assert adapter.forced_max_new_tokens == expected_forced
+            assert adapter.repeat_early_stop_count == expected_repeats
         finally:
             adapter.close()
         return "app"
@@ -124,6 +129,9 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert "--recovery" in args and "--no-recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "5"
     assert args[args.index("--repetition-turns") + 1] == "3"
+    assert args[args.index("--max-new-tokens") + 1] == "64"
+    assert args[args.index("--forced-max-new-tokens") + 1] == "64"
+    assert args[args.index("--repeat-early-stop-count") + 1] == "3"
     assert args[args.index("--debug-dir") + 1] == "logs/http-debug"
     assert args[args.index("--event-log-mode") + 1] == "readable"
     assert "--save-wait-audio" not in args
@@ -137,6 +145,9 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
     config = config.replace(b"RECOVERY_WAIT_TURNS=5", b"RECOVERY_WAIT_TURNS=3")
     config = config.replace(b"REPETITION_TURNS=3", b"REPETITION_TURNS=4")
+    config = config.replace(b"\nMAX_NEW_TOKENS=64", b"\nMAX_NEW_TOKENS=100")
+    config = config.replace(b"FORCED_MAX_NEW_TOKENS=64", b"FORCED_MAX_NEW_TOKENS=40")
+    config = config.replace(b"HTTP_REPEAT_EARLY_STOP_COUNT=3", b"HTTP_REPEAT_EARLY_STOP_COUNT=0")
     (recipe / "http_config.sh").write_bytes(config)
     _, _, args = json.loads(run("--foreground"))
     assert args[args.index("--event-log-mode") + 1] == "detailed"
@@ -144,6 +155,9 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     assert "--no-recovery" in args and "--recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "3"
     assert args[args.index("--repetition-turns") + 1] == "4"
+    assert args[args.index("--max-new-tokens") + 1] == "100"
+    assert args[args.index("--forced-max-new-tokens") + 1] == "40"
+    assert args[args.index("--repeat-early-stop-count") + 1] == "0"
 
 
 def test_editing_http_config_preserves_arguments_containing_spaces(shell_launcher):

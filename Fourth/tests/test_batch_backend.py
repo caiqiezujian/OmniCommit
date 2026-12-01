@@ -2,6 +2,7 @@
 import asyncio
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
+from enum import IntEnum
 from pathlib import Path
 import sys
 import threading
@@ -21,6 +22,11 @@ DIRECT = "<|DIRECT|>"
 MESSAGES = [{"role": "user", "content": "<audio>"}]
 
 
+class OutputKind(IntEnum):
+    CUMULATIVE = 0
+    FINAL_ONLY = 2
+
+
 def engine_fixture():
     backend = VLLMBackend.__new__(VLLMBackend)
     backend.allowed_tokens = {DIRECT, "<|WAIT|>"}
@@ -29,7 +35,7 @@ def engine_fixture():
     backend.max_context_tokens, backend.max_new_tokens = 16, 3
     backend.TokensPrompt = dict
     backend.stop_ids = [99]
-    backend.sampling = object()
+    backend.sampling = SimpleNamespace(output_kind=OutputKind.FINAL_ONLY, max_tokens=3)
     backend.tokenizer = SimpleNamespace(
         apply_chat_template=lambda *a, **kwargs: "assistant",
         encode=lambda text, **kwargs: [0, 1] if text.endswith(DIRECT) else [0],
@@ -161,7 +167,9 @@ class AsyncEngineFixture:
 
     async def generate(self, prompt, sampling_params, request_id):
         assert asyncio.get_running_loop() is self.loop
-        assert request_id not in self.request_ids and sampling_params is self.backend.sampling
+        assert request_id not in self.request_ids
+        assert sampling_params.output_kind == OutputKind.CUMULATIVE
+        assert self.backend.sampling.output_kind == OutputKind.FINAL_ONLY
         self.request_ids.add(request_id)
         waves = prompt["multi_modal_data"]["audio"]
         marker = round(float(waves[-1][0]) * 32768)
@@ -264,7 +272,7 @@ def test_http_length_event_precedes_blocked_retry_and_keeps_candidate_out_of_tra
     def build():
         backend = engine.build()
         backend.max_context_tokens, backend.max_new_tokens = 1024, 256
-        backend.sampling = SimpleNamespace(stop_token_ids=[0, 99])
+        backend.sampling = SimpleNamespace(stop_token_ids=[0, 99], max_tokens=256, output_kind=OutputKind.FINAL_ONLY)
 
         def render(messages, **kwargs):
             prompts.append(messages)
@@ -384,3 +392,121 @@ def test_worker_releases_all_waiters_and_rejects_later_requests_on_stop(stop):
                 finish.set_result(None)
             worker.close()
     assert engine.shutdown_count == 1
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_loop_is_cancelled_midstream_only_for_the_offending_meeting(forced):
+    engine = AsyncEngineFixture()
+    active, release = threading.Event(), Future()
+    aborted = []
+    budgets = []
+
+    def build():
+        backend = engine.build()
+        backend.max_new_tokens = 128
+        backend.max_context_tokens = 1024
+
+        async def generate(prompt, sampling, request_id):
+            marker = round(float(prompt["multi_modal_data"]["audio"][0][0]) * 32768)
+            budgets.append((marker, sampling.max_tokens, sampling.output_kind))
+            words = ([DIRECT + "hello"] if marker == 1 else
+                     ["我说过对的把，", "我说过对的把，对的把，", "我说过对的把，对的把，对的把，"])
+            if marker == 1:
+                active.set()
+                await asyncio.wrap_future(release)
+            try:
+                for step, text in enumerate(words, 1):
+                    finished = marker == 1
+                    if marker == 2 and not forced:
+                        text = DIRECT + text
+                    yield SimpleNamespace(
+                        request_id=request_id, finished=finished, prompt_token_ids=prompt["prompt_token_ids"] + [2],
+                        num_cached_tokens=1, outputs=[
+                            SimpleNamespace(text=text, token_ids=[1] * step,
+                                            finish_reason="stop" if finished else None)])
+                if marker == 2:
+                    pytest.fail("worker requested further tokens after a looping suffix")
+            except GeneratorExit:
+                # v0.11.1 AsyncLLM.generate awaits abort(request_id) here.
+                aborted.append(marker)
+                raise
+
+        engine.generate = generate
+        return backend
+
+    worker = HttpVLLMWorker(build, forced_max_new_tokens=64, repeat_early_stop_count=3)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            good = callers.submit(worker.generate, MESSAGES, wave(1))
+            try:
+                assert active.wait(3)
+                if forced:
+                    stopped = worker.generate_with_prefix(MESSAGES, wave(2), DIRECT)
+                else:
+                    stopped = worker.generate(MESSAGES, wave(2))
+                assert stopped["text"] == "<|WAIT|>" and stopped["early_stop"]["unit"] == "对的把"
+                assert stopped["early_stop"]["repeats"] == stopped["early_stop"]["generated_tokens"] == 3
+                assert stopped["early_stop"]["engine_finish_reason"] is None
+                assert stopped["early_stop"].get("prefix", "") == (DIRECT if forced else "")
+                assert stopped["early_stop"]["max_new_tokens"] == (64 if forced else 128)
+                assert aborted == [2] and not good.done() and worker.ready
+            finally:
+                release.set_result(None)
+            assert good.result(3)["text"] == DIRECT + "long reply"
+        assert budgets == [(1, 128, OutputKind.CUMULATIVE),
+                           (2, 64 if forced else 128, OutputKind.CUMULATIVE)]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_coalesced_final_loop_is_suppressed_but_final_reason_is_preserved(reason):
+    engine = AsyncEngineFixture()
+    candidate = DIRECT + "我先可能先先先"
+    def build():
+        backend = engine.build()
+        backend.tokenizer.decode = lambda *args, **kwargs: candidate
+        return backend
+    engine.completions[2] = SimpleNamespace(token_ids=[3, 2, 1], text=candidate, finish_reason=reason)
+    worker = HttpVLLMWorker(build)
+    try:
+        result = worker.generate(MESSAGES, wave(2))
+        assert result["text"] == "<|WAIT|>"
+        assert result["early_stop"]["unit"] == "先" and result["early_stop"]["engine_finish_reason"] == reason
+    finally:
+        worker.close()
+
+
+def test_guard_disabled_keeps_final_only_sampling_and_forced_limit():
+    engine = AsyncEngineFixture()
+    def build():
+        backend = engine.build()
+        backend.max_new_tokens = 128
+        backend.max_context_tokens = 1024
+        async def generate(prompt, sampling, request_id):
+            assert sampling.output_kind == OutputKind.FINAL_ONLY and sampling.max_tokens == 32
+            yield SimpleNamespace(request_id=request_id, finished=True, prompt_token_ids=prompt["prompt_token_ids"] + [2],
+                                  outputs=[SimpleNamespace(token_ids=[1] * 32, text="对，" * 16, finish_reason="length")])
+        engine.generate = generate
+        return backend
+    worker = HttpVLLMWorker(build, forced_max_new_tokens=32, repeat_early_stop_count=0)
+    try:
+        with pytest.raises(GenerationTruncated) as truncated:
+            worker.generate_with_prefix(MESSAGES, wave(2), DIRECT)
+        assert truncated.value.max_new_tokens == 32 and truncated.value.generated_tokens == 32
+    finally:
+        worker.close()
+
+
+def test_per_request_cap_used_for_preflight_and_early_output_still_audits_multimodal_expansion():
+    backend, _ = engine_fixture()
+    backend.max_new_tokens, backend.max_context_tokens = 64, 66
+    errors = []
+    backend.audio_counter.disable = errors.append
+    with pytest.raises(ContextBudgetError):
+        backend.prepare_decode(MESSAGES, wave(1), DIRECT)
+    _, decode = backend.prepare_decode(MESSAGES, wave(1), DIRECT, max_new_tokens=24)
+    decode(SimpleNamespace(prompt_token_ids=[0, 1, 2]), audit_only=True)
+    with pytest.raises(RuntimeError, match="Actual multimodal prompt expansion"):
+        decode(SimpleNamespace(prompt_token_ids=[0]), audit_only=True)
+    assert errors == ["actual expansion mismatch"]

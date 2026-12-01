@@ -112,7 +112,12 @@ class FourthStreamSession(StreamSession):
             generated = self.backend.generate_with_prefix(messages, audios, DIRECT)
             raw = generated["text"] if isinstance(generated, dict) else generated
             stats["raw_text"] = raw
-            parsed = self._model_reply(raw, end_of_audio=False)
+            parsed = self._parse_generation(generated, end_of_audio=False)
+            if parsed.get("output_guard"):
+                guard = parsed["output_guard"]
+                stats.update(status="rejected", reason=guard["reason"], raw_text=guard["before"])
+                parsed["recovery"] = stats
+                return generated, parsed, history
             candidate = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
             _, reason = novel_continuation(candidate, self.committed_tail, has_overlap=False)
             if reason:

@@ -186,6 +186,25 @@ def turn_fields(result):
         action = "跳过收尾（缺口已记录）" if result.get("end_reason") == "gap_already_reported" else "解码缺口"
     row = {"轮": result["turn"], "动作": action,
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
+    guard = result.get("output_guard")
+    if guard:
+        reason = guard["reason"]
+        decision = {
+            "原因": {"generation_loop": "本轮生成尾部连续重复",
+                   "exact_thank_you": "整轮正文匹配 Thank you."}.get(reason, reason),
+            "修改前": guard["before"], "修改后": guard["after"],
+            "本轮提交正文": result["display_text"],
+            "生成中提前停止": guard.get("during_generation", False),
+        }
+        for source, label in (("unit", "重复片段"), ("repeats", "连续次数"), ("threshold", "触发阈值"),
+                              ("generated_tokens", "已生成token"), ("max_new_tokens", "上限token"),
+                              ("engine_finish_reason", "引擎结束原因")):
+            if guard.get(source) is not None:
+                decision[label] = guard[source]
+        row["本轮输出拦截"] = decision
+    if "thank_you_confirmed_after" in result:
+        row["固定短句放行"] = {"上次拦截轮": result["thank_you_confirmed_after"],
+                              "本轮提交正文": result["display_text"]}
     repetition = result.get("repetition")
     if repetition:
         decision = {

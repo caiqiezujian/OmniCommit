@@ -75,3 +75,19 @@ def test_debug_writer_failure_does_not_swallow_model_result_or_replace_its_error
     assert backend.generate([], []) is Engine.reply
     with pytest.raises(ValueError, match="backend error"):
         backend.generate_with_prefix([], [], DIRECT)
+
+
+@pytest.mark.parametrize("raw", ["对，对，对，", DIRECT + "对，对，对，"])
+def test_early_stop_raw_reply_keeps_the_candidate_and_returns_wait(raw):
+    recorded = []
+
+    class Engine:
+        def generate_with_prefix(self, messages, audios, prefix):
+            return {"text": WAIT, "early_stop": {"candidate_text": raw, "generated_tokens": 6}}
+
+    backend = DebugBackend(Engine(), lambda event, **fields: recorded.append((event, fields)))
+    assert backend.generate_with_prefix([], [], DIRECT)["text"] == WAIT
+    event, entry = recorded[-1]
+    assert event == "model_reply"
+    assert (entry["raw_text"], entry["finish_reason"], entry["generated_tokens"]) == (
+        DIRECT + "对，对，对，", "repeat_early_stop", 6)
