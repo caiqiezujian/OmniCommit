@@ -72,7 +72,8 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     assert (engine.call_args.kwargs["max_new_tokens"], engine.call_args.kwargs["max_context_tokens"]) == expected_budgets
     assert Path(engine.call_args.args[0]) == tmp_path
     assert engine.call_args.kwargs["manifest_validator"] is service_backend.validate_manifest
-    assert engine.call_args.kwargs["engine_factory"] is vllm_backend.create_async_engine
+    factory = engine.call_args.kwargs["engine_factory"]
+    assert factory.func is vllm_backend.create_async_engine and factory.keywords["collect_request_metrics"] is True
     assert engine.call_args.kwargs["max_audio_turns"] == 60
     assert engine.call_args.kwargs["max_audio_seconds"] == 1
     assert engine.call_args.kwargs["max_batch_size"] == 6

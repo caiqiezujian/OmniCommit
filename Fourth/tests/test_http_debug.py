@@ -2,12 +2,10 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-import hashlib
 import json
 from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -270,7 +268,7 @@ def test_malformed_model_reply_keeps_partial_commit_and_journals_gap(tmp_path):
     assert returned["解码缺口轮"] == [2] and returned["src"] == "已经提交"
 
 
-def test_invalid_json_logs_size_and_hash_only(tmp_path):
+def test_invalid_json_logs_size_without_body_or_hash(tmp_path):
     raw = b' {\r\n "data": "private-malformed-payload"   '
     with TestClient(make_app(tmp_path, [])) as client:
         invalid = client.post(URL + "/chunks", content=raw, headers={"Content-Type": "application/json"})
@@ -278,7 +276,7 @@ def test_invalid_json_logs_size_and_hash_only(tmp_path):
     events = read_archive(tmp_path)
     body, = for_request(events, invalid, "request_body")
     assert body["body_bytes"] == len(raw)
-    assert body["body_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert "body_sha256" not in body
     assert "body_file" not in body
     assert "private-malformed-payload" not in json.dumps(events)
     assert not for_request(events, invalid, "packet_audio")
@@ -336,11 +334,9 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
 
     settings = {"event_log_mode": "detailed"} if detailed else {}
     if not detailed:
-        # Readable mode hashes each model turn, but skips full prompts and raw HTTP body hashes.
+        # Full model prompts remain exclusive to detailed mode.
         from fourth_asr import http_service
         monkeypatch.setattr(http_service, "DebugBackend", lambda *a: pytest.fail("verbose wrapper was installed"))
-        monkeypatch.setattr(http_service, "hashlib", SimpleNamespace(
-            sha256=lambda *a: pytest.fail("normal packet body was hashed")))
     options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, enable_recovery=False)
     api = create_app(lambda: GatedBackend([DIRECT + "我觉得", DIRECT + "可以。", WAIT, WAIT]), options,
                      debug_dir=tmp_path, packet_period_to_comma=True, **settings)
@@ -354,6 +350,8 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
             rows = read_events(path)
             assert [r["事件"] for r in rows] == ["收包", "逐轮", "逐轮"]
             assert rows[0]["录音区间_s"] == [0, 3] and rows[0]["上报静音_ms"] == silence * 1000
+            assert rows[0]["读取请求体_ms"] >= 0 and rows[0]["音频解析_ms"] >= 0
+            assert rows[2]["全零音频"] is True and rows[2]["本轮耗时_ms"] >= 0
             assert rows[2]["模型正文"] == "可以。" and rows[2]["新增音频_s"] == [1, 2]
             busy = post_samples(client, pcm)
             assert busy.status_code == 409
@@ -377,6 +375,7 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
     assert "模型正文" not in turns[-1]
     response, = [r for r in rows if r["事件"] == "返回" and r.get("包") == 1]
     assert response["src"] == reply.json()["src"] and response["请求号"] == reply.headers["X-Request-ID"]
+    assert 0 <= response["等待处理线程_ms"] <= response["整包耗时_ms"]
     assert response["标点处理"] == f"第2轮{note}，{silence * 1000} ms < {threshold} ms"
     if detailed:
         event = "packet_period_removed" if silence < .1 else "packet_period_to_comma"

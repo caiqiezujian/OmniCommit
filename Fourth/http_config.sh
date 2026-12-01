@@ -15,7 +15,7 @@ PACKET_PERIOD_REMOVE_THRESHOLD_MS=100
 
 # readable writes one events.jsonl per meeting session.
 # detailed also records model inputs, raw replies and diagnostics in trace.jsonl.
-# With --debug-dir, both modes log window cuts and per-turn PCM hashes.
+# With --debug-dir, both modes log turn timings, repetition handling and window cuts.
 HTTP_EVENT_LOG_MODE=readable
 # With --debug-dir, set true to save WAVs in audios/ from the 11th consecutive
 # model WAIT through the end of that meeting, including later DIRECT turns.

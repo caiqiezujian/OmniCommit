@@ -14,6 +14,12 @@
 
 每次模型解码都有独立的 vLLM 请求 ID 和结果流。当前轮从自己的结果流读取最终回复，遇到该请求的生成异常时按上面的缺口规则处理。
 
+### 提交前处理重复正文
+
+使用带 `DIRECT` 的 HTTP 协议时，服务在回包前检查连续轮次。例如连续三轮都生成“我知道”，第三轮先扣住。这一轮重推时，早于第一轮的历史照常保留，第一、二轮各保留原音频并把助手回复改为 `WAIT`，第三轮音频只放一次，助手从 `DIRECT` 开始生成。如果第一轮是“我知道”，第二轮一次生成“我知道，我知道，我知道”，第二轮就按相同方式重推。此前已经发给调用方的文字仍在会议记录中。
+
+每次命中只为当前轮额外生成一次。重推给出新的正文时，提交这份正文；如果仍只重复同一句，当前轮按 `WAIT` 处理。下一轮沿用修正后的历史。已有的相同前缀块由 vLLM 按缓存命中情况复用。这个判断依据生成文本，真正连续说了三遍同一句时也可能触发。
+
 ### 连续 WAIT 后如何提交正文
 
 `Fourth/http_config.sh` 顶部的两个参数控制单路恢复。
@@ -173,14 +179,14 @@ HTTP 的 vLLM 后端使用 0.11.1 的 `AsyncLLM.generate()`。每个会议就绪
 
 音频格式错误或超长、同一会议重叠发包、容量已满、引擎失败，都会返回相应的非 200 状态码。网络超时时，已经接收的包可能仍在处理，重复 POST 会有重复转录的风险。部署方排查截断时可以查看服务日志或最近一包的诊断记录 `GET /v1/meetings/{meeting_id}/result`。正常对接只用两个 POST 接口。
 
-### 定位某次 HTTP 409
+### 从 HTTP 错误定位到具体请求
 
 新版服务会把拒绝原因和推理异常同时打印到启动终端的标准错误。即使用原来的 `> logs/service.log 2>&1` 方式启动，也能在这个文件中搜索 `request_rejected`。例如同一会议的上一包还在推理时，日志会给出 `reason=in_flight`、`blocking_phase=processing`、阻塞请求的 ID 和已耗时的毫秒数。
 
-调用方遇到 409 时，记录会议 ID、响应头 `X-Request-ID` 和响应正文中的 `detail`。Python 调用方可以在 `raise_for_status()` 之前读取这些信息。
+调用方可在 `raise_for_status()` 之前读取 JSON。被拒绝的包带有 `accepted: false`、`reason`、`detail` 和 `request_id`。已接收但处理失败的包带有 `accepted: true`、`error_type`、`error` 和已提交的 `text`，重发整包可能重复提交音频。
 
 ~~~python
-if response.status_code == 409:
+if not response.ok:
     print(response.headers.get("X-Request-ID"), response.text)
 ~~~
 
@@ -196,7 +202,9 @@ jq -c --arg r '替换为请求ID' \
 ~~~
 
 - `request_rejected` 且 `reason=in_flight` 表示本次请求被拒绝。用 `blocking_request_id` 查上一条请求。`blocking_operation` 标识正在执行的操作，`blocking_phase=upload` 表示还在收包，`processing` 表示正在处理。每个会议串行发包，最后一包返回后再调用 `/end`。
-- `reason=expired` 表示处于转录中的场次空闲过期。诊断这一情况时，可用 `last_request_id` 查最近一次请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
+- 若上一包正在处理具体音频轮，`409 in_flight` 还给出 `blocking_turn` 和 `blocking_turn_elapsed_ms`，便于直接定位到该会议的逐轮日志。
+- `410 expired` 表示处于转录中的场次空闲过期。可用 `last_request_id` 查最近一次请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
+- `429 meeting_capacity` 和 `429 inference_capacity` 分别表示会议容量和并发请求容量已满。响应的 `used` 和 `limit` 给出当前占用和配置上限。引擎不可用时，新请求收到 `503 model_unavailable`。
 - `reason=ended` 表示该会议已正式结束。可用 `last_request_id` 查相应的结束请求，检查调用方发送 `true` 的时机。
 - 成功请求的 `request_finished` 给出耗时 `duration_ms` 和新增文本的字符数 `src_chars`。`src_chars=0` 是有效结果。如果前一包在客户端超时，服务器可能仍在处理，先查该会议的日志或 `GET /v1/meetings/{meeting_id}/result`。该接口返回最近一包的状态，自动重发同一包可能重复转录。
 
@@ -219,7 +227,7 @@ tail -n 20 -f "$file"
 | 事件 | 看什么 |
 |---|---|
 | 收包 | 完整收到并校验音频后、进入推理队列前写入。录音区间以秒计，上游的整包静音换算成毫秒，`null` 表示未传。 |
-| 逐轮 | 每完成一轮立即写入轮号、新增音频区间、动作和耗时。`模型正文` 是该轮提交、尚未做包末标点修正的可展示文字，可以包含前几轮暂存的内容。`WAIT` 表示这一轮没有提交文字。 |
+| 逐轮 | 查看轮号、录音区间、动作和耗时。`音量RMS_dBFS` 是收到的音频电平，样本全为零时标出 `全零音频`。电平本身不足以判断是否有人说话。`模型正文` 是包末标点修正前的可展示文字。 |
 | 窗口裁剪 | 查轮号、裁剪原因，以及移出和保留的录音区间。模型上下文的裁剪不会移除已归档的 WAV。 |
 | 开始保存音频 | 查起录的会议轮号 `触发轮` 和当时的 `连续WAIT轮数`。 |
 | 返回 | `HTTP` 为服务端响应码，成功时 `src` 是服务写入响应的字段值。若包末改了标点，同一行给出目标轮号、静音测量和阈值。遇到暂存、解码缺口或失败也在这一行注明。 |
@@ -232,7 +240,7 @@ tail -n 20 -f "$file"
 
 ### 排查连续 WAIT
 
-默认配置 `HTTP_SAVE_WAIT_AUDIO=false` 只写日志，包括逐轮音频哈希和连续 `WAIT` 次数。需要回听时，在 `Fourth/http_config.sh` 中改为 `HTTP_SAVE_WAIT_AUDIO=true` 并重启 HTTP 服务。显式启动时使用 `--save-wait-audio --debug-dir <目录>`。`GET /health` 中的 `save_wait_audio` 显示当前是否已启用音频留档。
+默认配置 `HTTP_SAVE_WAIT_AUDIO=false` 只写日志，可以用包号、轮号和录音区间对应音频。需要留档时，在 `Fourth/http_config.sh` 中改为 `HTTP_SAVE_WAIT_AUDIO=true` 并重启 HTTP 服务。显式启动时使用 `--save-wait-audio --debug-dir <目录>`。`GET /health` 中的 `save_wait_audio` 显示当前是否已启用音频留档。
 
 启用后，`readable` 和 `detailed` 都从**本场会议连续第 11 个模型 `WAIT`** 开始写 WAV，可跨 HTTP 包累计。触发前遇到 `DIRECT` 或解码缺口会重新计数。触发后逐轮保存到本场结束，包含恢复出字的 `DIRECT`。计数以包末标点修正前的模型动作为准。
 
@@ -250,19 +258,19 @@ jq -c 'select(."事件" == "开始保存音频" or ."事件" == "窗口裁剪")'
 jq -r 'select(has("音频文件")) | [."轮", (."新增音频_s" | tojson), ."动作", (."模型正文" | tojson), ."音频文件"] | @tsv' "$file"
 ~~~
 
-即使正常场次没有触发录音，`events.jsonl` 也会在每个实际解码得到 `DIRECT` 或 `WAIT` 的音频轮记录 `音频SHA256`，取自该轮模型输入的 float32 样本字节。将同一段录音用相同步长发给两场会议后，在 Bash 中把下面两个路径换成对应场次的日志路径，再运行比对。
+要找某场会议耗时超过一秒的轮次，沿用上面的 `$file`，直接查看这些轮的全部字段：
 
 ~~~bash
-normal=/path/to/normal/events.jsonl
-waiting=/path/to/waiting/events.jsonl
-audio_hashes() {
-  jq -r 'select(has("音频SHA256")) |
-    [(."新增音频_s" | tojson), ."音频SHA256"] | @tsv' "$1"
-}
-diff -u <(audio_hashes "$normal") <(audio_hashes "$waiting")
+jq -c 'select(."事件" == "逐轮" and ."本轮耗时_ms" >= 1000)' "$file"
 ~~~
 
-输出的每行用录音区间标识该轮输入。某区间的摘要相同，表示两场在该区间送入模型的新增音频样本一致。若 `diff` 没有输出，请先确认两份日志都有 `音频SHA256` 字段，旧版日志缺少这项记录。
+在实际 vLLM 服务中，`逐轮.解码明细` 给出每次调用的 `主机投递等待_ms`、`提示准备_ms`、`引擎等待及生成_ms`、`输出解析_ms` 及可取得的 token 数。配置了 `--debug-dir` 时会开启 vLLM 的请求统计。官方引擎返回有效时间戳时，同一行另有 `vLLM排队_ms`、`调度至首token_ms` 和 `首至末token_ms`，分别反映等待调度、首次调度至生成首个 token、首个至末个 token 的耗时。它们已包含在引擎总用时中。若整包慢，先查看 `返回.等待处理线程_ms` 和该包的音频轮数。一包 5 秒会顺序处理 5 个整秒轮次。[vLLM 0.11.1 的时间戳定义](https://github.com/vllm-project/vllm/blob/v0.11.1/vllm/v1/metrics/stats.py)
+
+只看重复重推的轮次，可以按下面的命令查。每一行将被拦截的首次结果、哪些历史轮改为 WAIT、重推正文和最终处理决定列在一起。
+
+~~~bash
+jq -c 'select(has("重复处理")) | {"轮": ."轮", "录音": ."新增音频_s", "处理": ."重复处理"}' "$file"
+~~~
 
 ## 用真实音频测延迟
 

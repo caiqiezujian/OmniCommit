@@ -1,5 +1,6 @@
 """Cross-meeting batching with the real Fourth prompt/decoder path and a fake engine."""
 import asyncio
+import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.batch_backend import BatchBackend
-from fourth_asr.http_vllm import HttpVLLMWorker
+from fourth_asr.http_vllm import HttpVLLMWorker, _native_durations
 from fourth_asr.runtime.streaming import ContextBudgetError, GenerationTruncated
 from fourth_asr.runtime.vllm_backend import VLLMBackend
 
@@ -180,14 +181,15 @@ class AsyncEngineFixture:
             completion = SimpleNamespace(token_ids=[marker, 99], finish_reason="length" if marker == 4 else "stop")
             yield SimpleNamespace(request_id=request_id, finished=True, outputs=[completion],
                                   prompt_token_ids=prompt["prompt_token_ids"] + [2] * len(waves),
-                                  num_cached_tokens=0)
+                                  num_cached_tokens=0, metrics=SimpleNamespace(
+                                      queued_ts=1., scheduled_ts=1.002, first_token_ts=1.003, last_token_ts=1.003))
 
     def shutdown(self):
         assert asyncio.get_running_loop() is self.loop
         self.shutdown_count += 1
 
 
-def test_http_newcomer_can_finish_before_long_reply_with_async_vllm():
+def test_http_newcomer_can_finish_before_long_reply_with_async_vllm(tmp_path):
     from fastapi.testclient import TestClient
     from fourth_asr.http_service import create_app
     from fourth_asr.service_session import FourthStreamOptions
@@ -197,7 +199,7 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm():
     short_started, finish_short = engine.hold(0)
     engine.entered[2] = threading.Event()
     app = create_app(lambda: HttpVLLMWorker(engine.build, max_batch_size=2, batch_wait_ms=25),
-                     FourthStreamOptions(enable_recovery=False, chunk_seconds=1))
+                     FourthStreamOptions(enable_recovery=False, chunk_seconds=1), debug_dir=tmp_path)
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=3) as callers:
         def post(meeting, *markers):
             pcm = b"".join(np.full(16000, marker, dtype="<i2").tobytes() for marker in markers)
@@ -228,10 +230,27 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm():
             finish_long.set_result(None)
         assert long.result(timeout=3).json() == {"src": "long reply"}
     assert engine.shutdown_count == 1
+    for meeting, active in (("B", 1), ("A", 2), ("C", 3)):
+        path, = (tmp_path / meeting).rglob("events.jsonl")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        first = next(r for r in rows if r["事件"] == "逐轮")
+        call, = first["解码明细"]
+        assert call["在途解码数"] == active
+        assert call["生成token"] == 2 and call["命中缓存token"] == 0
+        assert (call["vLLM排队_ms"], call["调度至首token_ms"], call["首至末token_ms"]) == (2, 1, 0)
+        assert all(call[k] >= 0 for k in ("主机投递等待_ms", "提示准备_ms", "引擎等待及生成_ms", "输出解析_ms"))
 
 
 def wave(marker):
     return [np.array([marker / 32768], dtype=np.float32)]
+
+
+def test_engine_timing_omits_unavailable_stamps_and_keeps_real_zero_duration():
+    assert _native_durations(None) == {}
+    stats = SimpleNamespace(queued_ts=0, scheduled_ts=None, first_token_ts=7., last_token_ts=7.)
+    assert _native_durations(stats) == {"首至末token_ms": 0.}
+    stats.scheduled_ts, stats.last_token_ts = 12., float("nan")
+    assert _native_durations(stats) == {}
 
 
 def test_async_request_failures_are_isolated_and_prefill_is_supported():

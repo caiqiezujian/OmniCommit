@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
-import hashlib
 import io
 import json
 import logging
@@ -21,6 +20,7 @@ import wave
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictBool
 from starlette.requests import ClientDisconnect
@@ -28,10 +28,11 @@ from starlette.requests import ClientDisconnect
 from .debug_backend import DebugBackend
 from .http_debug import DebugArchive, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
+from .http_vllm import capture_decode_timings
+from .http_repetition import match_repetition, phrase_key, repetitions
 from .packet_punctuation import (DEFAULT_PACKET_PERIOD_REMOVE_THRESHOLD_MS, DEFAULT_PACKET_PERIOD_THRESHOLD_MS,
                                  resolve_remove_threshold)
-from .protocol import SPK_CHANGE, WAIT
-from .runtime.audio_identity import audio_uuid
+from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .runtime.streaming import ContextBudgetError, SAMPLE_RATE
 from .service_session import FourthStreamSession
 
@@ -50,9 +51,105 @@ class EndSignal(BaseModel):
     post_msg_end_msg: StrictBool = False
 
 
+class PacketRejected(HTTPException):
+    """A refused packet with the same diagnostic fields in the log and on the wire."""
+
+
+def exception_message(exc):
+    message = str(exc)[:512] or type(exc).__name__
+    if exc.__cause__ is not None:
+        cause = exc.__cause__
+        message += f" ({type(cause).__name__}: {str(cause)[:256]})"
+    return message
+
+
 class HTTPStreamSession(FourthStreamSession):
     # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
+    _blocked_repeat = ()
+
+    def step(self, *args, **kwargs):
+        result = super().step(*args, **kwargs)
+        if self.recovery and result.get("repetition"):
+            # Suppressed boilerplate is a service decision, not a naturally decoded WAIT.
+            self.recovery.reset()
+        return result
+
+    def _rewrite_turn(self, result, marked):
+        # Packet punctuation may still edit a previous visible DIRECT when the
+        # last round was suppressed. Keep that audio's repaired WAIT in the prompt.
+        turn = next((t for t in reversed(self.history) if t.start == result["start_seconds"]), None)
+        keep_wait = turn is not None and turn.reply == WAIT and result["action"] == "DIRECT"
+        super()._rewrite_turn(result, marked)
+        if keep_wait:
+            turn.reply = WAIT
+
+    def _decode_live_audio(self, history, pcm, source_samples):
+        generated, parsed, history = super()._decode_live_audio(history, pcm, source_samples)
+        blocked, self._blocked_repeat = self._blocked_repeat, ()
+        if not self.protocol.prefix or parsed["action"] != "DIRECT":
+            return generated, parsed, history
+        words = phrase_key(parsed["text"].removeprefix(self.protocol.prefix))
+        if not words:
+            return generated, parsed, history
+        previous = []
+        end = self.heard_seconds
+        for turn in reversed(history[-2:]):
+            if turn.reply == WAIT or abs(turn.end - end) > 1e-8:
+                break
+            previous.append(phrase_key(turn.reply.removeprefix(self.protocol.prefix)))
+            end = turn.start
+        match = match_repetition(words, previous[::-1], blocked)
+        if match is None:
+            return generated, parsed, history
+
+        kind, phrase, count = match
+        for index in range(len(history) - count, len(history)):
+            history[index].reply = WAIT
+            history[index].omit_wait_in_prompt = False
+        info = {"kind": kind, "candidate": parsed["display_text"],
+                "rewritten_turns": list(range(self.turn_count - count + 1, self.turn_count + 1)),
+                "retry_text": "", "retry_seconds": 0.}
+        retry = None
+        if parsed.get("truncation", {}).get("status") == "recovered":
+            # A context-shortening retry has already used this turn's second decode.
+            info.update(status="suppressed", reason="retry_already_used")
+        else:
+            started = time.perf_counter()
+            try:
+                messages, audios = self._context(history, pcm)
+                retry = self.backend.generate_with_prefix(messages, audios, DIRECT)
+                raw = retry["text"] if isinstance(retry, dict) else retry
+                corrected = self._model_reply(raw, False)
+                info["retry_text"] = corrected["display_text"]
+                # The client sees plain text. A speaker token added during a forced
+                # retry cannot by itself make the already displayed words new.
+                retry_words = (phrase_key(corrected["text"].removeprefix(DIRECT).replace(SPK_CHANGE, " "))
+                               if corrected["action"] == "DIRECT" else ())
+                if retry_words and not repetitions(retry_words, phrase):
+                    info["status"] = "accepted"
+                    corrected["repetition"] = info
+                    return retry, corrected, history
+                info.update(status="suppressed", reason="still_repeated" if retry_words else "no_text")
+            except Exception as exc:
+                if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
+                    raise
+                info.update(status="error", reason=exception_message(exc))
+                gap = {"status": "gap", "reason": "repetition_retry_error",
+                       "error_type": type(exc).__name__, "error": info["reason"],
+                       "start_seconds": self.heard_seconds, "preserve_history": True}
+                self._blocked_repeat = phrase
+                return retry, {"action": None, "text": "", "display_text": "", "segments": [],
+                               "truncation": gap, "repetition": info}, history
+            finally:
+                info["retry_seconds"] = time.perf_counter() - started
+        self._blocked_repeat = phrase
+        waiting = self._model_reply(WAIT, False)
+        waiting["repetition"] = info
+        if "truncation" in parsed:
+            waiting["truncation"] = parsed["truncation"]
+            return generated, waiting, history
+        return retry, waiting, history
 
     def _history_for_audio(self, duration):
         history = super()._history_for_audio(duration)
@@ -74,7 +171,7 @@ class HTTPStreamSession(FourthStreamSession):
             # report the missing reply without discarding the rest of its HTTP packet.
             over_budget = isinstance(exc, ContextBudgetError)
             gap = {"status": "gap", "reason": "context_budget" if over_budget else "turn_decode_error",
-                   "error_type": type(exc).__name__, "error": str(exc)[:512],
+                   "error_type": type(exc).__name__, "error": exception_message(exc),
                    "start_seconds": (max(self.last_text_end, self._last_gap_end, self.verified_commit_seconds)
                                      if over_budget else self.heard_seconds)}
             if not over_budget:
@@ -197,12 +294,15 @@ class PacketRequest:
     archive: Optional[DebugArchive] = None
     packet_number: Optional[int] = None
     request_id: str = field(default_factory=lambda: uuid4().hex)
-    started: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=time.perf_counter)
     phase: str = "upload"
     final_request_id: Optional[str] = None
+    active_turn: Optional[tuple[int, float]] = None
+    error_type: Optional[str] = None
+    error_message: Optional[str] = None
 
     def elapsed_ms(self):
-        return round((time.monotonic() - self.started) * 1000, 1)
+        return round((time.perf_counter() - self.started) * 1000, 1)
 
     @property
     def detailed(self):
@@ -226,27 +326,39 @@ class PacketRequest:
         self.debug(event, peer=self.peer, **fields)
 
     def reject(self, code, detail, reason, **fields):
+        body = {"detail": detail, "reason": reason, "meeting_id": self.meeting_id,
+                "request_id": self.request_id, "accepted": False, **fields}
         self.log("request_rejected", level=logging.WARNING, status_code=code, reason=reason,
-                 duration_ms=self.elapsed_ms(), **fields)
-        self.debug("response", status_code=code, body={"detail": detail})
+                 detail=detail, duration_ms=self.elapsed_ms(), **fields)
+        self.debug("response", status_code=code, body=body)
         if self.archive is not None:
-            row = {"HTTP": code, "原因": REJECTIONS.get(reason, detail), "耗时_ms": self.elapsed_ms()}
-            if reason == "invalid_packet":
+            row = {"HTTP": code, "原因": REJECTIONS.get(reason, detail), "错误码": reason,
+                   "耗时_ms": self.elapsed_ms()}
+            if reason in ("invalid_packet", "request_setup_failed"):
                 row["详情"] = detail
             if "blocking_request_id" in fields:
                 row["占用请求号"] = fields["blocking_request_id"]
                 row["占用阶段"] = "接收上传" if fields["blocking_phase"] == "upload" else "转录中"
+                row["上一请求已耗时_ms"] = fields["blocking_elapsed_ms"]
+                if "blocking_turn" in fields:
+                    row["占用轮"] = fields["blocking_turn"]
+                    row["占用轮已耗时_ms"] = fields["blocking_turn_elapsed_ms"]
+            if "limit" in fields:
+                row["已占用"] = fields["used"]
+                row["上限"] = fields["limit"]
             if "last_request_id" in fields:
                 row["前次请求号"] = fields["last_request_id"]
             self.note("拒绝", **row)
-        raise HTTPException(code, detail, headers={"X-Request-ID": self.request_id})
+        raise PacketRejected(code, body, headers={"X-Request-ID": self.request_id})
 
     def log_processing_error(self, exc):
-        # Exception messages can contain model output. Keep the stack locations and type.
+        self.error_type = type(exc).__name__
+        self.error_message = exception_message(exc)
         stack = [f"{frame.filename}:{frame.lineno} in {frame.name}"
                  for frame in traceback.extract_tb(exc.__traceback__)]
-        self.log("processing_error", level=logging.ERROR, error_type=type(exc).__name__, stack=stack)
-        self.debug("exception", error_type=type(exc).__name__, error=str(exc), stack=stack)
+        self.log("processing_error", level=logging.ERROR, error_type=self.error_type,
+                 error=self.error_message, stack=stack)
+        self.debug("exception", error_type=self.error_type, error=self.error_message, stack=stack)
 
 
 @dataclass
@@ -301,7 +413,7 @@ class Meeting:
         pcm = self.session.current_turn_audio
         if pcm is None:  # EOS and failures before a valid audio input was prepared.
             return {}
-        fields = {"音频SHA256": audio_uuid(pcm).removeprefix("omnicommit-16k-")}
+        fields = {}
         self.consecutive_waits = self.consecutive_waits + 1 if model_wait else 0
         if model_wait:
             fields["连续WAIT轮数"] = self.consecutive_waits
@@ -332,12 +444,20 @@ class Meeting:
                         sample_rate=SAMPLE_RATE, final_chunk=final_chunk, end_of_audio=False)
             # Only this worker owns the session. The underlying batched engine is shared.
             session.backend = DebugBackend(backend, lambda event, **fields: trace.debug(event, turn=turn, **fields))
+        # Measure the received audio, before any model-only padding of a short tail.
+        power = np.mean(np.square(audio, dtype=np.float64))
+        levels = {"音量RMS_dBFS": round(10 * math.log10(power), 1)} if power > 0 else {"全零音频": True}
+        started = time.perf_counter()
         try:
-            result = session.step(audio, final_chunk=final_chunk)
+            with capture_decode_timings() as decodes:
+                result = session.step(audio, final_chunk=final_chunk)
         except Exception as exc:
             fields = self.record_turn_audio(trace, turn, model_wait=False)
             fields["新增音频_s"] = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
-            trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=str(exc), **fields)
+            if decodes:
+                fields["解码明细"] = decodes
+            trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=exception_message(exc),
+                       本轮耗时_ms=round((time.perf_counter() - started) * 1000, 1), **levels, **fields)
             trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc))
             raise
         finally:
@@ -346,9 +466,13 @@ class Meeting:
         change = window_change_fields(result)
         if change:
             trace.note("窗口裁剪", include_id=False, **change)
-        model_wait = (result["action"] == "WAIT" and "recovery" not in result
+        model_wait = (result["action"] == "WAIT" and "recovery" not in result and "repetition" not in result
                       and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
+        row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        row.update(levels)
+        if decodes:
+            row["解码明细"] = decodes
         row.update(self.record_turn_audio(trace, turn, model_wait=model_wait))
         if "音频文件" in row:
             row["模型正文"] = result["display_text"]
@@ -375,7 +499,11 @@ class Meeting:
                 stop = min(len(audio), offset + step_samples)
                 at_packet_end = stop == len(audio)
                 before = self.session.packet_text_state() if correct_period else None
-                result = self.step(trace, audio[offset:stop], final_chunk=ending and at_packet_end)
+                trace.active_turn = (self.session.turn_count + 1, time.monotonic())
+                try:
+                    result = self.step(trace, audio[offset:stop], final_chunk=ending and at_packet_end)
+                finally:
+                    trace.active_turn = None
                 turns.append(result)
                 if correct_period and result["action"] == "DIRECT":
                     last_direct = (result, before)
@@ -523,6 +651,24 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
 
     app = FastAPI(title="Fourth meeting ASR", lifespan=lifespan)
 
+    @app.exception_handler(PacketRejected)
+    async def rejected_packet(request, exc):
+        return JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        # The only typed request body is /end. Never log input values from validation errors.
+        key = request.path_params.get("meeting_id", "")
+        trace = PacketRequest(key, "end", request.client.host if request.client else None)
+        owner = reserved.get(key) or active.get(key) or terminal.get(key)
+        trace.archive = owner.archive if owner else None
+        errors = [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
+        body = {"reason": "invalid_end_signal", "detail": errors, "request_id": trace.request_id,
+                "meeting_id": key, "accepted": False}
+        trace.log("request_rejected", level=logging.WARNING, status_code=422, reason=body["reason"], detail=errors)
+        trace.note("拒绝", HTTP=422, 原因="结束请求格式无效", 错误码=body["reason"], 详情=errors)
+        return respond((422, body), trace.request_id)
+
     @app.get("/health")
     async def health():
         return {"ready": backend is not None and getattr(backend, "ready", True), "service": "fourth_http",
@@ -577,26 +723,41 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            trace.reject(409, f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
+            trace.reject(410 if body["status"] == "expired" else 409,
+                         f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
             blocking = reserved[key]
+            turn_info = {}
+            active_turn = blocking.active_turn
+            if active_turn is not None:
+                turn, start = active_turn
+                turn_info = {"blocking_turn": turn, "blocking_turn_elapsed_ms": round((time.monotonic() - start) * 1000, 1)}
             trace.reject(409, "A packet is still being processed for this meeting", "in_flight",
                          blocking_request_id=blocking.request_id, blocking_operation=blocking.operation,
-                         blocking_phase=blocking.phase, blocking_elapsed_ms=blocking.elapsed_ms())
+                         blocking_phase=blocking.phase, blocking_elapsed_ms=blocking.elapsed_ms(), **turn_info)
         if not meeting and len(active.keys() | reserved.keys()) - len(reclaimable()) >= max_meetings:
-            trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity")
+            trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity",
+                         used=len(active.keys() | reserved.keys()) - len(reclaimable()), limit=max_meetings)
         if len(reserved) >= max_in_flight:
-            trace.reject(429, "Inference capacity reached; packet not accepted", "inference_capacity")
+            trace.reject(429, "Inference capacity reached; packet not accepted", "inference_capacity",
+                         used=len(reserved), limit=max_in_flight)
         reserved[key] = trace
 
     async def dispatch(meeting, pcm, ending, trace, upload_ms, silence_ms):
+        submitted = time.perf_counter()
+        worker_wait_ms = None
+
+        def process_packet():
+            nonlocal worker_wait_ms
+            worker_wait_ms = round((time.perf_counter() - submitted) * 1000, 1)
+            return meeting.process(pcm, ending, trace, silence_ms)
+
         try:
             meeting.received_samples += len(pcm)
             try:
-                outcome = await asyncio.get_running_loop().run_in_executor(
-                    executor, meeting.process, pcm, ending, trace, silence_ms)
+                outcome = await asyncio.get_running_loop().run_in_executor(executor, process_packet)
             except Exception as exc:
                 trace.log_processing_error(exc)
                 outcome = (500, {"meeting_id": meeting.meeting_id, "status": "error", "action": None,
@@ -605,7 +766,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             if code >= 500:
                 meeting.resume_after_packet_error()
                 body.update(heard_seconds=meeting.session.heard_seconds, buffered_seconds=0.,
-                            resume_turn=meeting.session.turn_count + 1)
+                            resume_turn=meeting.session.turn_count + 1, accepted=True, request_id=trace.request_id,
+                            reason=("packet_processing_error" if getattr(backend, "ready", True)
+                                    else "model_unavailable_during_decode"),
+                            error_type=trace.error_type, error=trace.error_message or body["error"])
                 trace.note("会议继续", 下一轮=body["resume_turn"], 下包起点_s=body["heard_seconds"],
                            原因="当前包处理异常，已重置转录窗口")
             meeting.last = outcome
@@ -620,9 +784,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             trace.log("request_finished", level=logging.ERROR if code >= 500 else logging.INFO,
                       status_code=code, status=body["status"], action=body["action"],
                       audio_seconds=round(len(pcm) / SAMPLE_RATE, 6), turns=len(body["turns"]),
-                      src_chars=len(body["text"]), upload_ms=upload_ms, duration_ms=trace.elapsed_ms())
+                      src_chars=len(body["text"]), upload_ms=upload_ms, worker_wait_ms=worker_wait_ms,
+                      duration_ms=trace.elapsed_ms())
             if trace.archive is not None:
-                trace.note("返回", **response_fields(code, body),
+                trace.note("返回", **response_fields(code, body), 等待处理线程_ms=worker_wait_ms,
                            整包耗时_ms=trace.elapsed_ms())
             if trace.detailed:
                 trace.debug("response", status_code=code, body={"src": body["text"]} if code == 200 else body,
@@ -680,12 +845,14 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 upload_ms = 0.0
             else:
                 try:
+                    read_start = time.perf_counter()
                     media, body = await asyncio.wait_for(read_packet_body(request, sample_limit), upload_timeout_seconds)
-                    upload_ms = trace.elapsed_ms()
+                    upload_ms = round((time.perf_counter() - read_start) * 1000, 1)
                     if trace.detailed:
-                        trace.debug("request_body", content_type=media, body_bytes=len(body),
-                                    body_sha256=hashlib.sha256(body).hexdigest())
+                        trace.debug("request_body", content_type=media, body_bytes=len(body))
+                    decode_start = time.perf_counter()
                     pcm, silence_ms = decode_packet(media, body, sample_limit)
+                    decode_ms = round((time.perf_counter() - decode_start) * 1000, 1)
                     del body
                 except asyncio.TimeoutError:
                     trace.reject(408, "Upload timed out; packet not accepted", "upload_timeout")
@@ -696,7 +863,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                 if len(active) >= max_meetings:
                     candidates = reclaimable()
                     if not candidates:
-                        trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity")
+                        trace.reject(429, "Meeting capacity reached; packet not accepted", "meeting_capacity",
+                                     used=len(active), limit=max_meetings)
                     release_flushed(min(candidates, key=lambda item: item.touched), "meeting_capacity")
                 meeting = active[key] = Meeting(key, HTTPStreamSession(backend, options), time.monotonic(),
                                                 archive=trace.archive, save_wait_audio=save_wait_audio,
@@ -711,7 +879,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             if trace.archive is not None and not ending:
                 start = meeting.received_samples
                 trace.note("收包", 录音区间_s=[start / SAMPLE_RATE, (start + len(pcm)) / SAMPLE_RATE],
-                           上报静音_ms=silence_ms)
+                           上报静音_ms=silence_ms, 读取请求体_ms=upload_ms, 音频解析_ms=decode_ms)
                 trace.debug("packet_audio", start_sample=start, end_sample=start + len(pcm),
                             sample_rate=SAMPLE_RATE, silence_ms=silence_ms,
                             buffered_before_samples=0 if meeting.tail is None else len(meeting.tail))
@@ -726,7 +894,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
             raise
         except Exception as exc:
             trace.log_processing_error(exc)
-            trace.reject(500, "Internal Server Error", "request_setup_failed")
+            trace.reject(500, trace.error_message, "request_setup_failed", error_type=trace.error_type)
         finally:
             if job is None:
                 reserved.pop(key, None)
@@ -764,7 +932,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8,
                       **{media: {"schema": {"type": "string", "format": "binary"}}
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
               responses={200: {"description": "New transcript text for this packet, empty when nothing was emitted"},
-                         409: {"description": "Outstanding audio request, ended or expired meeting"},
+                         409: {"description": "Outstanding audio request or explicitly ended meeting"},
+                         410: {"description": "Meeting expired after inactivity"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
         return await post(meeting_id, request, False)

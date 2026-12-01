@@ -124,6 +124,20 @@ def turn_fields(result):
         action = "跳过收尾（缺口已记录）" if result.get("end_reason") == "gap_already_reported" else "解码缺口"
     row = {"轮": result["turn"], "动作": action,
            "本轮耗时_ms": round(result["generation_seconds"] * 1000, 1)}
+    repetition = result.get("repetition")
+    if repetition:
+        row["重复处理"] = {
+            "触发": {"across_turns": "连续三轮重复", "within_turn": "单轮内部重复",
+                   "continued_repeat": "继续重复已拦截正文"}.get(repetition["kind"], repetition["kind"]),
+            "拦截的原候选": repetition["candidate"],
+            "改为WAIT的历史轮": repetition["rewritten_turns"],
+            "重推正文": repetition.get("retry_text", ""),
+            "结果": {"accepted": "采用重推结果", "suppressed": "本轮按WAIT处理",
+                    "error": "重推失败"}.get(repetition["status"], repetition["status"]),
+            "重推耗时_ms": round(repetition["retry_seconds"] * 1000, 1),
+        }
+        if repetition.get("reason"):
+            row["重复处理"]["原因"] = repetition["reason"]
     recovery = result.get("recovery")
     if recovery and recovery.get("mode") == "inline":
         row["单路恢复"] = recovery["status"]
@@ -135,6 +149,12 @@ def turn_fields(result):
     gap = result.get("truncation", {})
     if "error_type" in gap:
         row["缺口原因"] = f"{gap['error_type']}: {gap['error']}"
+    elif gap.get("status") == "gap":
+        primary = gap.get("primary", {})
+        if "max_new_tokens" in primary:
+            row["缺口原因"] = f"首次解码达到生成上限 {primary['max_new_tokens']} token"
+        elif gap.get("reason"):
+            row["缺口原因"] = gap["reason"]
     if result["event"] == "audio":
         row["新增音频_s"] = [round(result["start_seconds"], 7), round(result["end_seconds"], 7)]
         if result.get("discarded_seconds", 0) > 0:

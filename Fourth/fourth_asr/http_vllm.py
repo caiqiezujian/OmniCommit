@@ -1,10 +1,46 @@
 """Submit synchronous Fourth meeting turns to one official vLLM AsyncLLM."""
 import asyncio
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import math
 import threading
+import time
 from uuid import uuid4
+
+
+_turn_decodes = ContextVar("fourth_http_turn_decodes", default=None)
+
+
+@contextmanager
+def capture_decode_timings():
+    """Collect only this meeting worker's calls, including forced/retried decodes."""
+    calls = []
+    token = _turn_decodes.set(calls)
+    try:
+        yield calls
+    finally:
+        _turn_decodes.reset(token)
+
+
+def _ms_since(start):
+    return round((time.perf_counter() - start) * 1000, 1)
+
+
+def _native_durations(metrics):
+    """vLLM V1 core monotonic timestamps, in the same order as its finished-request stats."""
+    fields = {}
+    for label, start_attr, end_attr in (
+            ("vLLM排队_ms", "queued_ts", "scheduled_ts"),
+            ("调度至首token_ms", "scheduled_ts", "first_token_ts"),
+            ("首至末token_ms", "first_token_ts", "last_token_ts")):
+        start = getattr(metrics, start_attr, 0.)
+        end = getattr(metrics, end_attr, 0.)
+        if (isinstance(start, (float, int)) and isinstance(end, (float, int))
+                and 0 < start <= end and math.isfinite(end)):
+            fields[label] = round((end - start) * 1000, 1)
+    return fields
 
 
 class HttpVLLMWorker:
@@ -65,16 +101,23 @@ class HttpVLLMWorker:
             finally:
                 backend.llm.shutdown()
 
-    async def _generate(self, messages, audios, prefix):
+    async def _generate(self, messages, audios, prefix, timing, submitted):
         backend = self._backend
         task = asyncio.current_task()
         self._tasks.add(task)
+        phase = "提示准备_ms"
+        started = time.perf_counter()
+        if timing is not None:
+            timing["主机投递等待_ms"] = round((started - submitted) * 1000, 1)
         try:
             if self._closed:
                 raise RuntimeError("Model worker is closed")
             prompt, decode = backend.prepare_decode(messages, audios, prefix)
             request_id = uuid4().hex
             final = None
+            if timing is not None:
+                timing[phase] = _ms_since(started)
+            phase, started = "引擎等待及生成_ms", time.perf_counter()
             async for output in backend.llm.generate(prompt, backend.sampling, request_id):
                 if output.finished:
                     if output.request_id != request_id:
@@ -82,6 +125,16 @@ class HttpVLLMWorker:
                     final = output
             if final is None:
                 raise RuntimeError(f"vLLM request {request_id} ended without a final reply")
+            if timing is not None:
+                timing[phase] = _ms_since(started)
+                timing.update(_native_durations(getattr(final, "metrics", None)))
+                if final.outputs:
+                    timing["生成token"] = len(final.outputs[0].token_ids)
+                if final.prompt_token_ids is not None:
+                    timing["输入token"] = len(final.prompt_token_ids)
+                if getattr(final, "num_cached_tokens", None) is not None:
+                    timing["命中缓存token"] = final.num_cached_tokens
+            phase, started = "输出解析_ms", time.perf_counter()
             return decode(final)
         except asyncio.CancelledError as exc:
             raise RuntimeError("AsyncLLM request was cancelled during shutdown") from exc
@@ -90,13 +143,21 @@ class HttpVLLMWorker:
                 self._request_stop()
             raise
         finally:
+            if timing is not None:
+                timing[phase] = _ms_since(started)
             self._tasks.discard(task)
 
     def _submit(self, messages, audios, prefix):
+        calls = _turn_decodes.get()
+        timing = None
         with self._lock:
             if self._closed or self._backend.llm.errored:
                 raise RuntimeError("Model worker is closed or unavailable")
-            future = asyncio.run_coroutine_threadsafe(self._generate(messages, audios, prefix), self._loop)
+            if calls is not None:
+                timing = {"方式": "预填DIRECT" if prefix else "普通", "在途解码数": self._in_flight + 1}
+                calls.append(timing)
+            coro = self._generate(messages, audios, prefix, timing, time.perf_counter())
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
             self._submitted += 1
             self._in_flight += 1
             self._peak = max(self._in_flight, self._peak)

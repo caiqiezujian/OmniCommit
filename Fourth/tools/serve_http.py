@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Serve incremental Fourth ASR to HTTP clients that identify meetings by ID."""
 import argparse
+from functools import partial
 import math
 from pathlib import Path
 import sys
@@ -99,7 +100,8 @@ def main(argv=None):
     def load_model():
         if args.backend == "vllm":
             from fourth_asr.runtime.vllm_backend import create_async_engine
-            return HttpVLLMWorker(lambda: build_backend(args, engine_factory=create_async_engine),
+            engine_factory = partial(create_async_engine, collect_request_metrics=args.debug_dir is not None)
+            return HttpVLLMWorker(lambda: build_backend(args, engine_factory=engine_factory),
                                   max_batch_size=args.max_batch_size, batch_wait_ms=args.batch_wait_ms)
         return BatchBackend(lambda: build_backend(args), max_batch_size=args.max_batch_size,
                             batch_wait_ms=args.batch_wait_ms)

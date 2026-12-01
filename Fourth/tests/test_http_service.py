@@ -210,7 +210,9 @@ def test_slow_inference_waits_on_same_post_and_keeps_its_capacity():
         try:
             assert gate.entered.wait(2)
             assert audio(client, "late").status_code == 409
-            assert audio(client, "other").status_code == 429
+            full = audio(client, "other")
+            assert full.status_code == 429
+            assert (full.json()["reason"], full.json()["used"], full.json()["limit"]) == ("inference_capacity", 1, 1)
             with pytest.raises(FutureTimeout):
                 request.result(timeout=1.0)  # Longer than the former 900 ms return-202 budget.
         finally:
@@ -265,6 +267,11 @@ def test_cancelled_http_waiter_does_not_discard_audio_or_lock_the_meeting(reques
                 assert rejected["blocking_elapsed_ms"] >= 0
                 original_id = rejected["blocking_request_id"]
                 assert original_id != conflict.headers["X-Request-ID"]
+                error = conflict.json()
+                assert error["reason"] == "in_flight" and error["accepted"] is False
+                assert error["request_id"] == conflict.headers["X-Request-ID"]
+                assert error["blocking_request_id"] == original_id and error["blocking_elapsed_ms"] >= 0
+                assert error["blocking_turn"] == 1 and error["blocking_turn_elapsed_ms"] >= 0
             finally:
                 release.set()
             # Once the first operation completes, a caller can keep sending directly.
@@ -289,6 +296,9 @@ def test_failed_packet_keeps_commits_and_next_packet_uses_same_meeting(request_r
         path = BASE + "ongoing"
         failed = audio(client, "ongoing", 3 * STEP)
         assert failed.status_code == 500
+        assert failed.json()["reason"] == "packet_processing_error" and failed.json()["accepted"] is True
+        assert failed.json()["request_id"] == failed.headers["X-Request-ID"]
+        assert (failed.json()["error_type"], failed.json()["error"]) == ("MemoryError", "host allocation failed")
         diagnostic = client.get(path + "/result").json()
         assert failed.json()["text"] == "one"
         assert diagnostic["text"] == "one" and len(diagnostic["turns"]) == 1
@@ -319,8 +329,11 @@ def test_request_log_failure_does_not_hold_meeting_reservation(monkeypatch):
 
 
 def test_unexpected_decode_exception_is_one_gap_inside_one_packet():
+    wrapped = RuntimeError()
+    wrapped.__cause__ = ArithmeticError("bad score")
+
     class Model:
-        replies = iter(["one", ArithmeticError("bad score"), " three", " four", WAIT])
+        replies = iter(["one", wrapped, " three", " four", WAIT])
 
         def generate(self, messages, audios):
             reply = next(self.replies)
@@ -333,6 +346,7 @@ def test_unexpected_decode_exception_is_one_gap_inside_one_packet():
         assert_src(response, "one three")
         assert response.headers["X-ASR-Gap-Count"] == "1"
         gap, = client.get(BASE + "ongoing/result").json()["gaps"]
+        assert gap["error_type"] == "RuntimeError" and "ArithmeticError: bad score" in gap["error"]
         assert (gap["start_seconds"], gap["end_seconds"]) == (.5, 1)
         assert_src(audio(client, "ongoing"), " four")
 
@@ -430,7 +444,8 @@ def test_idle_meeting_expiry_and_bounded_terminal_cache(request_records):
         time.sleep(.12)
         assert client.get(BASE+"inactive/result").status_code == 410
         conflict = client.post(BASE+"inactive/end")
-        assert conflict.status_code == 409
+        assert conflict.status_code == 410
+        assert conflict.json()["reason"] == "expired" and conflict.json()["accepted"] is False
         rejection, = request_records("request_rejected", response=conflict)
         assert (rejection["reason"], rejection["last_request_id"]) == ("expired", first.headers["X-Request-ID"])
         for i in range(3):

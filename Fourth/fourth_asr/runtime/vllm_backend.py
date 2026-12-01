@@ -21,11 +21,11 @@ from .streaming import ContextBudgetError, GenerationTruncated, WAIT
 AUDIO_PLACEHOLDER = "<|audio_start|><|audio_pad|><|audio_end|>"
 
 
-def create_async_engine(**options):
+def create_async_engine(*, collect_request_metrics=False, **options):
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    return AsyncLLM.from_engine_args(AsyncEngineArgs(disable_log_stats=True, **options))
+    return AsyncLLM.from_engine_args(AsyncEngineArgs(disable_log_stats=not collect_request_metrics, **options))
 
 
 class VLLMBackend(AssistantPrefixDecoder):

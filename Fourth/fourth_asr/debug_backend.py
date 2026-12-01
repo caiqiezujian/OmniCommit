@@ -16,6 +16,7 @@ class DebugBackend:
         self.backend = backend
         self.callback = callback
         self.primary_attempts = 0
+        self.forced_attempts = 0
 
     def __getattr__(self, name):
         return getattr(self.backend, name)
@@ -32,7 +33,9 @@ class DebugBackend:
         return self._call(messages, audios, kind, prefix="")
 
     def generate_with_prefix(self, messages, audios, prefix):
-        return self._call(messages, audios, "recovery", prefix)
+        kind = "repetition" if self.primary_attempts or self.forced_attempts else "recovery"
+        self.forced_attempts += 1
+        return self._call(messages, audios, kind, prefix)
 
     def _call(self, messages, audios, kind, prefix):
         ref = {"call_id": uuid4().hex, "kind": kind}
@@ -41,7 +44,7 @@ class DebugBackend:
         # Includes the time spent waiting for BatchBackend as well as model generation.
         started = time.perf_counter()
         try:
-            if kind == "recovery":
+            if prefix:
                 reply = self.backend.generate_with_prefix(messages, audios, prefix)
             else:
                 reply = self.backend.generate(messages, audios)

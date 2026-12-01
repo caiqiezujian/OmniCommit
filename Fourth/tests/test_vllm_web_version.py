@@ -1,5 +1,6 @@
 """Exercise Fourth's engine and exact-count cache version gates without loading CUDA."""
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,7 +24,8 @@ def test_engine_accepts_the_web_release_and_cuda_build(tmp_path, monkeypatch, ve
         VLLMBackend(tmp_path)
 
 
-def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, monkeypatch):
+@pytest.mark.parametrize("collect_metrics", [False, True])
+def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, monkeypatch, collect_metrics):
     sync_llm = Mock(side_effect=AssertionError("HTTP loaded the offline engine"))
     args_cls = Mock()
     native = Mock()
@@ -45,12 +47,14 @@ def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, mon
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     (tmp_path / "omnicommit_tokens.json").write_text('{"token_ids":{"<|WAIT|>":42}}', encoding="utf-8")
-    backend = VLLMBackend(tmp_path, engine_factory=create_async_engine, manifest_validator=lambda *a: {"<|WAIT|>"},
+    engine_factory = partial(create_async_engine, collect_request_metrics=collect_metrics)
+    backend = VLLMBackend(tmp_path, engine_factory=engine_factory, manifest_validator=lambda *a: {"<|WAIT|>"},
                           max_audio_turns=60, max_audio_seconds=1, max_batch_size=4)
     sync_llm.assert_not_called()
     native.from_engine_args.assert_called_once_with(args_cls.return_value)
     assert backend.llm is native.from_engine_args.return_value
     args = args_cls.call_args.kwargs
+    assert args["disable_log_stats"] is (not collect_metrics)
     assert args["max_num_seqs"] == 4 and args["enable_prefix_caching"]
     assert args["limit_mm_per_prompt"]["audio"] == {"count": 60, "length": 16000}
     assert sampling.call_args.kwargs["output_kind"] == 2
