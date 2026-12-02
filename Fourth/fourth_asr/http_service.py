@@ -28,7 +28,7 @@ from starlette.requests import ClientDisconnect
 from .debug_backend import DebugBackend
 from .http_debug import DebugArchive, LengthJournal, REJECTIONS, response_fields, turn_fields, window_change_fields
 from .http_logging import request_event
-from .http_output_guard import repeated_tail
+from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
 from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
@@ -66,7 +66,8 @@ class HTTPStreamSession(FourthStreamSession):
     # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
 
-    def __init__(self, backend, options, *, repetition_turns=DEFAULT_REPETITION_TURNS, repeat_early_stop_count=3):
+    def __init__(self, backend, options, *, repetition_turns=DEFAULT_REPETITION_TURNS,
+                 repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT):
         super().__init__(backend, options)
         self.repeated_turns = RepeatedTurns(repetition_turns)
         self.repeat_early_stop_count = repeat_early_stop_count
@@ -593,7 +594,7 @@ class Meeting:
 
 
 def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, repetition_turns=DEFAULT_REPETITION_TURNS,
-               repeat_early_stop_count=3,
+               repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
                idle_timeout_seconds=600, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
                save_wait_audio=False):

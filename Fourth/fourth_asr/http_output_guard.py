@@ -4,6 +4,7 @@ import unicodedata
 
 from .protocol import DIRECT, EOS, SPK_CHANGE, WAIT
 
+DEFAULT_REPEAT_EARLY_STOP_COUNT = 5
 
 # Bound work for callers that configure a large token budget. Phrases of up to
 # 64 written words (or Han/kana characters) include ordinary meeting sentences.

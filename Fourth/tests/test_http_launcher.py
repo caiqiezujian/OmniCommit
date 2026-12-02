@@ -15,7 +15,7 @@ import pytest
 
 
 @pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats", [
-    ("speaker", [], (64, 4352), 64, 3),
+    ("speaker", [], (64, 4352), 64, 5),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4",
                   "--save-wait-audio", "--recovery-wait-turns", "3",
@@ -131,7 +131,7 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert args[args.index("--repetition-turns") + 1] == "3"
     assert args[args.index("--max-new-tokens") + 1] == "64"
     assert args[args.index("--forced-max-new-tokens") + 1] == "64"
-    assert args[args.index("--repeat-early-stop-count") + 1] == "3"
+    assert args[args.index("--repeat-early-stop-count") + 1] == "5"
     assert args[args.index("--debug-dir") + 1] == "logs/http-debug"
     assert args[args.index("--event-log-mode") + 1] == "readable"
     assert "--save-wait-audio" not in args
@@ -147,7 +147,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"REPETITION_TURNS=3", b"REPETITION_TURNS=4")
     config = config.replace(b"\nMAX_NEW_TOKENS=64", b"\nMAX_NEW_TOKENS=100")
     config = config.replace(b"FORCED_MAX_NEW_TOKENS=64", b"FORCED_MAX_NEW_TOKENS=40")
-    config = config.replace(b"HTTP_REPEAT_EARLY_STOP_COUNT=3", b"HTTP_REPEAT_EARLY_STOP_COUNT=0")
+    config = config.replace(b"HTTP_REPEAT_EARLY_STOP_COUNT=5", b"HTTP_REPEAT_EARLY_STOP_COUNT=0")
     (recipe / "http_config.sh").write_bytes(config)
     _, _, args = json.loads(run("--foreground"))
     assert args[args.index("--event-log-mode") + 1] == "detailed"

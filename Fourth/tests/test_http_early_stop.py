@@ -22,8 +22,8 @@ CONTINUATION = "对，现在好了吗？"
 
 def stopped(max_new_tokens):
     return {"text": WAIT, "early_stop": {
-        "unit": "对，", "repeats": 3, "threshold": 3, "generated_tokens": 6,
-        "max_new_tokens": max_new_tokens, "candidate_text": "对，" * 3, "engine_finish_reason": None,
+        "unit": "对，", "repeats": 5, "threshold": 5, "generated_tokens": 10,
+        "max_new_tokens": max_new_tokens, "candidate_text": "对，" * 5, "engine_finish_reason": None,
     }}
 
 
@@ -78,16 +78,16 @@ def test_stopped_primary_keeps_audio_and_does_not_count_as_a_model_wait(tmp_path
     stopped_turn, continuation, normal_wait = journal_turns(tmp_path)
     assert stopped_turn["动作"] == "WAIT"
     logged = stopped_turn["本轮输出拦截"]
-    assert "对，对，对，" in logged["修改前"] and logged["修改后"] == WAIT
+    assert logged["修改前"] == "对，" * 5 and logged["修改后"] == WAIT
     assert logged["本轮提交正文"] == "" and logged["生成中提前停止"]
-    assert (logged["连续次数"], logged["触发阈值"], logged["已生成token"], logged["上限token"]) == (3, 3, 6, 128)
+    assert (logged["连续次数"], logged["触发阈值"], logged["已生成token"], logged["上限token"]) == (5, 5, 10, 128)
     assert "本轮输出拦截" not in continuation
     assert normal_wait["连续WAIT轮数"] == 1 and "本轮输出拦截" not in normal_wait
 
 
 @pytest.mark.parametrize("candidate,reason", [
     (stopped(64), "generation_loop"),
-    (DIRECT + "我们说对的把，对的把，对的把", "generation_loop"),
+    (DIRECT + "我们说" + "，".join(["对的把"] * 5), "generation_loop"),
     (DIRECT + "Thank you.", "exact_thank_you"),
 ])
 def test_five_wait_recovery_suppression_restores_unmodified_history(tmp_path, candidate, reason):
@@ -116,24 +116,27 @@ def test_five_wait_recovery_suppression_restores_unmodified_history(tmp_path, ca
 
 def test_guard_inside_cross_turn_retry_never_leaks_or_decodes_a_third_time(tmp_path):
     old = DIRECT + "我知道"
-    model = ScriptedBackend([old, old, old, DIRECT + "接下来"], [stopped(64)])
+    four_copies = "，".join(["我知道"] * 4)
+    model = ScriptedBackend([old, DIRECT + four_copies, old, DIRECT + "接下来"], [stopped(64)])
     with TestClient(create_app(lambda: model, FourthStreamOptions(), debug_dir=tmp_path)) as client:
-        assert send(client, 1, 2) == {"src": "我知道我知道"}
+        assert send(client, 1) == {"src": "我知道"}
+        assert send(client, 2) == {"src": four_copies}
         assert send(client, 3) == {"src": ""}
         assert send(client, 4) == {"src": "接下来"}
     assert len(model.calls) == 5
     assert model.calls[-2] == (DIRECT, [3], [])
-    assert model.calls[-1] == ("", [1, 2, 3, 4], [old, old, WAIT])
+    assert model.calls[-1] == ("", [1, 2, 3, 4], [old, DIRECT + four_copies, WAIT])
     third = journal_turns(tmp_path)[2]
     assert third["动作"] == "WAIT" and "本轮输出拦截" in third
+    assert third["重复处理"]["阈值_正文轮数"] == 3
     assert third["重复处理"]["本轮提交正文"] == ""
 
 
 @pytest.mark.parametrize("candidate,reason", [
-    ("我说过对的把，对的把，对的把", "generation_loop"),
-    ("我说过对的把对的把对的把", "generation_loop"),
-    ("我先可能先先先", "generation_loop"),
-    ("a different preamble. We agree. We agree. We agree.", "generation_loop"),
+    ("我说过" + "，".join(["对的把"] * 5), "generation_loop"),
+    ("我说过" + "对的把" * 5, "generation_loop"),
+    ("我先可能" + "先" * 5, "generation_loop"),
+    ("a different preamble." + " We agree." * 5, "generation_loop"),
     ("  Thank you.  ", "exact_thank_you"),
     (SPK_CHANGE + "Thank you.", "exact_thank_you"),
 ])
@@ -172,7 +175,7 @@ def test_completed_nonmatching_text_passes_unchanged(text):
 def test_guard_in_short_context_retry_restores_the_complete_live_history():
     first, second, third = (DIRECT + value for value in ("第一项", "第二项", "稍后安排"))
     length = GenerationTruncated("vLLM", 128, 330, 128, 4352)
-    model = ScriptedBackend([first, second, length, DIRECT + "好的，好的，好的。", third])
+    model = ScriptedBackend([first, second, length, DIRECT + "，".join(["好的"] * 5) + "。", third])
     with TestClient(create_app(lambda: model, FourthStreamOptions())) as client:
         assert send(client, 1, 2) == {"src": "第一项第二项"}
         assert send(client, 3) == {"src": ""}

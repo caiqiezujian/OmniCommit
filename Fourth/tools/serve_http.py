@@ -9,6 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fourth_asr.http_logging import DEFAULT_REQUEST_LOG, open_request_log
+from fourth_asr.http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT
 from fourth_asr.runtime.stream_cli import add_runtime_arguments, runtime_options
 from fourth_asr.http_repetition import DEFAULT_REPETITION_TURNS
 from fourth_asr.service_backend import build_backend, detect_model_protocol
@@ -45,7 +46,7 @@ def main(argv=None):
                         help="Retry after this many nonempty turns repeat one phrase (minimum 2; WAITs do not count)")
     parser.add_argument("--forced-max-new-tokens", type=int, default=64,
                         help="vLLM token budget per forced DIRECT, capped by --max-new-tokens (default: %(default)s)")
-    parser.add_argument("--repeat-early-stop-count", type=int, default=3,
+    parser.add_argument("--repeat-early-stop-count", type=int, default=DEFAULT_REPEAT_EARLY_STOP_COUNT,
                         help="Suppress a repeating tail after this many copies; vLLM also stops during generation "
                              "(0 off; default: %(default)s)")
     parser.add_argument("--batch-size", dest="max_batch_size", type=int, default=4,

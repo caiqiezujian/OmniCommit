@@ -10,7 +10,7 @@ import threading
 import time
 from uuid import uuid4
 
-from .http_output_guard import repeated_tail
+from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
 from .protocol import WAIT
 from .runtime.streaming import GenerationTruncated
 
@@ -54,7 +54,7 @@ class HttpVLLMWorker:
     scheduling_mode = "async_llm"
 
     def __init__(self, backend_factory, *, max_batch_size=4, batch_wait_ms=2.0,
-                 forced_max_new_tokens=64, repeat_early_stop_count=3):
+                 forced_max_new_tokens=64, repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT):
         if type(max_batch_size) is not int or max_batch_size < 1:
             raise ValueError("max_batch_size must be a positive integer")
         if not math.isfinite(batch_wait_ms) or batch_wait_ms < 0:
@@ -195,7 +195,7 @@ class HttpVLLMWorker:
             try:
                 result = decode(final)
             except GenerationTruncated as exc:
-                # A busy consumer may first observe the triplet at the final frame.
+                # A busy consumer may first observe the repeated tail at the final frame.
                 early = self._loop_result(final, exc.candidate_text, budget, prefix)
                 if early is None:
                     raise

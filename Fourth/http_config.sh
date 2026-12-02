@@ -13,7 +13,7 @@ REPETITION_TURNS=3
 MAX_NEW_TOKENS=64
 FORCED_MAX_NEW_TOKENS=64
 # Stop one vLLM generation when its tail repeats a short phrase this many times. Set to 0 to disable.
-HTTP_REPEAT_EARLY_STOP_COUNT=3
+HTTP_REPEAT_EARLY_STOP_COUNT=5
 
 # Both modes write a short events.jsonl journal for each meeting session.
 # On a vLLM length limit, the journal records the discarded candidate before retry.
