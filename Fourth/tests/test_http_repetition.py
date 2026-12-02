@@ -49,10 +49,7 @@ def prompt(*replies):
 
 def client_for(model, *, repetition_turns=None, **options):
     kwargs = {"repetition_turns": repetition_turns} if repetition_turns is not None else {}
-    # These fixtures deliberately return whole-turn triples to exercise the separate
-    # cross-turn retry. Single-decode interception is covered in test_http_early_stop.
-    return TestClient(create_app(lambda: model, FourthStreamOptions(**options),
-                                 repeat_early_stop_count=0, **kwargs))
+    return TestClient(create_app(lambda: model, FourthStreamOptions(**options), **kwargs))
 
 
 def packet(client, *audio_ids, meeting=MEETING):
@@ -71,17 +68,25 @@ TRIPLE = DIRECT + "我知道，我知道，我知道。"
 
 
 @pytest.mark.parametrize("protocol", ["explicit", "speaker"])
+@pytest.mark.parametrize("retry, committed, status", [
+    (NOVEL, NOVEL, "accepted"),
+    (KNOWN, WAIT, "suppressed"),
+])
 @pytest.mark.parametrize("turns, matches, kept", [
+    ([KNOWN, KNOWN, KNOWN], [1, 2, 3], [3]),
+    ([KNOWN, WAIT, KNOWN, WAIT, WAIT, KNOWN], [1, 3, 6], [4, 5, 6]),
+    ([KNOWN, DOUBLE, WAIT, KNOWN], [1, 2, 4], [3, 4]),
     ([KNOWN, WAIT, WAIT, WAIT, KNOWN, WAIT, KNOWN], [1, 5, 7], [6, 7]),
     ([KNOWN, DOUBLE, TRIPLE], [1, 2, 3], [3]),
     ([KNOWN, DOUBLE, WAIT, TRIPLE], [1, 2, 4], [3, 4]),
 ])
-def test_repeat_counts_spoken_turns_and_commits_only_the_fresh_suffix(protocol, turns, matches, kept):
-    model = RecordingBackend([*turns, WAIT], [NOVEL])
+def test_repeat_counts_spoken_turns_and_commits_only_the_fresh_suffix(protocol, retry, committed, status,
+                                                                    turns, matches, kept):
+    model = RecordingBackend([*turns, WAIT], [retry])
     with client_for(model, protocol=protocol) as client:
         for i, raw in enumerate(turns[:-1], 1):
             assert packet(client, i) == ("" if raw == WAIT else raw.removeprefix(DIRECT))
-        assert packet(client, len(turns)) == "明天再说"
+        assert packet(client, len(turns)) == ("" if committed == WAIT else committed.removeprefix(DIRECT))
         info = last_turn(client)["repetition"]
         assert info["threshold"] == 3
         assert [item["turn"] for item in info["matched_turns"]] == matches
@@ -89,13 +94,13 @@ def test_repeat_counts_spoken_turns_and_commits_only_the_fresh_suffix(protocol, 
         assert info["current_turn"] == kept[-1]
         assert info["history_start_turn"] == kept[0]
         assert info["candidate"] == turns[-1].removeprefix(DIRECT)
-        assert info["retry_text"] == "明天再说" and info["status"] == "accepted"
+        assert info["retry_text"] == retry.removeprefix(DIRECT) and info["status"] == status
         assert packet(client, len(turns) + 1) == ""
     waiting = [WAIT] * (len(kept) - 1)
     assert [prefix for prefix, _, _ in model.calls].count(DIRECT) == 1
     assert model.calls[-2:] == [
         (DIRECT, tuple(kept), prompt(*waiting)),
-        ("", (*kept, len(turns) + 1), prompt(*waiting, NOVEL)),
+        ("", (*kept, len(turns) + 1), prompt(*waiting, committed)),
     ]
 
 
@@ -124,14 +129,17 @@ def test_blocked_echo_survives_another_wait_and_new_transcript_starts_a_new_stre
     assert sum(prefix == DIRECT for prefix, _, _ in model.calls) == 2
 
 
-def test_new_words_and_explicit_speaker_change_break_the_chain():
-    novel = DIRECT + "我知道，我知道，但是时间变了。"
-    speaker = DIRECT + SPK_CHANGE + "我知道"
-    model = RecordingBackend([KNOWN, DOUBLE, novel, KNOWN, DOUBLE, speaker, WAIT, KNOWN])
+def test_new_words_in_a_speaker_change_turn_restart_the_count():
+    novel = DIRECT + "我知道，我知道，" + SPK_CHANGE + "但是时间变了。"
+    retry = DIRECT + SPK_CHANGE + "明天再说"
+    model = RecordingBackend([KNOWN, DOUBLE, novel, KNOWN, DOUBLE, KNOWN, WAIT], [retry])
     with client_for(model) as client:
         assert packet(client, 1, 2, 3) == "我知道我知道，我知道。我知道，我知道，但是时间变了。"
-        assert packet(client, 4, 5, 6, 7, 8) == "我知道我知道，我知道。我知道我知道"
-    assert all(not prefix for prefix, _, _ in model.calls)
+        assert packet(client, 4, 5, 6) == "我知道我知道，我知道。明天再说"
+        assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [4, 5, 6]
+        assert packet(client, 7) == ""
+    assert [call for call in model.calls if call[0]] == [(DIRECT, (6,), prompt())]
+    assert model.calls[-1] == ("", (6, 7), prompt(retry))
 
 
 def test_punctuation_only_direct_is_returned_without_counting_or_breaking_matches():
@@ -144,16 +152,22 @@ def test_punctuation_only_direct_is_returned_without_counting_or_breaking_matche
     assert model.calls[-1] == (DIRECT, (4, 5), prompt(WAIT))
 
 
-def test_leading_speaker_change_starts_new_streak_midturn_speaker_change_clears_it():
-    leading = DIRECT + SPK_CHANGE + "我知道"
-    midturn = DIRECT + "我知道" + SPK_CHANGE + "我知道"
-    model = RecordingBackend([KNOWN, KNOWN, midturn, KNOWN, KNOWN, leading, KNOWN, KNOWN], [NOVEL])
+@pytest.mark.parametrize("text,midturn", [
+    ("我知道", "我" + SPK_CHANGE + "知道"),
+    ("Budget", "Bud" + SPK_CHANGE + "get"),
+])
+def test_leading_or_midturn_speaker_marker_preserves_visible_phrase_key_on_primary_and_retry(text, midturn):
+    model = RecordingBackend([DIRECT + text, DIRECT + SPK_CHANGE + text, DIRECT + midturn, WAIT],
+                             [DIRECT + midturn])
     with client_for(model, protocol="speaker") as client:
-        assert [packet(client, i) for i in range(1, 9)] == [
-            "我知道", "我知道", "我知道我知道", "我知道", "我知道", "我知道", "我知道", "明天再说",
+        assert [packet(client, i) for i in range(1, 4)] == [text, text, ""]
+        info = last_turn(client)["repetition"]
+        assert info["matched_turns"] == [
+            {"turn": 1, "text": text}, {"turn": 2, "text": text}, {"turn": 3, "text": text},
         ]
-        assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [6, 7, 8]
-    assert [call for call in model.calls if call[0]] == [(DIRECT, (8,), prompt())]
+        assert info["status"] == "suppressed" and info["reason"] == "still_repeated"
+        assert packet(client, 4) == ""
+    assert model.calls[-2:] == [(DIRECT, (3,), prompt()), ("", (3, 4), prompt(WAIT))]
 
 
 def test_unpunctuated_echo_counts_once_and_an_intervening_word_restarts_count():

@@ -305,6 +305,7 @@ def test_http_length_event_precedes_blocked_retry_and_keeps_candidate_out_of_tra
             assert capped["第几次推理"] == 1
             assert capped["当前音频_s"] == [2, 3] and capped["历史范围_s"] == [0, 2]
             assert capped["未提交的完整候选"] == text and capped["生成token"] == 256
+            assert capped["说话人切换"] == {"未提交候选中的标记数": 1}
             assert capped["耗时_ms"] >= 0
             assert capped["最近历史输出"][-1] == {"轮": 2, "文本": DIRECT + "new meeting"}
             assert capped["历史匹配"]["轮"] == 2 and capped["历史匹配"]["次数"] == 24

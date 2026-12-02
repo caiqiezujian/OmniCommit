@@ -11,7 +11,7 @@ import threading
 import soundfile as sf
 
 from .http_logging import request_event
-from .protocol import DIRECT, WAIT
+from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .runtime.streaming import GenerationTruncated, SAMPLE_RATE
 
 
@@ -63,6 +63,8 @@ class LengthJournal:
         if last_spoken is not None and last_spoken not in replies[-3:]:
             fields["上次有正文的历史轮"] = last_spoken
         if text is not None:
+            if SPK_CHANGE in text:
+                fields["说话人切换"] = {"未提交候选中的标记数": text.count(SPK_CHANGE)}
             runs = re.finditer(r"(.{1,48}?)\1{2,}", text, flags=re.DOTALL)
             run = max(runs, key=lambda m: m.end() - m.start(), default=None)
             if run is not None:

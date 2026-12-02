@@ -127,8 +127,7 @@ class HTTPStreamSession(FourthStreamSession):
         if not self.protocol.prefix or parsed["action"] != "DIRECT":
             return generated, parsed, history
         number = self.turn_count + 1
-        marked = parsed["text"].removeprefix(self.protocol.prefix)
-        kind = self.repeated_turns.observe(marked, number, parsed["display_text"])
+        kind = self.repeated_turns.observe(number, parsed["display_text"])
         if kind is None:
             return generated, parsed, history
 
@@ -180,14 +179,13 @@ class HTTPStreamSession(FourthStreamSession):
                 info["retry_text"] = corrected["display_text"]
                 # The client sees plain text. A speaker token added during a forced
                 # retry cannot by itself make the already displayed words new.
-                marked = corrected["text"].removeprefix(DIRECT)
-                retry_phrase = phrase_key(marked) if corrected["action"] == "DIRECT" else ()
+                retry_phrase = phrase_key(corrected["display_text"]) if corrected["action"] == "DIRECT" else ()
                 if "thank_you_confirmed_after" in corrected:
                     self.repeated_turns.reset()
                 if retry_phrase and retry_phrase != self.repeated_turns.phrase:
                     info["status"] = "accepted"
                     corrected["repetition"] = info
-                    self.repeated_turns.observe(marked, info["current_turn"], corrected["display_text"])
+                    self.repeated_turns.observe(info["current_turn"], corrected["display_text"])
                     return retry, corrected, history
                 info.update(status="suppressed", reason="still_repeated" if retry_phrase else "no_text")
             except Exception as exc:
@@ -505,7 +503,8 @@ class Meeting:
         interval = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
         journal = LengthJournal(trace, session, turn, interval)
         detail = (lambda event, **fields: trace.debug(event, turn=turn, **fields)) if trace.detailed else None
-        session.backend = DebugBackend(backend, detail, length_observer=journal)
+        observer = DebugBackend(backend, detail, length_observer=journal)
+        session.backend = observer
         started = time.perf_counter()
         try:
             with capture_decode_timings(enabled=trace.detailed) as decodes:
@@ -513,6 +512,8 @@ class Meeting:
         except Exception as exc:
             fields = self.record_turn_audio(trace, turn, model_wait=False)
             fields["新增音频_s"] = interval
+            if observer.marked_candidates:
+                fields["说话人切换"] = dict(observer.marked_candidates, 最终提交="")
             trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=exception_message(exc),
                        本轮耗时_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
             trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc), decodes=decodes)
@@ -526,6 +527,9 @@ class Meeting:
                       and "output_guard" not in result
                       and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
+        if observer.marked_candidates:
+            committed = result["text"].removeprefix(DIRECT) if result["action"] == "DIRECT" else ""
+            row["说话人切换"] = dict(observer.marked_candidates, 最终提交=committed)
         row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
         if journal.retry is not None:
             row["重试"] = dict(journal.retry, 动作=row["动作"])

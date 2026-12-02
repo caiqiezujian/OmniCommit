@@ -30,7 +30,9 @@ def make_app(root, replies):
     return create_app(lambda: ReplayBackend(replies), options, debug_dir=root, event_log_mode="detailed")
 
 
-@pytest.mark.parametrize("forced, status", [(DIRECT + "nine", "accepted"), (DIRECT, "rejected")])
+@pytest.mark.parametrize("forced, status", [
+    (DIRECT + "nine", "accepted"), (DIRECT + SPK_CHANGE + "nine", "accepted"), (DIRECT, "rejected"),
+])
 def test_inline_recovery_journal_and_next_http_prompt(tmp_path, forced, status):
     replies = [DIRECT + word for word in ("one", "two", "three")] + [WAIT] * 5 + [forced, DIRECT + "ten"]
     options = FourthStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True)
@@ -44,6 +46,8 @@ def test_inline_recovery_journal_and_next_http_prompt(tmp_path, forced, status):
     assert [r["动作"] for r in rows[3:8]] == ["WAIT"] * 5
     assert [r["轮"] for r in rows if "单路恢复" in r] == [9]
     assert rows[8]["触发阈值_WAIT轮"] == 5
+    if SPK_CHANGE in forced:
+        assert rows[8]["说话人切换"] == {"连续WAIT恢复": SPK_CHANGE + "nine", "最终提交": SPK_CHANGE + "nine"}
     assert (rows[8]["单路恢复"], rows[8]["恢复音频轮次"], rows[8]["待提交音频_s"]) == (
         status, [4, 9], [3., 9.])
     calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]
@@ -102,6 +106,34 @@ def test_repetition_journal_explains_trigger_replay_and_packet_result(tmp_path, 
     assert [m["content"] for m in replay["messages"] if m["role"] == "assistant"] == [WAIT]
     repaired = DIRECT + committed if committed else WAIT
     assert [m["content"] for m in following["messages"] if m["role"] == "assistant"] == [WAIT, repaired]
+
+
+@pytest.mark.parametrize("retry, committed", [
+    (SPK_CHANGE + "新话", SPK_CHANGE + "新话"),
+    (SPK_CHANGE + "我知道", ""),
+    ("稍等", "稍等"),
+])
+def test_readable_speaker_markers_preserve_positions_across_repetition_retry(tmp_path, retry, committed):
+    first = SPK_CHANGE + "我知道"
+    third = "我" + SPK_CHANGE + "知道"
+    replies = [DIRECT + body for body in (first, "我知道", third, retry, "再见")]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=.5)
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="readable")
+    with TestClient(app) as client:
+        packet = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
+        assert packet.status_code == 200
+        assert packet.json() == {"src": "我知道我知道" + committed.replace(SPK_CHANGE, "") + "再见"}
+
+    rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
+    assert [r["轮"] for r in rows] == [1, 2, 3, 4]
+    assert rows[0]["说话人切换"] == {"首次候选": first, "最终提交": first}
+    assert "说话人切换" not in rows[1] and "说话人切换" not in rows[3]
+    expected = {"首次候选": third, "最终提交": committed}
+    if SPK_CHANGE in retry:
+        expected["跨轮重复重推"] = retry
+    assert rows[2]["说话人切换"] == expected
+    assert rows[2]["动作"] == ("DIRECT" if committed else "WAIT")
+    assert not list(tmp_path.rglob("trace.jsonl"))
 
 
 def post_samples(client, samples, **metadata):
@@ -228,14 +260,16 @@ def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_pat
             return reply
 
     # The fourth turn reaches the limit and then retries with an even shorter window.
-    replies = [DIRECT + "A", DIRECT + "B", WAIT, None, DIRECT + "C", None, None] + [WAIT] * 5
-    options = FourthStreamOptions(protocol="explicit", chunk_seconds=1, window_seconds=3, discard_seconds=1)
+    replies = [DIRECT + "A", DIRECT + "B", WAIT, None, DIRECT + SPK_CHANGE + "C", None, None] + [WAIT] * 5
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=1, window_seconds=3, discard_seconds=1)
     api = create_app(lambda: LengthLimited(replies), options, debug_dir=tmp_path)
     with TestClient(api) as client:
         for _ in range(9):
             assert post_samples(client, np.zeros(16000, dtype="f4")).status_code == 200
         assert client.post(URL + "/end").status_code == 200
     rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    retry, = [r for r in rows if r["事件"] == "逐轮" and r["轮"] == 4]
+    assert retry["说话人切换"] == {"缩短历史重推": SPK_CHANGE + "C", "最终提交": SPK_CHANGE + "C"}
     changes = []
     for i, row in enumerate(rows):
         if row["事件"] == "窗口裁剪":

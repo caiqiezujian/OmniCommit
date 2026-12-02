@@ -3,10 +3,17 @@ import logging
 import time
 from uuid import uuid4
 
+from .protocol import DIRECT, SPK_CHANGE
 from .runtime.streaming import GenerationTruncated
 
 
 logger = logging.getLogger(__name__)
+CANDIDATE_LABELS = {
+    "primary": "首次候选",
+    "retry": "缩短历史重推",
+    "repetition": "跨轮重复重推",
+    "recovery": "连续WAIT恢复",
+}
 
 
 class DebugBackend:
@@ -19,6 +26,11 @@ class DebugBackend:
         self.saw_length = False
         self.primary_attempts = 0
         self.forced_attempts = 0
+        self.marked_candidates = {}
+
+    def _capture_speaker_markers(self, kind, raw):
+        if isinstance(raw, str) and SPK_CHANGE in raw:
+            self.marked_candidates[CANDIDATE_LABELS[kind]] = raw.removeprefix(DIRECT)
 
     def __getattr__(self, name):
         return getattr(self.backend, name)
@@ -67,23 +79,21 @@ class DebugBackend:
                                          prefix, failure, round((time.perf_counter() - started) * 1000, 1))
                 except Exception:
                     logger.exception("Failed to journal a length-limited decode")
-        if not self.callback:
-            return reply
         # Capture the returned text before protocol parsing, including invalid tags,
         # leading spaces, and the supplied prefix for a forced decode.
-        metadata = {}
-        if isinstance(reply, dict):
-            raw = reply.get("text")
-            metadata = {key: reply[key] for key in ("prompt_tokens", "num_cached_tokens", "generated_tokens",
-                                                    "finish_reason") if key in reply}
-            if reply.get("early_stop"):
-                early = reply["early_stop"]
-                raw = early["candidate_text"]
-                if prefix and not raw.startswith(prefix):
-                    raw = prefix + raw
+        raw = reply.get("text") if isinstance(reply, dict) else reply
+        early = reply.get("early_stop") if isinstance(reply, dict) else None
+        if early:
+            raw = early["candidate_text"]
+            if prefix and not raw.startswith(prefix):
+                raw = prefix + raw
+        self._capture_speaker_markers(kind, raw)
+        if self.callback:
+            metadata = ({key: reply[key] for key in ("prompt_tokens", "num_cached_tokens", "generated_tokens",
+                                                     "finish_reason") if key in reply}
+                        if isinstance(reply, dict) else {})
+            if early:
                 metadata.update(finish_reason="repeat_early_stop", generated_tokens=early["generated_tokens"])
-        else:
-            raw = reply
-        self._record("model_reply", **ref, raw_text=raw, elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
-                     **metadata)
+            self._record("model_reply", **ref, raw_text=raw,
+                         elapsed_ms=round((time.perf_counter() - started) * 1000, 3), **metadata)
         return reply
