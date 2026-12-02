@@ -122,7 +122,11 @@ def test_readable_speaker_markers_preserve_positions_across_repetition_retry(tmp
     with TestClient(app) as client:
         packet = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
         assert packet.status_code == 200
-        assert packet.json() == {"src": "我知道我知道" + committed.replace(SPK_CHANGE, "") + "再见"}
+        if SPK_CHANGE in committed:
+            assert packet.json() == {"src": "我知道我知道"}
+            assert client.post(URL + "/end").json() == {"src": "新话再见"}
+        else:
+            assert packet.json() == {"src": "我知道我知道" + committed + "再见"}
 
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["轮"] for r in rows] == [1, 2, 3, 4]
@@ -229,9 +233,9 @@ def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     with TestClient(app) as client:
         packet = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
-        assert packet.status_code == 200 and packet.json() == {"src": "甲说。乙说。"}
+        assert packet.status_code == 200 and packet.json() == {"src": "甲说。"}
         followup = post_samples(client, np.zeros(STEP, dtype="f4"))
-        assert followup.status_code == 200 and followup.json() == {"src": "继续。"}
+        assert followup.status_code == 200 and followup.json() == {"src": "乙说。继续。"}
         assert client.post(URL + "/end").status_code == 200
     trace = read_archive(tmp_path)
     call, = for_request(trace, followup, "model_call")

@@ -1,0 +1,189 @@
+"""Exercise speaker-boundary delivery through the public meeting endpoints."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fourth_asr.http_service import create_app
+from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
+from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
+from fourth_asr.service_session import FourthStreamOptions
+
+
+STEP = 8000
+BASE = "/v1/meetings/"
+
+
+def client_for(replies, debug_dir=None, backend_class=ReplayBackend):
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
+    return TestClient(create_app(lambda: backend_class(replies), options,
+                                 debug_dir=debug_dir, event_log_mode="detailed"))
+
+
+def packet(client, key, samples=STEP):
+    return client.post(BASE + key + "/chunks", content=bytes(2 * samples),
+                       headers={"Content-Type": "audio/pcm"})
+
+
+def assert_src(response, expected):
+    assert response.status_code == 200, response.text
+    assert response.json() == {"src": expected}
+
+
+def journal(root, name):
+    path, = root.rglob(name)
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_normalized_second_wait_releases_text_and_keeps_exact_history(tmp_path):
+    first = DIRECT + " Left  " + SPK_CHANGE + " right"
+    following = DIRECT + SPK_CHANGE + " again " + SPK_CHANGE + " last"
+    replies = [first, WAIT, DIRECT + SPK_CHANGE, following, DIRECT + " word."]
+    with client_for(replies, tmp_path) as client:
+        assert_src(packet(client, "spaces"), " Left  ")
+        assert_src(packet(client, "spaces"), "")
+        # The empty marked DIRECT commits as the second WAIT.
+        assert_src(packet(client, "spaces"), " right")
+        result = client.get(BASE + "spaces/result").json()
+        turn, = result["turns"]
+        assert (turn["action"], turn["display_text"]) == ("WAIT", "")
+        # A packet-leading switch can follow released text. Only its internal switch splits.
+        assert_src(packet(client, "spaces"), " again ")
+        assert_src(packet(client, "spaces"), " last word.")
+        assert_src(client.post(BASE + "spaces/end"), "")
+
+    trace = journal(tmp_path, "trace.jsonl")
+    calls = [row for row in trace if row["event"] == "model_call"]
+    committed = [first, WAIT, WAIT, following, replies[-1]]
+    assert [[message["content"] for message in call["messages"] if message["role"] == "assistant"]
+            for call in calls] == [committed[:i] for i in range(len(replies))]
+    assert [row["raw_text"] for row in trace if row["event"] == "model_reply"] == replies
+    delivery = {row["包"]: row for row in journal(tmp_path, "events.jsonl")
+                if row["事件"] == "换人延迟回包"}
+    for number, expected in [(1, ("", " Left  ", " right")),
+                             (3, (" right", " right", "")),
+                             (4, ("", " again ", " last")),
+                             (5, (" last", " last word.", ""))]:
+        row = delivery[number]
+        assert (row["上次暂存"], row["本次返回正文"], row["本包结束后暂存"]) == expected
+    assert delivery[3]["释放原因"] == "连续两轮WAIT"
+    assert delivery[3]["触发释放轮"] == 3
+    assert delivery[3]["暂存后WAIT轮"] == [2, 3]
+
+
+@pytest.mark.parametrize("first_turns,wait_packets", [
+    (1, [STEP, STEP]),          # Each WAIT arrives in a separate packet.
+    (1, [2 * STEP]),            # Both WAITs arrive in one later packet.
+    (2, [STEP]),                # The first WAIT shares the split packet.
+    (3, [STEP // 2]),           # Both WAITs share the split packet. Release on the next response.
+])
+def test_two_audio_waits_release_held_text_across_packet_boundaries(tmp_path, first_turns, wait_packets):
+    split = DIRECT + "Question?" + SPK_CHANGE + " Answer."
+    replies = [split, WAIT, WAIT, DIRECT + " More."]
+    with client_for(replies, tmp_path) as client:
+        assert_src(packet(client, "counts", first_turns * STEP), "Question?")
+        for samples in wait_packets[:-1]:
+            assert_src(packet(client, "counts", samples), "")
+        assert_src(packet(client, "counts", wait_packets[-1]), " Answer.")
+        # Complete any partial turn buffered in the response that released the text.
+        buffered = sum(wait_packets) % STEP
+        assert_src(packet(client, "counts", STEP - buffered), " More.")
+        assert_src(client.post(BASE + "counts/end"), "")
+
+    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
+    assert len(calls) == 4
+    assert [message["content"] for message in calls[-1]["messages"]
+            if message["role"] == "assistant"] == [split, WAIT, WAIT]
+    released, = [row for row in journal(tmp_path, "events.jsonl")
+                 if row["事件"] == "换人延迟回包" and row.get("释放原因")]
+    assert (released["释放原因"], released["触发释放轮"], released["暂存后WAIT轮"]) == ("连续两轮WAIT", 3, [2, 3])
+
+
+def test_one_wait_then_direct_delivers_held_text_with_the_new_direct(tmp_path):
+    split = DIRECT + "First." + SPK_CHANGE + " Second"
+    next_split = DIRECT + SPK_CHANGE + " speaker." + SPK_CHANGE + " Third."
+    with client_for([WAIT, split, WAIT, next_split, WAIT], tmp_path) as client:
+        assert_src(packet(client, "one-wait", 2 * STEP), "First.")
+        assert_src(packet(client, "one-wait"), "")
+        # A sub-turn packet contributes no WAIT.
+        assert_src(packet(client, "one-wait", STEP // 2), "")
+        assert_src(packet(client, "one-wait", STEP // 2), " Second speaker.")
+        # The newly held speaker starts its own WAIT count.
+        assert_src(packet(client, "one-wait"), "")
+        assert_src(client.post(BASE + "one-wait/end"), " Third.")
+
+    released, ended = [row for row in journal(tmp_path, "events.jsonl")
+                       if row["事件"] == "换人延迟回包" and row.get("释放原因")]
+    assert (released["释放原因"], released["触发释放轮"], released["暂存后WAIT轮"]) == ("下一轮DIRECT", 4, [3])
+    assert (ended["释放原因"], ended["暂存后WAIT轮"]) == ("收尾", [5])
+
+
+def test_decode_gap_breaks_the_wait_streak_for_held_speaker_text(tmp_path):
+    class CappedReplay(ReplayBackend):
+        def generate(self, messages, audios):
+            reply = super().generate(messages, audios)
+            if reply["text"] is None:
+                raise GenerationTruncated("vLLM", 8, 60, 8, 4096)
+            return reply
+
+    split = DIRECT + "Question?" + SPK_CHANGE + " Answer."
+    # The initial decode and its retry both hit the cap in turn 3.
+    with client_for([split, WAIT, None, None, WAIT, WAIT], tmp_path, CappedReplay) as client:
+        assert_src(packet(client, "gap"), "Question?")
+        assert_src(packet(client, "gap", 2 * STEP), "")
+        partial = client.get(BASE + "gap/result").json()
+        assert partial["status"] == "partial"
+        assert [turn["action"] for turn in partial["turns"]] == ["WAIT", None]
+        assert_src(packet(client, "gap"), "")
+        assert_src(packet(client, "gap"), " Answer.")
+        assert_src(client.post(BASE + "gap/end"), "")
+
+    released, = [row for row in journal(tmp_path, "events.jsonl")
+                 if row["事件"] == "换人延迟回包" and row.get("释放原因")]
+    assert (released["释放原因"], released["触发释放轮"], released["暂存后WAIT轮"]) == ("连续两轮WAIT", 5, [4, 5])
+
+
+def test_split_between_direct_turns_holds_entire_suffix_for_its_meeting():
+    replies = [DIRECT + SPK_CHANGE + "Hello.", WAIT,
+               DIRECT + SPK_CHANGE + " One." + SPK_CHANGE + " Two.", DIRECT + " Three.",
+               DIRECT + "Other.", DIRECT + SPK_CHANGE + " Four."]
+    with client_for(replies) as client:
+        assert_src(packet(client, "A", 4 * STEP), "Hello.")
+        assert_src(packet(client, "B"), "Other.")
+        assert_src(client.post(BASE + "B/end"), "")
+        assert_src(packet(client, "A"), " One. Two. Three. Four.")
+        assert_src(client.post(BASE + "A/end"), "")
+
+
+def test_two_turn_packets_release_russian_opening_with_next_direct(tmp_path):
+    question = DIRECT + "有怎样的意义？"
+    opening = DIRECT + SPK_CHANGE + "Вы знаете, "
+    with client_for([question, opening, DIRECT + "если говорить ", WAIT], tmp_path) as client:
+        assert_src(packet(client, "meeting", 2 * STEP), "有怎样的意义？")
+        assert_src(packet(client, "meeting", 2 * STEP), "Вы знаете, если говорить ")
+    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
+    assert len(calls) == 4
+    assert [msg["content"] for msg in calls[2]["messages"] if msg["role"] == "assistant"] == [question, opening]
+
+
+@pytest.mark.parametrize("with_tail", [False, True])
+def test_end_drains_deferred_body_and_final_audio_once(tmp_path, with_tail):
+    replies = [DIRECT + SPK_CHANGE + "Opening.", DIRECT + " Next." + SPK_CHANGE + " Held."]
+    if with_tail:
+        replies.append(DIRECT + " Tail." + SPK_CHANGE + " End.")
+    with client_for(replies, tmp_path) as client:
+        assert_src(packet(client, "flush"), "Opening.")
+        assert_src(packet(client, "flush"), " Next.")
+        if with_tail:
+            assert_src(packet(client, "flush", STEP // 2), "")
+        expected = " Held. Tail. End." if with_tail else " Held."
+        assert_src(client.post(BASE + "flush/end"), expected)
+        assert_src(client.post(BASE + "flush/end"), "")
+
+    trace = journal(tmp_path, "trace.jsonl")
+    assert sum(row["event"] == "model_call" for row in trace) == len(replies)

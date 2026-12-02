@@ -82,12 +82,36 @@ def test_speaker_http_src_and_detailed_history():
     options = FourthStreamOptions(enable_recovery=False)
     with TestClient(create_app(lambda: backend, options)) as client:
         assert client.get("/health").json()["action_protocol"] == "speaker"
-        assert_src(audio(client, "s", count=32000), "能听到吗？能。好。")
+        assert_src(audio(client, "s", count=32000), "能听到吗？")
         row = client.get(BASE + "s/result").json()["turns"][1]
         assert row["text"] == raw
         assert row["transcript_parts"] == [{"text": "能。", "speaker_change": True},
                                            {"text": "好。", "speaker_change": True}]
-        assert_src(client.post(BASE + "s/end"), "")
+        assert_src(client.post(BASE + "s/end"), "能。好。")
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(partial):
+    class FailingBackend(ReplayBackend):
+        def generate(self, messages, audios):
+            if audios[-1][0] < 0:
+                raise MemoryError("failed audio turn")
+            return super().generate(messages, audios)
+
+    replies = ["<|DIRECT|>A<|SPK_CHANGE|>B"]
+    if partial:
+        replies.append("<|DIRECT|> C")
+    replies.append("<|DIRECT|> D")
+    model = FailingBackend(replies)
+    with TestClient(create_app(lambda: model, FourthStreamOptions(chunk_seconds=.5))) as client:
+        assert_src(audio(client, "s"), "A")
+        packet = np.full(STEP, -1, dtype="<i2")
+        if partial:
+            packet = np.concatenate((np.zeros(STEP, dtype="<i2"), packet))
+        failed = client.post(BASE + "s/chunks", headers=RAW, content=packet.tobytes())
+        assert failed.status_code == 500
+        assert failed.json()["text"] == ("B C" if partial else "")
+        assert_src(audio(client, "s"), " D" if partial else "B D")
 
 
 def test_json_float32_is_lossless_across_json_wav_and_pcm_packets():

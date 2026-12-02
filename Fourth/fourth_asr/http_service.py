@@ -429,6 +429,22 @@ class ClosedMeeting:
     archive: Optional[DebugArchive]
 
 
+def speaker_delivery_trigger(turns, waits, *, release_on_direct):
+    """Use committed audio turns to decide when held text is ready for delivery."""
+    for turn in turns:
+        if len(waits) == 2:
+            break
+        if turn["action"] == "WAIT":
+            waits += (turn["turn"],)
+        elif release_on_direct and turn["action"] == "DIRECT":
+            return waits, "下一轮DIRECT", turn["turn"]
+        else:
+            waits = ()
+    if len(waits) == 2:
+        return waits, "连续两轮WAIT", waits[-1]
+    return waits, None, None
+
+
 @dataclass
 class Meeting:
     meeting_id: str
@@ -445,6 +461,10 @@ class Meeting:
     recording_audio: bool = False
     save_wait_audio: bool = False
     flushed: bool = False
+    # Already committed to model history, awaiting delivery in an HTTP response.
+    pending_speaker_text: str = ""
+    pending_speaker_packet: Optional[int] = None
+    pending_speaker_waits: tuple = ()
 
     def resume_after_packet_error(self):
         """Discard uncertain context while keeping this meeting's clock, ID and journal."""
@@ -466,6 +486,8 @@ class Meeting:
         self.tail = None
         self.tail_silence_ms = None
         self.consecutive_waits = 0
+        if len(self.pending_speaker_waits) < 2:
+            self.pending_speaker_waits = ()
 
     def record_turn_audio(self, trace, turn, *, model_wait):
         pcm = self.session.current_turn_audio
@@ -540,6 +562,58 @@ class Meeting:
         trace.debug("turn_finished", turn=turn, turn_result=result, decodes=decodes)
         return result
 
+    def response_text(self, turns, trace, *, flush=False, failed=False):
+        """Format this packet after decoding. Never change turns or inference history."""
+        text = "".join(turn["display_text"] for turn in turns)
+        if not self.session.protocol.speaker_changes:
+            return text
+        previous = self.pending_speaker_text
+        waits = self.pending_speaker_waits
+        reason = trigger_turn = None
+        if previous:
+            waits, reason, trigger_turn = speaker_delivery_trigger(turns, waits, release_on_direct=True)
+            if flush and reason is None:
+                reason = "收尾"
+            if failed and not text:
+                reason = None
+            if reason is None:
+                if waits != self.pending_speaker_waits:
+                    trace.note("换人延迟回包", 上次暂存来源包=self.pending_speaker_packet, 上次暂存=previous,
+                               暂存后WAIT轮=list(waits), 本次返回正文="", 本包结束后暂存=previous)
+                self.pending_speaker_waits = waits
+                return ""
+
+        split = len(text)
+        split_index = None
+        if text and not (flush or failed):
+            offset = 0
+            for i, turn in enumerate(turns):
+                for part in turn.get("transcript_parts", ()):
+                    if part["speaker_change"] and text[:offset].strip():
+                        split, split_index = offset, i
+                        break
+                    offset += len(part["text"])
+                if split_index is not None:
+                    break
+
+        outgoing = previous + text[:split]
+        remaining = text[split:]
+        if previous or remaining:
+            # The first response still belongs to the old speaker. Carry over any
+            # WAITs following the split, including two already in this same packet.
+            new_waits = ()
+            if split_index is not None:
+                new_waits, _, _ = speaker_delivery_trigger(turns[split_index + 1:], (), release_on_direct=False)
+            fields = {"释放原因": reason, "触发释放轮": trigger_turn} if previous else {}
+            if remaining:
+                fields.update(换人暂存起始轮=turns[split_index]["turn"], 新暂存后WAIT轮=list(new_waits))
+            trace.note("换人延迟回包", 上次暂存来源包=self.pending_speaker_packet, 上次暂存=previous,
+                       暂存后WAIT轮=list(waits), 本次返回正文=outgoing, 本包结束后暂存=remaining, **fields)
+            self.pending_speaker_text = remaining
+            self.pending_speaker_packet = trace.packet_number if remaining else None
+            self.pending_speaker_waits = new_waits
+        return outgoing
+
     def process(self, audio, ending, trace, silence_ms=None):
         """Worker thread only. Never submit short intermediate packets as final model turns."""
         if self.tail is not None:
@@ -572,7 +646,7 @@ class Meeting:
             # Preserve them for the caller. Dispatch will reset the uncertain window.
             code, status, error = 500, "error", str(exc)
             trace.log_processing_error(exc)
-        text = "".join(turn["display_text"] for turn in turns)
+        text = self.response_text(turns, trace, flush=ending and code == 200, failed=code >= 500)
         gaps = [dict(turn["truncation"], turn=turn["turn"], event=turn["event"]) for turn in turns
                 if turn.get("truncation", {}).get("status") == "gap"]
         for gap in gaps:
@@ -582,10 +656,10 @@ class Meeting:
             status = "partial"
         action = None
         if error is None:
-            if text:
-                action = "DIRECT"
-            elif turns and not gaps and all(turn["action"] == "WAIT" for turn in turns):
+            if turns and not gaps and all(turn["action"] == "WAIT" for turn in turns):
                 action = "WAIT"
+            elif text:
+                action = "DIRECT"
         payload = dict(meeting_id=self.meeting_id, status=status, action=action, text=text, turns=turns, gaps=gaps,
                        heard_seconds=self.session.heard_seconds,
                        buffered_seconds=self.tail.size / SAMPLE_RATE if self.tail is not None else 0.0)
@@ -977,7 +1051,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                   "description": "Legacy measurement field accepted in place of silence_ms."}}}},
                       **{media: {"schema": {"type": "string", "format": "binary"}}
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
-              responses={200: {"description": "New transcript text for this packet, empty when nothing was emitted"},
+              responses={200: {"description": "Transcript to append now; may include a previous packet's deferred speaker text"},
                          409: {"description": "Outstanding audio request or explicitly ended meeting"},
                          410: {"description": "Meeting expired after inactivity"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
