@@ -13,6 +13,7 @@ CANDIDATE_LABELS = {
     "retry": "缩短历史重推",
     "repetition": "跨轮重复重推",
     "recovery": "连续WAIT恢复",
+    "wait_review": "连续WAIT复核",
 }
 
 
@@ -42,7 +43,9 @@ class DebugBackend:
             logger.exception("Failed to record ASR debug event %s", event)
 
     def generate(self, messages, audios):
-        kind = "primary" if self.primary_attempts == 0 else "retry"
+        kind = "primary"
+        if self.primary_attempts:
+            kind = "retry" if self.saw_length else "wait_review"
         self.primary_attempts += 1
         return self._call(messages, audios, kind, prefix="")
 

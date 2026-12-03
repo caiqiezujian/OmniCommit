@@ -1,0 +1,153 @@
+"""Exercise the HTTP WAIT review through real packet, result and end requests."""
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fourth_asr.http_service import create_app
+from fourth_asr.protocol import DIRECT, WAIT
+from fourth_asr.runtime.streaming import GenerationTruncated
+from fourth_asr.service_session import FourthStreamOptions
+
+
+URL = "/v1/meetings/review"
+
+
+class Backend:
+    def __init__(self, replies):
+        self.replies = iter(replies)
+        self.calls = []
+
+    def generate(self, messages, audios):
+        ids = [round(float(audio[0]) * 32768) for audio in audios]
+        self.calls.append((ids, [(m["role"], m["content"]) for m in messages]))
+        reply = next(self.replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return {"text": reply}
+
+    def generate_with_prefix(self, messages, audios, prefix):
+        pytest.fail(f"WAIT review sent a forced prefix {prefix!r}")
+
+
+def client_for(backend, threshold=5, **window):
+    options = FourthStreamOptions(enable_recovery=True, recovery_wait_turns=threshold, **window)
+    return TestClient(create_app(lambda: backend, options))
+
+
+def packet(client, *turns):
+    pcm = np.repeat(np.array(turns, dtype="<i2"), 16000)
+    response = client.post(URL + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
+    assert response.status_code == 200, response.text
+    return response.json()["src"]
+
+
+def latest(client):
+    return client.get(URL + "/result").json()["turns"][-1]
+
+
+def assert_context(call, turns, prior_replies, system):
+    messages = [system]
+    for reply in prior_replies:
+        messages.extend([("user", "<audio>"), ("assistant", reply)])
+    messages.append(("user", "<audio>"))
+    assert call == (list(turns), messages)
+
+
+@pytest.mark.parametrize("following, expected", [
+    ([DIRECT + " on."], [" held on."]),
+    ([WAIT, WAIT], ["", " held"]),
+    ([], []),
+])
+def test_accepted_fifth_wait_commits_to_full_history_and_releases_once(following, expected):
+    first = DIRECT + "First."
+    reviewed = DIRECT + " held"
+    backend = Backend([first, *([WAIT] * 5), reviewed, *following, DIRECT + " Next."])
+    with client_for(backend) as client:
+        assert packet(client, 1, 2, 3, 4, 5, 6) == "First."
+        turn = latest(client)
+        assert (turn["turn"], turn["action"], turn["text"]) == (6, "DIRECT", reviewed)
+        assert (turn["recovery"]["mode"], turn["recovery"]["status"]) == ("wait_review", "accepted")
+        for i, src in enumerate(expected, 7):
+            assert packet(client, i) == src
+        assert client.post(URL + "/end").json() == {"src": "" if following else " held"}
+        assert client.post(URL + "/end").json() == {"src": ""}
+        assert packet(client, 7 + len(following)) == " Next."
+
+    assert len(backend.calls) == 8 + len(following)
+    system = backend.calls[0][1][0]
+    assert system[0] == "system"
+    assert_context(backend.calls[5], range(1, 7), [first] + [WAIT] * 4, system)
+    assert_context(backend.calls[6], range(2, 7), [WAIT] * 4, system)
+    assert_context(backend.calls[7], range(1, 8), [first] + [WAIT] * 4 + [reviewed], system)
+
+
+@pytest.mark.parametrize("candidate,status", [
+    (WAIT, "wait"),
+    (DIRECT, "rejected"),
+    (DIRECT + "First.", "rejected"),
+    ("<malformed>", "rejected"),
+    (GenerationTruncated("test", 8, 12, 8, 20), "truncated"),
+    (RuntimeError("review unavailable"), "error"),
+])
+def test_unsuccessful_review_runs_once_until_a_new_commit(candidate, status):
+    first = DIRECT + "First."
+    next_text = DIRECT + "Next."
+    # Corrected empty DIRECT and five more natural WAITs cannot rearm a used episode.
+    backend = Backend([first, WAIT, WAIT, candidate, DIRECT, *([WAIT] * 5), next_text, WAIT, WAIT, WAIT])
+    with client_for(backend, threshold=2) as client:
+        assert packet(client, 1, 2, 3) == "First."
+        row = latest(client)
+        assert row["text"] == WAIT and row["recovery"]["status"] == status
+        assert packet(client, 4, 5, 6, 7, 8, 9) == ""
+        assert all("recovery" not in row for row in client.get(URL + "/result").json()["turns"])
+        assert packet(client, 10) == "Next."
+        assert packet(client, 11, 12) == ""
+        assert latest(client)["recovery"]["status"] == "wait"
+    system = backend.calls[0][1][0]
+    assert_context(backend.calls[3], [2, 3], [WAIT], system)
+    assert_context(backend.calls[4], [1, 2, 3, 4], [first, WAIT, WAIT], system)
+    assert_context(backend.calls[-1], [11, 12], [WAIT], system)
+    assert len(backend.calls) == 14
+
+
+def test_identical_initial_window_consumes_the_episode_without_a_second_decode():
+    backend = Backend([WAIT] * 7 + [DIRECT + "Ready.", WAIT, WAIT, WAIT])
+    with client_for(backend, threshold=2) as client:
+        assert packet(client, 1, 2) == ""
+        assert latest(client)["recovery"]["status"] == "skipped_identical"
+        assert packet(client, 3, 4, 5, 6, 7) == ""
+        assert all("recovery" not in row for row in client.get(URL + "/result").json()["turns"])
+        assert packet(client, 8, 9, 10) == "Ready."
+        assert latest(client)["recovery"]["status"] == "wait"
+    assert [ids[-1] for ids, _ in backend.calls] == [*range(1, 11), 10]
+    assert_context(backend.calls[-1], [9, 10], [WAIT], backend.calls[0][1][0])
+
+
+def test_review_and_later_direct_in_same_packet_stay_in_order_until_release():
+    first, review, after, next_text = (DIRECT + text for text in ("A", " B", " C", " D"))
+    backend = Backend([first, WAIT, WAIT, review, after, WAIT, next_text])
+    with client_for(backend, threshold=2) as client:
+        assert packet(client, 1, 2, 3, 4) == "A"
+        assert packet(client, 5) == ""
+        assert packet(client, 6) == " B C D"
+        assert client.post(URL + "/end").json() == {"src": ""}
+    assert_context(backend.calls[-1], range(1, 7), [first, WAIT, review, after, WAIT], backend.calls[0][1][0])
+
+
+def test_review_spans_window_cut_without_extending_the_next_primary_window():
+    heard = DIRECT + "Heard."
+    backend = Backend([DIRECT + "Old.", WAIT, WAIT, WAIT, heard, DIRECT + " More."])
+    with client_for(backend, threshold=3, window_seconds=3, discard_seconds=3) as client:
+        assert packet(client, 1, 2, 3, 4) == "Old."
+        assert latest(client)["recovery"]["status"] == "accepted"
+        assert packet(client, 5) == "Heard. More."
+    system = backend.calls[0][1][0]
+    assert_context(backend.calls[3], [4], [], system)
+    assert_context(backend.calls[4], [2, 3, 4], [WAIT, WAIT], system)
+    assert_context(backend.calls[5], [4, 5], [heard], system)

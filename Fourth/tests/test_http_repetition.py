@@ -228,12 +228,20 @@ def test_repeat_evidence_is_local_to_each_meeting():
         assert packet(client, 3) == "明天再说"
 
 
-def test_regular_wait_recovery_still_performs_only_one_decode_on_its_trigger_turn():
-    model = RecordingBackend([KNOWN, WAIT, WAIT, WAIT], [NOVEL])
+@pytest.mark.parametrize("word, reason", [("我知道", "already_committed"), ("Yes", "cross_turn_repetition")])
+def test_repeated_wait_review_does_not_trigger_a_third_decode(word, reason):
+    repeated = DIRECT + word
+    model = RecordingBackend([repeated, repeated, WAIT, WAIT, repeated, NOVEL])
     with client_for(model, enable_recovery=True, recovery_wait_turns=2) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", "明天再说", ""]
-    assert len(model.calls) == 5
-    assert model.calls[3] == (DIRECT, (1, 2, 3, 4), ("<audio>", KNOWN, "<audio>", "<audio>", "<audio>"))
+        assert [packet(client, i) for i in range(1, 5)] == [word, word, "", ""]
+        info = last_turn(client)["recovery"]
+        assert (info["status"], info["reason"]) == ("rejected", reason)
+        assert packet(client, 5) == "明天再说"
+    assert [call[0] for call in model.calls] == [""] * 6
+    assert model.calls[-2:] == [
+        ("", (3, 4), prompt(WAIT)),
+        ("", (1, 2, 3, 4, 5), prompt(repeated, repeated, WAIT, WAIT)),
+    ]
 
 
 def test_truncation_retry_returning_an_echo_does_not_trigger_a_third_decode():

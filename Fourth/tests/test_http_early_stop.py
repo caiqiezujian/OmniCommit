@@ -66,7 +66,7 @@ def last_turn(client):
 
 
 def test_stopped_primary_keeps_audio_and_does_not_count_as_a_model_wait(tmp_path):
-    model = ScriptedBackend([stopped(128), DIRECT + CONTINUATION, WAIT])
+    model = ScriptedBackend([stopped(128), DIRECT + CONTINUATION, WAIT, WAIT])
     options = FourthStreamOptions(enable_recovery=True, recovery_wait_turns=1)
     with TestClient(create_app(lambda: model, options, debug_dir=tmp_path)) as client:
         assert send(client, 1) == {"src": ""}
@@ -74,6 +74,7 @@ def test_stopped_primary_keeps_audio_and_does_not_count_as_a_model_wait(tmp_path
         assert send(client, 3) == {"src": ""}
     assert model.calls == [
         ("", [1], []), ("", [1, 2], [WAIT]), ("", [1, 2, 3], [WAIT, DIRECT + CONTINUATION]),
+        ("", [3], []),
     ]
     stopped_turn, continuation, normal_wait = journal_turns(tmp_path)
     assert stopped_turn["动作"] == "WAIT"
@@ -83,34 +84,35 @@ def test_stopped_primary_keeps_audio_and_does_not_count_as_a_model_wait(tmp_path
     assert (logged["连续次数"], logged["触发阈值"], logged["已生成token"], logged["上限token"]) == (5, 5, 10, 128)
     assert "本轮输出拦截" not in continuation
     assert normal_wait["连续WAIT轮数"] == 1 and "本轮输出拦截" not in normal_wait
+    assert "连续WAIT复核" not in stopped_turn and normal_wait["连续WAIT复核"]["状态"] == "wait"
 
 
 @pytest.mark.parametrize("candidate,reason", [
-    (stopped(64), "generation_loop"),
+    (stopped(128), "generation_loop"),
     (DIRECT + "我们说" + "，".join(["对的把"] * 5), "generation_loop"),
     (DIRECT + "Thank you.", "exact_thank_you"),
 ])
-def test_five_wait_recovery_suppression_restores_unmodified_history(tmp_path, candidate, reason):
+def test_fifth_wait_review_suppression_preserves_full_history(tmp_path, candidate, reason):
     first = DIRECT + "我知道，OK。"
-    model = ScriptedBackend([first, *([WAIT] * 5), DIRECT + CONTINUATION], [candidate])
+    model = ScriptedBackend([first, *([WAIT] * 5), candidate, DIRECT + CONTINUATION])
     with TestClient(create_app(lambda: model, FourthStreamOptions(enable_recovery=True),
                                debug_dir=tmp_path)) as client:
-        assert send(client, 1, 2, 3, 4, 5, 6) == {"src": "我知道，OK。"}
-        assert send(client, 7) == {"src": ""}
+        assert send(client, 1, 2, 3, 4, 5) == {"src": "我知道，OK。"}
+        assert send(client, 6) == {"src": ""}
         result = client.get(URL + "/result").json()
         turn, = result["turns"]
-        assert (turn["turn"], turn["action"], turn["display_text"], result["heard_seconds"]) == (7, "WAIT", "", 7)
+        assert (turn["turn"], turn["action"], turn["display_text"], result["heard_seconds"]) == (6, "WAIT", "", 6)
         assert turn["recovery"]["reason"] == turn["output_guard"]["reason"] == reason
-        assert send(client, 8) == {"src": CONTINUATION}
+        assert send(client, 7) == {"src": CONTINUATION}
     assert len(model.calls) == 8
     assert model.calls[-2:] == [
-        (DIRECT, list(range(1, 8)), [first]),
-        ("", list(range(1, 9)), [first] + [WAIT] * 6),
+        ("", list(range(2, 7)), [WAIT] * 4),
+        ("", list(range(1, 8)), [first] + [WAIT] * 5),
     ]
     rows = journal_turns(tmp_path)
-    assert rows[5]["连续WAIT轮数"] == 5 and rows[6]["待提交音频_s"] == [1., 7.]
-    assert rows[6]["新增音频_s"] == [6., 7.]
-    decision = rows[6]["本轮输出拦截"]
+    assert rows[5]["连续WAIT轮数"] == 5 and rows[5]["连续WAIT复核"]["复核音频_s"] == [1., 6.]
+    assert rows[5]["新增音频_s"] == [5., 6.]
+    decision = rows[5]["本轮输出拦截"]
     assert decision["修改前"] and decision["修改后"] == WAIT and decision["本轮提交正文"] == ""
 
 

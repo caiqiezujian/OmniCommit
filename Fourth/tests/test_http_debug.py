@@ -30,32 +30,37 @@ def make_app(root, replies):
     return create_app(lambda: ReplayBackend(replies), options, debug_dir=root, event_log_mode="detailed")
 
 
-@pytest.mark.parametrize("forced, status", [
-    (DIRECT + "nine", "accepted"), (DIRECT + SPK_CHANGE + "nine", "accepted"), (DIRECT, "rejected"),
+@pytest.mark.parametrize("candidate, status", [
+    (DIRECT + "eight", "accepted"), (DIRECT + SPK_CHANGE + "eight", "accepted"), (DIRECT, "rejected"),
 ])
-def test_inline_recovery_journal_and_next_http_prompt(tmp_path, forced, status):
-    replies = [DIRECT + word for word in ("one", "two", "three")] + [WAIT] * 5 + [forced, DIRECT + "ten"]
+def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
+    replies = [DIRECT + word for word in ("one", "two", "three")] + [WAIT] * 5 + [candidate, DIRECT + "nine"]
     options = FourthStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True)
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     with TestClient(app) as client:
-        for i in range(1, 11):
+        for i in range(1, 10):
             response = post_samples(client, np.full(16000, i / 16, dtype=np.float32))
             assert response.status_code == 200
-        assert response.json() == {"src": "ten"}
+            if i == 8:
+                assert response.json() == {"src": ""}
+        assert response.json() == {"src": "eightnine" if status == "accepted" else "nine"}
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
-    assert [r["动作"] for r in rows[3:8]] == ["WAIT"] * 5
-    assert [r["轮"] for r in rows if "单路恢复" in r] == [9]
-    assert rows[8]["触发阈值_WAIT轮"] == 5
-    if SPK_CHANGE in forced:
-        assert rows[8]["说话人切换"] == {"连续WAIT恢复": SPK_CHANGE + "nine", "最终提交": SPK_CHANGE + "nine"}
-    assert (rows[8]["单路恢复"], rows[8]["恢复音频轮次"], rows[8]["待提交音频_s"]) == (
-        status, [4, 9], [3., 9.])
+    assert [r["动作"] for r in rows[3:7]] == ["WAIT"] * 4
+    assert [r["轮"] for r in rows if "连续WAIT复核" in r] == [8]
+    review = rows[7]["连续WAIT复核"]
+    assert (review["触发阈值_WAIT轮"], review["复核音频轮次"], review["复核音频_s"]) == (5, [4, 8], [3., 8.])
+    assert (review["首次候选"], review["复核候选"], review["状态"]) == (WAIT, candidate, status)
+    assert review["最终动作"] == rows[7]["动作"] == ("DIRECT" if status == "accepted" else "WAIT")
+    if SPK_CHANGE in candidate:
+        assert rows[7]["说话人切换"] == {"连续WAIT复核": SPK_CHANGE + "eight", "最终提交": SPK_CHANGE + "eight"}
     calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]
-    assert [r["turn"] for r in calls] == list(range(1, 11))
-    assert calls[8]["prefix"] == DIRECT and len(calls[8]["audio_samples"]) == 9
-    assert len(calls[9]["audio_samples"]) == 10
+    assert [r["turn"] for r in calls] == [*range(1, 9), 8, 9]
+    assert [r["kind"] for r in calls] == ["primary"] * 8 + ["wait_review", "primary"]
+    assert calls[8]["prefix"] == "" and len(calls[8]["audio_samples"]) == 5
+    assert [m["content"] for m in calls[8]["messages"] if m["role"] == "assistant"] == [WAIT] * 4
+    assert len(calls[9]["audio_samples"]) == 9
     previous = [m["content"] for m in calls[9]["messages"] if m["role"] == "assistant"]
-    assert previous == replies[:3] + ([forced] if status == "accepted" else [WAIT] * 6)
+    assert previous == replies[:3] + [WAIT] * 4 + [candidate if status == "accepted" else WAIT]
 
 
 def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
@@ -65,14 +70,16 @@ def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
     with TestClient(api) as client:
         pcm = np.zeros(16000, np.float32)
         assert post_samples(client, pcm).json() == {"src": "ready"}
-        for _ in range(5):
+        for _ in range(4):
             assert post_samples(client, pcm).json() == {"src": ""}
         for _ in range(2):
             assert client.post(URL + "/end").json() == {"src": ""}
-        assert post_samples(client, pcm).json() == {"src": "continued"}
+        assert post_samples(client, pcm).json() == {"src": ""}
+        assert client.post(URL + "/end").json() == {"src": "continued"}
     calls = [row for row in read_archive(tmp_path) if row["event"] == "model_call"]
-    assert [r["turn"] for r in calls] == list(range(1, 8))
-    assert calls[-1]["prefix"] == DIRECT and len(calls[-1]["audio_samples"]) == 7
+    assert [r["turn"] for r in calls] == [*range(1, 7), 6]
+    assert calls[-1]["kind"] == "wait_review" and calls[-1]["prefix"] == ""
+    assert len(calls[-1]["audio_samples"]) == 5
 
 
 @pytest.mark.parametrize(("retry", "committed"), [("新内容", "新内容"), ("我知道。", "")])

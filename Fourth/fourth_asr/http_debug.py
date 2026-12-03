@@ -21,17 +21,19 @@ BEIJING = timezone(timedelta(hours=8))
 class LengthJournal:
     """Called on the meeting worker before a capped attempt can trigger another decode."""
 
-    def __init__(self, trace, session, turn, interval):
+    def __init__(self, trace, session, turn, interval, *, review_history=()):
         self.trace = trace
         self.session = session
         self.turn = turn
         self.interval = interval
+        self.review_history = tuple(review_history)
         self.capped = False
         self.retry = None
 
     def __call__(self, attempt, messages, audios, prefix, error, elapsed):
         # Match the actual prompt's waveforms, including shortened retries and omitted WAITs.
         by_audio = {id(t.audio): t for t in self.session.history}
+        by_audio.update((id(t.audio), t) for t in self.review_history)
         waves = iter(audios)
         history = []
         replies = []
@@ -113,8 +115,15 @@ class DebugArchive:
                       directory=str(self.directory), meeting_id=self.meeting_id, request_id=request_id,
                       error_type=type(exc).__name__, error=str(exc))
 
-    def write_turn_audio(self, turn, pcm, request_id):
-        relative_path = f"audios/turn-{turn:06d}.wav"
+    def write_turn_audio(self, turn, pcm, request_id, *, review=False):
+        relative_path = (f"../audio/{self.session_id}-turn-{turn:06d}.wav" if review
+                         else f"audios/turn-{turn:06d}.wav")
+        return self._write_audio(relative_path, pcm, request_id)
+
+    def write_unprocessed_audio(self, pcm, request_id):
+        return self._write_audio(f"../audio/{self.session_id}-unprocessed-{request_id}.wav", pcm, request_id)
+
+    def _write_audio(self, relative_path, pcm, request_id):
         target = self.directory / relative_path
         temporary = target.with_suffix(".wav.tmp")
         try:
@@ -182,6 +191,17 @@ def window_change_fields(result):
     return fields
 
 
+def wait_review_fields(recovery, action, display_text):
+    fields = {"触发阈值_WAIT轮": recovery["wait_threshold"],
+              "复核音频轮次": [recovery["start_turn"], recovery["end_turn"]],
+              "复核音频_s": [round(recovery["start_seconds"], 7), round(recovery["end_seconds"], 7)],
+              "首次候选": recovery["primary_text"], "复核候选": recovery.get("retry_text"),
+              "状态": recovery["status"], "最终动作": action, "最终提交正文": display_text}
+    if recovery.get("reason"):
+        fields["原因"] = recovery["reason"]
+    return fields
+
+
 def turn_fields(result):
     action = result["action"]
     if action is None:
@@ -230,6 +250,10 @@ def turn_fields(result):
                                "retry_already_used": "本轮已做过解码重试"}.get(reason, reason)
         row["重复处理"] = decision
     recovery = result.get("recovery")
+    if recovery and recovery.get("mode") == "wait_review":
+        row["连续WAIT复核"] = wait_review_fields(recovery, row["动作"], result["display_text"])
+    if result.get("recovery_rearmed"):
+        row["连续WAIT复核已重新启用"] = True
     if recovery and recovery.get("mode") == "inline":
         row["单路恢复"] = recovery["status"]
         row["触发阈值_WAIT轮"] = recovery["wait_threshold"]

@@ -25,7 +25,7 @@ def main(argv=None):
     parser.add_argument("--request-log", type=Path, default=DEFAULT_REQUEST_LOG, metavar="FILE",
                         help="Rotating JSONL request log (default: Fourth/logs/http-requests.jsonl)")
     parser.add_argument("--debug-dir", type=Path, metavar="DIR",
-                        help="Directory for per-session meeting logs")
+                        help="Root for session logs and automatic audio capture when a WAIT review is triggered")
     parser.add_argument("--event-log-mode", choices=("readable", "detailed"), default="readable",
                         help="Write a readable events.jsonl, optionally adding a full model trace in trace.jsonl")
     parser.add_argument("--save-wait-audio", action="store_true",
@@ -35,9 +35,9 @@ def main(argv=None):
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
-                        help="After consecutive WAITs, prefill DIRECT on the next audio turn's only decode")
+                        help="Review the threshold WAIT on its own recent audio and WAIT history, once until new text")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
-                        help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
+                        help="Number of consecutive natural WAITs that triggers a same-turn unforced review")
     parser.add_argument("--max-meetings", type=int, default=16,
                         help="Number of meeting histories kept concurrently")
     parser.add_argument("--max-in-flight", type=int, default=8,

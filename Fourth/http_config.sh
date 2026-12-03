@@ -9,8 +9,8 @@ ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-06324
 
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
-# 模型连续主动输出 5 轮 WAIT 后，下一轮用待提交音频预填 DIRECT 解码一次。
-# 例如前 5 轮均为 WAIT，第 6 轮尝试出字。候选无效时仍可返回 WAIT。
+# 第 5 次连续自然 WAIT 当轮复核最近 5 轮。保留前 4 个 WAIT，第 5 段音频让模型自由作答。
+# 同一段连续 WAIT 只触发一次。直到模型提交有效正文，才允许下一段连续 WAIT 再次触发。
 RECOVERY_WAIT_TURNS=5
 
 # 跨轮重复看“有几轮说了同一句”。每个有正文的轮次最多计一次，跳过 WAIT，忽略换人标记。
@@ -22,7 +22,7 @@ REPETITION_TURNS=3
 
 # 普通解码每次最多生成的 token 数。一个音频包可能包含多轮，每轮单独计算。
 MAX_NEW_TOKENS=64
-# 强制 DIRECT 解码的 token 上限，适用于连续 WAIT 恢复和跨轮重复重推。
+# 跨轮正文重复时预填 DIRECT 重推的 token 上限。连续 WAIT 的自由复核使用 MAX_NEW_TOKENS。
 # vLLM 实际使用本值与 MAX_NEW_TOKENS 中较小的一个。
 FORCED_MAX_NEW_TOKENS=64
 # 单轮重复看“一次解码里连说了几遍”。例如同一轮生成「对的吧，」连续 5 遍，
@@ -35,9 +35,9 @@ HTTP_REPEAT_EARLY_STOP_COUNT=5
 # 若跨轮重推也带换人标记，可看“跨轮重复重推”。“换人延迟回包”记录释放原因、触发轮和实际返回的正文。
 # detailed 额外写 trace.jsonl，记录模型输入消息、输出和解码耗时。
 HTTP_EVENT_LOG_MODE=readable
-# 只控制音频留档；即使设为 false，上面的说话人切换日志也照常记录。
-# true 配合 --debug-dir，从连续第 11 个模型 WAIT 开始写 audios/，
-# 此后直到本场结束都保存，包括恢复 DIRECT 的轮次。前 10 轮不会补存。
+# 开启复核并配置 --debug-dir 时，第一次达到上述复核阈值会自动把触发的几轮补存到
+# 会议号目录的 audio/，文件名含场次标识和轮号；此后每轮保存至本场结束。
+# 下面的开关控制原有第 11 轮 WAIT 留档策略。
 HTTP_SAVE_WAIT_AUDIO=false
 
 # 启动器传给 HTTP 服务的参数。引用上面变量的参数，只需在上面改值。
@@ -85,7 +85,7 @@ HTTP_ARGS=(
   # 按会议和会话分别保存调试记录的根目录。逐轮结果见对应目录下的 events.jsonl。
   --debug-dir logs/http-debug
 )
-# 把恢复开关转换为启动参数。只有启用了恢复，RECOVERY_WAIT_TURNS 才会触发强制 DIRECT。
+# 将复核开关转换为 HTTP 启动参数。
 case "$RECOVERY_ENABLED" in
   true) HTTP_ARGS+=(--recovery) ;;
   false) HTTP_ARGS+=(--no-recovery) ;;
