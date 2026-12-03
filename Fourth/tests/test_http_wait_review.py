@@ -154,17 +154,17 @@ def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately(
         assert packet(client, 489) == ""
         assert latest(client)["transcript_parts"] == [{"text": "我来核对。", "speaker_change": True}]
         assert packet(client, 490) == ""
-        assert packet(client, 491) == SPK_CHANGE + "我来核对。"
+        assert packet(client, 491) == "我来核对。"
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[-1], [483, 488, 489, 490, 491],
                    [reviewed, WAIT, changed, WAIT], backend.calls[0][1][0])
 
 
 @pytest.mark.parametrize("following, expected", [
-    ([DIRECT + " 继续。", WAIT], ["", SPK_CHANGE + "换我。 继续。"]),
-    ([WAIT, DIRECT + "结束。"], ["", SPK_CHANGE + "换我。结束。"]),
-    ([WAIT, WAIT], ["", SPK_CHANGE + "换我。"]),
-    ([DIRECT + SPK_CHANGE + "第三人", WAIT, WAIT], [SPK_CHANGE + "换我。", "", SPK_CHANGE + "第三人"]),
+    ([DIRECT + " 继续。", WAIT], ["", "换我。 继续。"]),
+    ([WAIT, DIRECT + "结束。"], ["", "换我。结束。"]),
+    ([WAIT, WAIT], ["", "换我。"]),
+    ([DIRECT + SPK_CHANGE + "第三人", WAIT, WAIT], ["换我。", "", "第三人"]),
 ])
 def test_speaker_switch_inside_accepted_review_splits_src_and_preserves_model_history(following, expected):
     reviewed = DIRECT + "说完了。" + SPK_CHANGE + "换我。"
@@ -188,7 +188,7 @@ def test_first_commit_with_leading_marker_in_merged_review(enabled):
         assert packet(client, 5) == ("" if enabled else "One.")
         assert latest(client)["text"] == reviewed
         assert packet(client, 6) == ""
-        assert packet(client, 7) == (SPK_CHANGE + "One. More." if enabled else " More.")
+        assert packet(client, 7) == ("One. More." if enabled else " More.")
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[5], [1], [], backend.calls[0][1][0])
     assert_context(backend.calls[6], [1, 6], [reviewed], backend.calls[0][1][0])

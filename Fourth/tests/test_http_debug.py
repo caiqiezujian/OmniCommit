@@ -45,7 +45,7 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
                 assert response.json() == {"src": "eight" if candidate == DIRECT + "eight" else ""}
         marked = SPK_CHANGE in candidate
         assert response.json() == {"src": "" if marked else "nine"}
-        assert client.post(URL + "/end").json() == {"src": SPK_CHANGE + "eightnine" if marked else ""}
+        assert client.post(URL + "/end").json() == {"src": "eightnine" if marked else ""}
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["动作"] for r in rows[3:7]] == ["WAIT"] * 4
     assert [r["轮"] for r in rows if "连续WAIT复核" in r] == [8]
@@ -132,10 +132,10 @@ def test_readable_speaker_markers_preserve_positions_across_repetition_retry(tmp
         packet = post_samples(client, np.zeros(4 * STEP, dtype="f4"))
         assert packet.status_code == 200
         if SPK_CHANGE in committed:
-            assert packet.json() == {"src": SPK_CHANGE + "我知道我知道"}
-            assert client.post(URL + "/end").json() == {"src": SPK_CHANGE + "新话再见"}
+            assert packet.json() == {"src": "我知道我知道"}
+            assert client.post(URL + "/end").json() == {"src": "新话再见"}
         else:
-            assert packet.json() == {"src": SPK_CHANGE + "我知道我知道" + committed + "再见"}
+            assert packet.json() == {"src": "我知道我知道" + committed + "再见"}
 
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["轮"] for r in rows] == [1, 2, 3, 4]
@@ -245,7 +245,7 @@ def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
         assert packet.status_code == 200 and packet.json() == {"src": "甲说。"}
         followup = post_samples(client, np.zeros(STEP, dtype="f4"))
         assert followup.status_code == 200 and followup.json() == {"src": ""}
-        assert post_samples(client, np.zeros(STEP, dtype="f4")).json() == {"src": SPK_CHANGE + "乙说。继续。"}
+        assert post_samples(client, np.zeros(STEP, dtype="f4")).json() == {"src": "乙说。继续。"}
         assert client.post(URL + "/end").json() == {"src": ""}
     trace = read_archive(tmp_path)
     call, = for_request(trace, followup, "model_call")

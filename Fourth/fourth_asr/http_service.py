@@ -740,8 +740,8 @@ class Meeting:
         return result
 
     def queue_speaker_text(self, reply, number, packet):
-        # Use the final committed reply, including an explicit first-turn marker.
-        # The Web-oriented transcript_parts suppresses that first marker.
+        # Read boundaries from the committed reply, including a first-turn marker.
+        # Queue only the words for HTTP delivery; model history owns the original reply.
         queue = self.pending_delivery
         opening, *changes = reply.removeprefix(DIRECT).split(SPK_CHANGE)
         leading_space = ""
@@ -755,7 +755,7 @@ class Meeting:
         for words in changes:
             if queue:
                 queue[-1].release("已遇到后续换人", number)
-            queue.append(SpeakerDelivery(packet, number, leading_space + SPK_CHANGE + words,
+            queue.append(SpeakerDelivery(packet, number, leading_space + words,
                                          due_turn=number + self.speaker_delay_turns))
             leading_space = ""
 

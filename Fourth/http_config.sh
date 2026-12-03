@@ -16,8 +16,8 @@ RECOVERY_WAIT_TURNS=5
 # 方案 2 per_turn：复核输入逐秒排列，中间保留 WAIT。下一轮沿用原会议窗口和本轮最终回复。
 RECOVERY_MODE=merged_audio
 
-# 换人晚发开关。true 时，含换人标记的新发言段暂存，交付时在段首保留一次 <|SPK_CHANGE|>。
-# false 时，本包所有已提交正文立即合并返回纯文本。配置仅影响 HTTP 回包。
+# 换人晚发开关。true 时按模型的 <|SPK_CHANGE|> 暂存新人正文，false 时直接交付本包正文。
+# 两种设置下 HTTP 的 src 都只含正文。下一轮推理沿用模型原先提交的换人标记。
 HTTP_SPEAKER_DELAY_ENABLED=true
 # 从换人当轮起扣住几轮，填正整数。2 表示第 T、T+1 轮暂存，到 T+2 轮可发，WAIT 也算一轮。
 # 若提前再次换人，上一段立即可发，新段从本轮重新计数。收尾请求取回所有剩余正文。
