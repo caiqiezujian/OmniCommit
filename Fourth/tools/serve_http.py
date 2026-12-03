@@ -35,7 +35,8 @@ def main(argv=None):
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--speaker-delay", action=argparse.BooleanOptionalAction, default=True,
-                        help="Delay text at speaker changes (default: enabled). HTTP src always contains plain text.")
+                        help="Hold new speakers and review their combined audio before HTTP delivery "
+                             "(default: enabled). HTTP src always contains plain text.")
     parser.add_argument("--speaker-delay-turns", type=int, default=2,
                         help="Audio turns to hold starting with the switch turn; another switch releases the earlier span")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,

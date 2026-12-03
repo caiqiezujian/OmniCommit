@@ -16,6 +16,7 @@ from fourth_asr.service_session import FourthStreamOptions
 
 
 URL = "/v1/meetings/review"
+pytestmark = pytest.mark.usefixtures("wait_on_speaker_review")
 
 
 class Backend:

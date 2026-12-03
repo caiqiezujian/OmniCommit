@@ -157,6 +157,7 @@ def test_punctuation_only_direct_is_returned_without_counting_or_breaking_matche
     ("我知道", "我" + SPK_CHANGE + "知道"),
     ("Budget", "Bud" + SPK_CHANGE + "get"),
 ])
+@pytest.mark.usefixtures("wait_on_speaker_review")
 def test_leading_or_midturn_speaker_marker_preserves_visible_phrase_key_on_primary_and_retry(text, midturn):
     model = RecordingBackend([DIRECT + text, DIRECT + SPK_CHANGE + text, DIRECT + midturn, WAIT],
                              [DIRECT + midturn])
