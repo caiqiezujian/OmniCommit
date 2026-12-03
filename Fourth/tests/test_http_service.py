@@ -91,6 +91,7 @@ def test_speaker_http_src_and_detailed_history():
 
 
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.usefixtures("unavailable_speaker_review")
 def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(partial):
     class FailingBackend(ReplayBackend):
         def generate(self, messages, audios):

@@ -122,6 +122,7 @@ def test_repetition_journal_explains_trigger_replay_and_packet_result(tmp_path, 
     (SPK_CHANGE + "我知道", ""),
     ("稍等", "稍等"),
 ])
+@pytest.mark.usefixtures("unavailable_speaker_review")
 def test_readable_speaker_markers_preserve_positions_across_repetition_retry(tmp_path, retry, committed):
     first = SPK_CHANGE + "我知道"
     third = "我" + SPK_CHANGE + "知道"

@@ -1,4 +1,4 @@
-"""Check the prompt and real PCM retained for a speaker-delivery-only review."""
+"""Check the audio and prompt used to review and adopt one speaker's words."""
 from pathlib import Path
 import sys
 
@@ -64,3 +64,88 @@ def test_source_uses_exact_retry_prefix_under_both_retention_policies(policy):
     assert before[0] == after[0] == [anchor]
     for a, b in zip(before[1], after[1]):
         np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("aggregate", [DIRECT + "Hello, ", WAIT])
+def test_merge_replaces_provisional_words_and_only_counts_one_authoritative_reply(aggregate):
+    intro = DIRECT + "Intro."
+    tagged = DIRECT + SPK_CHANGE + "Hello, "
+    backend = Backend([intro, tagged, DIRECT + "ich bin Anna", aggregate, DIRECT + "Next."])
+    session = HTTPStreamSession(backend, FourthStreamOptions(enable_recovery=True, recovery_wait_turns=5))
+    session.step(samples(1))
+    session.step(samples(2))
+    source = session.speaker_review_source
+    session.step(samples(3))
+    joined = np.concatenate([samples(2), samples(3), samples(4)])
+    assert session.can_adopt_upcoming_speaker_review(source, joined, 2, 4)
+    session.predecoded_speaker_reply = session.review_speaker_audio(source.history, joined)
+    result = session.step(samples(4))
+    assert result["primary_model_wait"] is (aggregate == WAIT)
+    assert len(backend.calls) == 4 and session.predecoded_speaker_reply is None
+    assert session.adopt_speaker_review(source, joined, aggregate, 2, 4)
+    assert [(t.start, t.end, t.number, t.reply) for t in session.history] == [
+        (0., 1., 1, intro), (1., 4., 4, aggregate)]
+    assert [t.number for t in session._review_waits] == ([4] if aggregate == WAIT else [])
+    assert session.last_text_end == (1. if aggregate == WAIT else 4.)
+    assert session.committed_tail == ("Intro." if aggregate == WAIT else "Intro.Hello, ")
+    assert session.turn_count == 4 and session.heard_seconds == 4.
+    session.step(samples(5))
+    prior, audios = backend.calls[-1]
+    assert prior == [intro, aggregate]
+    assert [len(pcm) for pcm in audios] == [16000, 48000, 16000]
+    np.testing.assert_array_equal(audios[1], joined)
+
+
+def test_adopt_preserves_real_suffix_and_rebases_new_speaker_state():
+    first = DIRECT + SPK_CHANGE + "old"
+    second = DIRECT + SPK_CHANGE + "B"
+    model = Backend([first, DIRECT + " words", second])
+    session = HTTPStreamSession(model, FourthStreamOptions())
+    session.step(samples(1))
+    source = session.speaker_review_source
+    session.step(samples(2))
+    session.step(samples(3))
+    new_source = session.speaker_review_source
+    assert session.adopt_speaker_review(source, np.concatenate([samples(1), samples(2)]), DIRECT + "Revised.", 1, 2)
+    rebased = session.rebase_speaker_source(new_source)
+    assert [t.reply for t in session.history] == [DIRECT + "Revised.", second]
+    assert [t.reply for t in rebased.history] == [DIRECT + "Revised."]
+    assert rebased.prior_state.text_tail == "Revised." and session.committed_tail == "Revised. B"
+    before = session.history.copy()
+    assert not session.adopt_speaker_review(source, samples(1, count=16001), WAIT, 1, 2)
+    assert session.history == before
+
+
+def test_predecoded_reply_is_disarmed_on_bad_audio_and_guarded_wait_is_not_natural_wait():
+    backend = Backend([DIRECT, DIRECT + "Thank you.", WAIT, DIRECT + "Normal"])
+    session = HTTPStreamSession(backend, FourthStreamOptions())
+    for _ in range(2):
+        with pytest.raises(ValueError, match="suppressed"):
+            session.review_speaker_audio((), samples(1))
+    session.predecoded_speaker_reply = session.review_speaker_audio((), samples(1))
+    with pytest.raises(ValueError):
+        session.step(np.zeros(0, dtype="f4"))
+    assert session.predecoded_speaker_reply is None
+    assert session.step(samples(1))["text"] == DIRECT + "Normal"
+
+
+@pytest.mark.parametrize("boundary", ["verified", "gap"])
+def test_preflight_protects_confirmed_history_before_skipping_deadline_decode(boundary):
+    backend = Backend([DIRECT + "Intro", DIRECT + SPK_CHANGE + "A", DIRECT + "Ordinary"])
+    session = HTTPStreamSession(backend, FourthStreamOptions())
+    session.step(samples(1))
+    session.step(samples(2))
+    source = session.speaker_review_source
+    partial = samples(3, count=913)
+    joined = np.concatenate([source.audio, partial])
+    assert session.can_adopt_upcoming_speaker_review(source, joined, 2, 3)
+    assert not session.can_adopt_upcoming_speaker_review(source, source.audio, 2, 3)
+    assert not session.can_adopt_upcoming_speaker_review(source, joined, 2, 4)
+    if boundary == "verified":
+        session.verify_commit(1.5, verified=True)
+    else:
+        session._last_gap_end = 1.5
+    assert not session.can_adopt_upcoming_speaker_review(source, joined, 2, 3)
+    assert session.step(partial, final_chunk=True)["text"] == DIRECT + "Ordinary"
+    assert not session.adopt_speaker_review(source, joined, WAIT, 2, 3)
+    assert len(backend.calls) == 3

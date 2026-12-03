@@ -2,9 +2,11 @@ import pytest
 
 
 @pytest.fixture
-def wait_on_speaker_review(monkeypatch):
-    """Reserve scripted replies for the original decodes in delivery/failure tests."""
+def unavailable_speaker_review(monkeypatch):
+    """Leave scripted backend replies available for the per-turn fallback."""
     from fourth_asr.http_service import HTTPStreamSession
-    from fourth_asr.protocol import WAIT
 
-    monkeypatch.setattr(HTTPStreamSession, "review_speaker_audio", lambda self, history, audio: WAIT)
+    def unavailable(self, history, audio):
+        raise RuntimeError("No merged speaker decode in this per-turn replay")
+
+    monkeypatch.setattr(HTTPStreamSession, "review_speaker_audio", unavailable)

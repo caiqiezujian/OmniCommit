@@ -17,7 +17,7 @@ from fourth_asr.service_session import FourthStreamOptions
 
 STEP = 8000
 BASE = "/v1/meetings/"
-pytestmark = pytest.mark.usefixtures("wait_on_speaker_review")
+pytestmark = pytest.mark.usefixtures("unavailable_speaker_review")
 
 
 def client_for(replies, debug_dir=None, backend_class=ReplayBackend, **options):

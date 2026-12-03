@@ -129,6 +129,7 @@ def test_blocked_echo_survives_another_wait_and_new_transcript_starts_a_new_stre
     assert sum(prefix == DIRECT for prefix, _, _ in model.calls) == 2
 
 
+@pytest.mark.usefixtures("unavailable_speaker_review")
 def test_new_words_in_a_speaker_change_turn_restart_the_count():
     novel = DIRECT + "我知道，我知道，" + SPK_CHANGE + "但是时间变了。"
     retry = DIRECT + SPK_CHANGE + "明天再说"
@@ -157,7 +158,7 @@ def test_punctuation_only_direct_is_returned_without_counting_or_breaking_matche
     ("我知道", "我" + SPK_CHANGE + "知道"),
     ("Budget", "Bud" + SPK_CHANGE + "get"),
 ])
-@pytest.mark.usefixtures("wait_on_speaker_review")
+@pytest.mark.usefixtures("unavailable_speaker_review")
 def test_leading_or_midturn_speaker_marker_preserves_visible_phrase_key_on_primary_and_retry(text, midturn):
     model = RecordingBackend([DIRECT + text, DIRECT + SPK_CHANGE + text, DIRECT + midturn, WAIT],
                              [DIRECT + midturn])
