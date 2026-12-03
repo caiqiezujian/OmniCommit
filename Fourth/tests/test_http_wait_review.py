@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import HTTPStreamSession, create_app
-from fourth_asr.protocol import DIRECT, WAIT
+from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
 from fourth_asr.runtime.streaming import GenerationTruncated
 from fourth_asr.service_session import FourthStreamOptions
 
@@ -62,22 +62,21 @@ def assert_context(call, turns, prior_replies, system):
 
 
 @pytest.mark.parametrize("following, expected", [
-    ([DIRECT + " on."], [" held on."]),
-    ([WAIT, WAIT], ["", " held"]),
+    ([DIRECT + " on."], [" on."]),
+    ([WAIT, WAIT], ["", ""]),
     ([], []),
 ])
-def test_accepted_fifth_wait_commits_to_full_history_and_releases_once(following, expected):
+def test_accepted_fifth_wait_commits_to_full_history_and_returns_immediately(following, expected):
     first = DIRECT + "First."
-    reviewed = DIRECT + " held"
+    reviewed = DIRECT + " Reviewed."
     backend = Backend([first, *([WAIT] * 5), reviewed, *following, DIRECT + " Next."])
     with client_for(backend) as client:
-        assert packet(client, 1, 2, 3, 4, 5, 6) == "First."
+        assert packet(client, 1, 2, 3, 4, 5, 6) == "First. Reviewed."
         turn = latest(client)
         assert (turn["turn"], turn["action"], turn["text"]) == (6, "DIRECT", reviewed)
         assert (turn["recovery"]["mode"], turn["recovery"]["status"]) == ("wait_review", "accepted")
         for i, src in enumerate(expected, 7):
             assert packet(client, i) == src
-        assert client.post(URL + "/end").json() == {"src": "" if following else " held"}
         assert client.post(URL + "/end").json() == {"src": ""}
         assert packet(client, 7 + len(following)) == " Next."
 
@@ -131,24 +130,58 @@ def test_identical_initial_window_consumes_the_episode_without_a_second_decode()
     assert_context(backend.calls[-1], [9, 10], [WAIT], backend.calls[0][1][0])
 
 
-def test_review_and_later_direct_in_same_packet_stay_in_order_until_release():
+def test_review_and_later_direct_in_same_packet_return_in_order():
     first, review, after, next_text = (DIRECT + text for text in ("A", " B", " C", " D"))
     backend = Backend([first, WAIT, WAIT, review, after, WAIT, next_text])
     with client_for(backend, threshold=2) as client:
-        assert packet(client, 1, 2, 3, 4) == "A"
+        assert packet(client, 1, 2, 3, 4) == "A B C"
         assert packet(client, 5) == ""
-        assert packet(client, 6) == " B C D"
+        assert packet(client, 6) == " D"
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[-1], range(1, 7), [first, WAIT, review, after, WAIT], backend.calls[0][1][0])
+
+
+def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately():
+    reviewed = DIRECT + "请核对记录。"
+    changed = DIRECT + SPK_CHANGE + "我来核对。"
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, WAIT, changed, WAIT])
+    with client_for(backend, recovery_mode="merged_audio") as client:
+        assert packet(client, 482) == "开始。"
+        for number in range(483, 487):
+            assert packet(client, number) == ""
+        assert packet(client, 487) == "请核对记录。"
+        assert packet(client, 488) == ""
+        assert packet(client, 489) == "我来核对。"
+        assert latest(client)["transcript_parts"] == [{"text": "我来核对。", "speaker_change": True}]
+        assert packet(client, 490) == ""
+        assert client.post(URL + "/end").json() == {"src": ""}
+    assert_context(backend.calls[-1], [483, 488, 489, 490], [reviewed, WAIT, changed], backend.calls[0][1][0])
+
+
+@pytest.mark.parametrize("following, expected", [
+    ([DIRECT + " 继续。"], ["换我。 继续。"]),
+    ([WAIT, WAIT], ["", "换我。"]),
+])
+def test_speaker_switch_inside_accepted_review_splits_src_and_preserves_model_history(following, expected):
+    reviewed = DIRECT + "说完了。" + SPK_CHANGE + "换我。"
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, *following])
+    with client_for(backend, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2, 3, 4, 5) == "开始。"
+        assert packet(client, 6) == "说完了。"
+        assert latest(client)["text"] == reviewed
+        for number, src in enumerate(expected, 7):
+            assert packet(client, number) == src
+        assert client.post(URL + "/end").json() == {"src": ""}
+    assert_context(backend.calls[7], [2, 7], [reviewed], backend.calls[0][1][0])
 
 
 def test_review_spans_window_cut_without_extending_the_next_primary_window():
     heard = DIRECT + "Heard."
     backend = Backend([DIRECT + "Old.", WAIT, WAIT, WAIT, heard, DIRECT + " More."])
     with client_for(backend, threshold=3, window_seconds=3, discard_seconds=3) as client:
-        assert packet(client, 1, 2, 3, 4) == "Old."
+        assert packet(client, 1, 2, 3, 4) == "Old.Heard."
         assert latest(client)["recovery"]["status"] == "accepted"
-        assert packet(client, 5) == "Heard. More."
+        assert packet(client, 5) == " More."
     system = backend.calls[0][1][0]
     assert_context(backend.calls[3], [4], [], system)
     assert_context(backend.calls[4], [2, 3, 4], [WAIT, WAIT], system)
@@ -159,14 +192,14 @@ def test_merged_review_uses_five_original_chunks_and_extends_that_prompt_on_next
     first, reviewed, following = (DIRECT + text for text in ("First.", " Found", " it."))
     backend = Backend([first, *([WAIT] * 5), reviewed, following])
     with client_for(backend, recovery_mode="merged_audio") as client:
-        assert packet(client, 1, 2, 3, 4, 5, 6) == "First."
+        assert packet(client, 1, 2, 3, 4, 5, 6) == "First. Found"
         row = latest(client)
         assert row["turn"] == 6 and row["text"] == reviewed
         assert (row["start_seconds"], row["end_seconds"]) == (5, 6)
         assert (row["window_start_seconds"], row["retained_audio_seconds"]) == (1, 5)
         assert row["recovery"]["input_mode"] == "merged_audio"
         assert row["recovery"]["status"] == "accepted"
-        assert packet(client, 7) == " Found it."
+        assert packet(client, 7) == " it."
     system = backend.calls[0][1][0]
     assert_context(backend.calls[6], [2], [], system)
     assert_context(backend.calls[7], [2, 7], [reviewed], system)
@@ -215,11 +248,11 @@ def test_merged_review_crosses_a_window_cut_and_later_expires_as_one_audio_item(
     backend = Backend([DIRECT + "Old", DIRECT + " text", WAIT, WAIT, WAIT, heard, WAIT, WAIT])
     with client_for(backend, threshold=3, recovery_mode="merged_audio",
                     window_seconds=4, discard_seconds=4) as client:
-        assert packet(client, 1, 2, 3, 4, 5) == "Old text"
+        assert packet(client, 1, 2, 3, 4, 5) == "Old text Heard"
         reviewed = latest(client)
         assert (reviewed["window_start_seconds"], reviewed["end_seconds"]) == (2, 5)
         assert packet(client, 6) == ""
-        assert packet(client, 7) == " Heard"
+        assert packet(client, 7) == ""
         assert latest(client)["window_start_seconds"] == 6
     system = backend.calls[0][1][0]
     assert_context(backend.calls[4], [5], [], system)

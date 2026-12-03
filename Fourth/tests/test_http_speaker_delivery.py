@@ -106,7 +106,7 @@ def test_two_audio_waits_release_held_text_across_packet_boundaries(tmp_path, fi
 
 def test_one_wait_then_direct_delivers_held_text_with_the_new_direct(tmp_path):
     split = DIRECT + "First." + SPK_CHANGE + " Second"
-    next_split = DIRECT + SPK_CHANGE + " speaker." + SPK_CHANGE + " Third."
+    next_split = DIRECT + " speaker." + SPK_CHANGE + " Third."
     with client_for([WAIT, split, WAIT, next_split, WAIT], tmp_path) as client:
         assert_src(packet(client, "one-wait", 2 * STEP), "First.")
         assert_src(packet(client, "one-wait"), "")
@@ -148,16 +148,56 @@ def test_decode_gap_breaks_the_wait_streak_for_held_speaker_text(tmp_path):
     assert (released["释放原因"], released["触发释放轮"], released["暂存后WAIT轮"]) == ("连续两轮WAIT", 5, [4, 5])
 
 
-def test_split_between_direct_turns_holds_entire_suffix_for_its_meeting():
+def test_leading_change_releases_previous_text_and_counts_two_new_waits(tmp_path):
+    first = DIRECT + "A." + SPK_CHANGE + " B."
+    next_person = DIRECT + SPK_CHANGE + " C."
+    replies = [first, WAIT, next_person, WAIT, WAIT]
+    with client_for(replies, tmp_path) as client:
+        assert_src(packet(client, "boundary"), "A.")
+        assert_src(packet(client, "boundary"), "")
+        assert_src(packet(client, "boundary"), " B.")
+        assert_src(packet(client, "boundary"), "")
+        assert_src(packet(client, "boundary"), " C.")
+        assert_src(client.post(BASE + "boundary/end"), "")
+
+    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
+    assert len(calls) == len(replies)
+    assert [msg["content"] for msg in calls[-1]["messages"] if msg["role"] == "assistant"] == replies[:-1]
+    releases = [row for row in journal(tmp_path, "events.jsonl")
+                if row["事件"] == "换人延迟回包" and row.get("释放原因")]
+    assert [(row["包"], row["本次返回正文"], row["本包结束后暂存"]) for row in releases] == [
+        (3, " B.", " C."), (5, " C.", "")]
+
+
+def test_multiple_switches_remain_in_order_across_packets_and_meetings():
     replies = [DIRECT + SPK_CHANGE + "Hello.", WAIT,
                DIRECT + SPK_CHANGE + " One." + SPK_CHANGE + " Two.", DIRECT + " Three.",
-               DIRECT + "Other.", DIRECT + SPK_CHANGE + " Four."]
+               DIRECT + "Other.", DIRECT + SPK_CHANGE + " Four.", WAIT, WAIT]
     with client_for(replies) as client:
         assert_src(packet(client, "A", 4 * STEP), "Hello.")
         assert_src(packet(client, "B"), "Other.")
         assert_src(client.post(BASE + "B/end"), "")
-        assert_src(packet(client, "A"), " One. Two. Three. Four.")
+        assert_src(packet(client, "A"), " One.")
+        assert_src(packet(client, "A"), " Two. Three.")
+        assert_src(packet(client, "A"), " Four.")
         assert_src(client.post(BASE + "A/end"), "")
+
+
+def test_end_drains_several_pending_speaker_spans_once():
+    with client_for([DIRECT + "A" + SPK_CHANGE + " B" + SPK_CHANGE + " C"]) as client:
+        assert_src(packet(client, "end-many"), "A")
+        assert_src(client.post(BASE + "end-many/end"), " B C")
+        assert_src(client.post(BASE + "end-many/end"), "")
+
+
+def test_buffer_only_packet_can_deliver_a_completed_speaker_without_creating_a_wait():
+    first = DIRECT + "A" + SPK_CHANGE + " B" + SPK_CHANGE + " C"
+    with client_for([first, WAIT, DIRECT + " continued"]) as client:
+        assert_src(packet(client, "buffered"), "A")
+        assert_src(packet(client, "buffered", STEP // 2), " B")
+        assert_src(packet(client, "buffered", STEP // 2), "")
+        assert_src(packet(client, "buffered"), " C continued")
+        assert_src(client.post(BASE + "buffered/end"), "")
 
 
 def test_two_turn_packets_release_russian_opening_with_next_direct(tmp_path):

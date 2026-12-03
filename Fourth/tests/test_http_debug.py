@@ -42,8 +42,8 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
             response = post_samples(client, np.full(16000, i / 16, dtype=np.float32))
             assert response.status_code == 200
             if i == 8:
-                assert response.json() == {"src": ""}
-        assert response.json() == {"src": "eightnine" if status == "accepted" else "nine"}
+                assert response.json() == {"src": "eight" if status == "accepted" else ""}
+        assert response.json() == {"src": "nine"}
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["动作"] for r in rows[3:7]] == ["WAIT"] * 4
     assert [r["轮"] for r in rows if "连续WAIT复核" in r] == [8]
@@ -74,8 +74,8 @@ def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
             assert post_samples(client, pcm).json() == {"src": ""}
         for _ in range(2):
             assert client.post(URL + "/end").json() == {"src": ""}
-        assert post_samples(client, pcm).json() == {"src": ""}
-        assert client.post(URL + "/end").json() == {"src": "continued"}
+        assert post_samples(client, pcm).json() == {"src": "continued"}
+        assert client.post(URL + "/end").json() == {"src": ""}
     calls = [row for row in read_archive(tmp_path) if row["event"] == "model_call"]
     assert [r["turn"] for r in calls] == [*range(1, 7), 6]
     assert calls[-1]["kind"] == "wait_review" and calls[-1]["prefix"] == ""
