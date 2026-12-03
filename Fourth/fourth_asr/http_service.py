@@ -34,6 +34,7 @@ from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .recovery import novel_continuation
+from .runtime.audio_identity import snapshot_audio
 from .runtime.streaming import ContextBudgetError, GenerationTruncated, SAMPLE_RATE
 from .service_session import FourthStreamSession
 
@@ -161,7 +162,9 @@ class HTTPStreamSession(FourthStreamSession):
         self._review_waits.clear()
         self._review_locked = True
         number = self.turn_count + 1
-        info = {"mode": "wait_review", "wait_threshold": self.options.recovery_wait_turns,
+        merged = self.options.recovery_mode == "merged_audio"
+        info = {"mode": "wait_review", "input_mode": self.options.recovery_mode, "merged_history": False,
+                "wait_threshold": self.options.recovery_wait_turns,
                 "start_turn": prior[0].number if prior else number, "end_turn": number,
                 "start_seconds": prior[0].start if prior else self.heard_seconds,
                 "end_seconds": self.heard_seconds + source_samples / SAMPLE_RATE,
@@ -169,12 +172,17 @@ class HTTPStreamSession(FourthStreamSession):
         primary["recovery"] = info
         # These are the actual committed AudioTurn objects from this session.
         # The same sequence and current PCM imply byte-identical inputs.
-        if len(prior) == len(history) and all(a is b for a, b in zip(prior, history)):
+        same_items = len(prior) == len(history) and all(a is b for a, b in zip(prior, history))
+        if same_items and (not merged or not prior):
             info.update(status="skipped_identical", reason="same_prompt")
             return generated, primary
 
         try:
-            messages, audios = self._context(prior, pcm)
+            if merged:
+                review_audio = self._merge_wait_audio(prior, pcm, source_samples)
+                messages, audios = self._context([], review_audio)
+            else:
+                messages, audios = self._context(prior, pcm)
             retry = self.backend.generate(messages, audios)
             raw = retry.get("text") if isinstance(retry, dict) else retry
             info["retry_text"] = raw
@@ -196,6 +204,9 @@ class HTTPStreamSession(FourthStreamSession):
                 primary["output_guard"] = guard
             elif raw == WAIT:
                 info["status"] = "wait"
+                if merged:
+                    primary["_merged_review_audio"] = review_audio
+                    return retry, primary
             else:
                 candidate = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
                 _, reason = novel_continuation(candidate, self.committed_tail, has_overlap=False)
@@ -204,8 +215,34 @@ class HTTPStreamSession(FourthStreamSession):
                 else:
                     info["status"] = "accepted"
                     parsed["recovery"] = info
+                    if merged:
+                        parsed["_merged_review_audio"] = review_audio
                     return retry, parsed
         return generated, primary
+
+    @staticmethod
+    def _merge_wait_audio(prior, pcm, source_samples):
+        if not prior:
+            return pcm
+        # A pause can flush a padded short turn. Join only its real samples so
+        # that the review hears exactly the source interval shown in the journal.
+        pieces = [t.audio[:round((t.end - t.start) * SAMPLE_RATE)] for t in prior]
+        joined = np.concatenate([*pieces, pcm[:source_samples]])
+        if len(joined) < len(pcm):
+            joined = np.pad(joined, (0, len(pcm) - len(joined)))
+        return snapshot_audio(joined)
+
+    def _append_audio_turn(self, turn, parsed):
+        review_audio = parsed.pop("_merged_review_audio", None)
+        if review_audio is None:
+            super()._append_audio_turn(turn, parsed)
+            return
+        # The output guards have accepted this reply. Extend the exact review
+        # prompt on the next request, including the same immutable acoustic item.
+        info = parsed["recovery"]
+        self.evicted_this_turn |= bool(self.history)
+        self.history[:] = [replace(turn, start=info["start_seconds"], audio=review_audio)]
+        info["merged_history"] = True
 
     def _guard_repeated(self, generated, parsed, history, pcm):
         if parsed["action"] is None or "thank_you_confirmed_after" in parsed:
@@ -960,6 +997,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 "repetition_turns": repetition_turns,
                 "gap_recovery": options.enable_recovery and options.protocol in ("speaker", "explicit"),
                 "recovery_wait_turns": options.recovery_wait_turns,
+                "recovery_mode": options.recovery_mode,
                 "chunk_seconds": options.chunk_seconds, "window_seconds": options.window_seconds,
                 "discard_seconds": options.discard_seconds,
                 "max_meetings": max_meetings, "active_meetings": len(active),

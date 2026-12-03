@@ -179,6 +179,9 @@ class StreamSession:
     def _decode_audio_turn(self, history, pcm, source_samples, final_chunk):
         return self._decode_turn(history, pcm, False)
 
+    def _append_audio_turn(self, turn, parsed):
+        self.history.append(turn)
+
     def _decode_turn(self, history, pcm, end_of_audio):
         try:
             generated, parsed = self._generate_turn(history, pcm, end_of_audio)
@@ -321,14 +324,16 @@ class StreamSession:
                 self.history.clear()
                 self.evicted_this_turn = True
         elif not end_of_audio:
-            self.history.append(AudioTurn(start, self.heard_seconds, pcm, parsed["text"], number=self.turn_count))
+            turn = AudioTurn(start, self.heard_seconds, pcm, parsed["text"], number=self.turn_count)
+            self._append_audio_turn(turn, parsed)
         if not end_of_audio:
             self._short_tail = short_chunk or final_chunk
         else:
             self.closed = True
         if self.options.context_policy == "window":
             head = self.history[0].start if self.history else self.heard_seconds
-            policy_stats = dict(window_start_seconds=head, discarded_seconds=head - previous_start)
+            # A WAIT review can restore audio from before the previous window.
+            policy_stats = dict(window_start_seconds=head, discarded_seconds=max(0., head - previous_start))
         else:
             policy_stats = dict(unverified_audio_seconds=self.heard_seconds - self.verified_commit_seconds,
                                 heuristic_eviction=self.heuristic_eviction, inferred_commit_seconds=self.inferred_commit_seconds)

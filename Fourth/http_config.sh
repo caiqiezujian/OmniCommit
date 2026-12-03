@@ -9,9 +9,12 @@ ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-06324
 
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
-# 第 5 次连续自然 WAIT 当轮复核最近 5 轮。保留前 4 个 WAIT，第 5 段音频让模型自由作答。
+# 第 5 次连续自然 WAIT 当轮复核最近 5 轮，让模型自行决定 WAIT 或 DIRECT。
 # 同一段连续 WAIT 只触发一次。直到模型提交有效正文，才允许下一段连续 WAIT 再次触发。
 RECOVERY_WAIT_TURNS=5
+# 方案 1 merged_audio：将这几轮拼成一段音频。复核有效时，下一轮从“整段音频 + 复核结果”接着推。
+# 方案 2 per_turn：复核输入逐秒排列，中间保留 WAIT。下一轮沿用原会议窗口和本轮最终回复。
+RECOVERY_MODE=merged_audio
 
 # 跨轮重复看“有几轮说了同一句”。每个有正文的轮次最多计一次，跳过 WAIT，忽略换人标记。
 # 例如「我知道」→ WAIT →「我知道，我知道」→ WAIT →「我知道」：最后一轮是第 3 次。
@@ -68,7 +71,7 @@ HTTP_ARGS=(
   --repeat-early-stop-count "$HTTP_REPEAT_EARLY_STOP_COUNT"
   # 允许 vLLM 复用相同输入前缀的 KV 缓存。窗口裁剪后按实际前缀匹配。关闭用 --no-prefix-caching。
   --prefix-caching
-  # 分别传入连续模型 WAIT 的恢复轮数和跨轮重复的重推阈值。
+  # 连续 WAIT 的复核轮数，以及跨轮正文重复的重推阈值。
   --recovery-wait-turns "$RECOVERY_WAIT_TURNS"
   --repetition-turns "$REPETITION_TURNS"
   # 同时保留多少个会议的状态和历史。两次发包之间的会议也占名额。

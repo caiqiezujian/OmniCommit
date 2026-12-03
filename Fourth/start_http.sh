@@ -10,6 +10,9 @@ if (( $# == 0 )); then
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
   source ./http_config.sh
   export CUDA_VISIBLE_DEVICES
+  if [[ -v RECOVERY_MODE ]]; then
+    HTTP_ARGS+=(--recovery-mode "$RECOVERY_MODE")
+  fi
   if [[ -v HTTP_EVENT_LOG_MODE ]]; then
     HTTP_ARGS+=(--event-log-mode "$HTTP_EVENT_LOG_MODE")
   fi

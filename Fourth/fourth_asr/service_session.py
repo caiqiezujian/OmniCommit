@@ -24,12 +24,15 @@ class FourthStreamOptions(StreamOptions):
     recovery_voiced_seconds: float = 2.4
     recovery_overlap_seconds: float = .8
     recovery_window_seconds: float = 6.4
+    recovery_mode: str = "per_turn"  # Fourth HTTP WAIT review
 
     def __post_init__(self):
         super().__post_init__()
         get_protocol(self.protocol)
         if type(self.recovery_wait_turns) is not int or self.recovery_wait_turns < 1:
             raise ValueError("recovery_wait_turns must be a positive integer")
+        if self.recovery_mode not in ("per_turn", "merged_audio"):
+            raise ValueError("recovery_mode must be per_turn or merged_audio")
 
 
 class FourthStreamSession(StreamSession):

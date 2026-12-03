@@ -78,7 +78,7 @@ class DebugBackend:
         finally:
             if self.saw_length and self.length_observer:
                 try:
-                    self.length_observer(self.primary_attempts + self.forced_attempts, messages, audios,
+                    self.length_observer(self.primary_attempts + self.forced_attempts, kind, messages, audios,
                                          prefix, failure, round((time.perf_counter() - started) * 1000, 1))
                 except Exception:
                     logger.exception("Failed to journal a length-limited decode")

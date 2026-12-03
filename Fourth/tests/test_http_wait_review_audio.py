@@ -18,8 +18,9 @@ from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend, SAM
 from fourth_asr.service_session import FourthStreamOptions
 
 
-def api(root, engine, *, window=60, log_mode="readable"):
-    options = FourthStreamOptions(enable_recovery=True, window_seconds=window, discard_seconds=min(50, window))
+def api(root, engine, *, window=60, log_mode="readable", recovery_mode="per_turn"):
+    options = FourthStreamOptions(enable_recovery=True, recovery_mode=recovery_mode,
+                                  window_seconds=window, discard_seconds=min(50, window))
     return TestClient(create_app(lambda: engine, options, debug_dir=root, event_log_mode=log_mode))
 
 
@@ -42,13 +43,15 @@ def check_wav(path, expected):
 
 
 @pytest.mark.parametrize("mode", ["readable", "detailed"])
-def test_backfills_original_turns_across_window_roll_and_records_later_direct_gap_and_short_tail(tmp_path, mode):
+@pytest.mark.parametrize("recovery_mode", ["merged_audio", "per_turn"])
+def test_backfills_original_turns_across_window_roll_and_records_later_direct_gap_and_short_tail(
+        tmp_path, mode, recovery_mode):
     # The primary window on turn 6 has already discarded some of the four triggering WAITs.
     model = ReplayBackend([DIRECT + "start"] + [WAIT] * 6 + [DIRECT + "next", "invalid", WAIT])
     wave = np.linspace(-.49, .83, 8 * SAMPLE_RATE + 27, dtype=np.float32)
     wave[::89] = 1e-10
     meeting = tmp_path / "record"
-    with api(tmp_path, model, window=3, log_mode=mode) as client:
+    with api(tmp_path, model, window=3, log_mode=mode, recovery_mode=recovery_mode) as client:
         upload(client, "record", wave[:4 * SAMPLE_RATE + 53])
         upload(client, "record", wave[4 * SAMPLE_RATE + 53:5 * SAMPLE_RATE])
         assert not list(meeting.rglob("*.wav"))
@@ -66,7 +69,16 @@ def test_backfills_original_turns_across_window_roll_and_records_later_direct_ga
     trigger, = events(journal, "开始保存音频")
     assert (trigger["原因"], trigger["触发轮"], trigger["触发音频轮次"]) == ("连续WAIT复核", 6, [2, 6])
     assert [entry["轮"] for entry in trigger["回补音频"]] == list(range(2, 7))
-    assert rows[5]["连续WAIT复核"]["状态"] == "wait"
+    review = rows[5]["连续WAIT复核"]
+    assert (review["状态"], review["复核方式"]) == ("wait", recovery_mode)
+    assert review["已将复核音频合为一轮历史"] == (recovery_mode == "merged_audio")
+    assert rows[5]["新增音频_s"] == [5, 6]
+    if mode == "detailed":
+        trace = list(map(json.loads, (journal.parent / "trace.jsonl").read_text(encoding="utf-8").splitlines()))
+        call, = [r for r in trace if r["event"] == "model_call" and r["kind"] == "wait_review"]
+        assert call["audio_samples"] == ([5 * SAMPLE_RATE] if recovery_mode == "merged_audio" else [SAMPLE_RATE] * 5)
+        detail, = [r["turn_result"]["recovery"] for r in trace if r["event"] == "turn_finished" and r["turn"] == 6]
+        assert detail["input_mode"] == recovery_mode and detail["merged_history"] == review["已将复核音频合为一轮历史"]
     assert [row["动作"] for row in rows[-3:]] == ["DIRECT", "解码缺口", "WAIT"]
     session_id = events(journal, "收包")[0]["请求号"]
     previous = [f["音频文件"] for f in trigger["回补音频"][:-1]]
@@ -129,18 +141,40 @@ def test_first_five_waits_capture_even_when_review_prompt_identical_and_id_is_re
     assert not (tmp_path / "isolated" / "audio").exists()
 
 
-def test_capped_review_journal_includes_waits_already_evicted_from_primary_window(tmp_path):
+@pytest.mark.parametrize("mode", ["merged_audio", "per_turn"])
+def test_capped_review_journal_includes_waits_already_evicted_from_primary_window(tmp_path, mode):
     class CappedReview(ReplayBackend):
         def generate(self, messages, audios):
-            if len(audios) == 5:
+            if len(audios) == 5 or len(audios[-1]) == 5 * SAMPLE_RATE:
                 raise GenerationTruncated("test", 32, 20, 32, 100)
             return super().generate(messages, audios)
 
-    with api(tmp_path, CappedReview([DIRECT + "start"] + [WAIT] * 5), window=2) as client:
+    with api(tmp_path, CappedReview([DIRECT + "start"] + [WAIT] * 5), window=2, recovery_mode=mode) as client:
         upload(client, "cap", np.zeros(6 * SAMPLE_RATE, dtype=np.float32))
     journal, = (tmp_path / "cap").glob("*/events.jsonl")
     capped, = events(journal, "解码触顶")
-    assert (capped["轮"], capped["第几次推理"], capped["历史范围_s"]) == (6, 2, [1, 5])
-    assert [r["轮"] for r in capped["最近历史输出"]] == [3, 4, 5]
+    assert (capped["轮"], capped["第几次推理"], capped["复核方式"], capped["复核音频_s"]) == (6, 2, mode, [1, 6])
+    assert capped["当前音频_s"] == [5, 6]
+    assert capped["历史范围_s"] == ([] if mode == "merged_audio" else [1, 5])
+    assert [r["轮"] for r in capped["最近历史输出"]] == ([] if mode == "merged_audio" else [3, 4, 5])
     row = events(journal, "逐轮")[-1]
     assert row["连续WAIT复核"]["状态"] == "truncated"
+    assert not row["连续WAIT复核"]["已将复核音频合为一轮历史"]
+
+
+def test_next_capped_model_call_reports_full_merged_history_and_current_one_second(tmp_path):
+    class CapAfterReview(ReplayBackend):
+        def generate(self, messages, audios):
+            if len(audios) == 2 and len(audios[0]) == 5 * SAMPLE_RATE:
+                raise GenerationTruncated("test", 32, 20, 32, 100)
+            return super().generate(messages, audios)
+
+    engine = CapAfterReview([DIRECT + "start"] + [WAIT] * 5 + [DIRECT + "reviewed", WAIT])
+    with api(tmp_path, engine, recovery_mode="merged_audio") as client:
+        upload(client, "next", np.zeros(7 * SAMPLE_RATE, dtype=np.float32))
+    journal, = (tmp_path / "next").glob("*/events.jsonl")
+    change = events(journal, "窗口裁剪")[0]
+    assert (change["原因"], change["移出旧历史_s"]) == ("连续WAIT复核后采用合并音频历史", [0, 1])
+    capped, = events(journal, "解码触顶")
+    assert (capped["轮"], capped["历史范围_s"], capped["当前音频_s"]) == (7, [1, 6], [6, 7])
+    assert capped["最近历史输出"] == [{"轮": 6, "文本": DIRECT + "reviewed"}]

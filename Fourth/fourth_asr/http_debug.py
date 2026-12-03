@@ -30,7 +30,7 @@ class LengthJournal:
         self.capped = False
         self.retry = None
 
-    def __call__(self, attempt, messages, audios, prefix, error, elapsed):
+    def __call__(self, attempt, kind, messages, audios, prefix, error, elapsed):
         # Match the actual prompt's waveforms, including shortened retries and omitted WAITs.
         by_audio = {id(t.audio): t for t in self.session.history}
         by_audio.update((id(t.audio), t) for t in self.review_history)
@@ -59,6 +59,10 @@ class LengthJournal:
         fields = {"轮": self.turn, "第几次推理": attempt, "当前音频_s": self.interval,
                   "历史范围_s": span, "最近历史输出": replies[-3:], "生成token": error.generated_tokens,
                   "上限token": error.max_new_tokens, "耗时_ms": elapsed, "未提交的完整候选": text}
+        if kind == "wait_review":
+            fields["复核方式"] = self.session.options.recovery_mode
+            start = self.review_history[0].start if self.review_history else self.interval[0]
+            fields["复核音频_s"] = [round(start, 7), self.interval[1]]
         if prefix:
             fields["预填前缀"] = prefix
         last_spoken = next((reply for reply in reversed(replies) if reply["文本"] != WAIT), None)
@@ -178,6 +182,8 @@ def window_change_fields(result):
         reason = "窗口达到上限"
     if result.get("repetition", {}).get("history_cropped"):
         reason = "重复正文触发局部窗口"
+    if result.get("recovery", {}).get("merged_history"):
+        reason = "连续WAIT复核后采用合并音频历史"
 
     def interval(begin, stop):
         return [round(begin, 7), round(stop, 7)] if begin < stop else None
@@ -193,6 +199,7 @@ def window_change_fields(result):
 
 def wait_review_fields(recovery, action, display_text):
     fields = {"触发阈值_WAIT轮": recovery["wait_threshold"],
+              "复核方式": recovery["input_mode"], "已将复核音频合为一轮历史": recovery["merged_history"],
               "复核音频轮次": [recovery["start_turn"], recovery["end_turn"]],
               "复核音频_s": [round(recovery["start_seconds"], 7), round(recovery["end_seconds"], 7)],
               "首次候选": recovery["primary_text"], "复核候选": recovery.get("retry_text"),

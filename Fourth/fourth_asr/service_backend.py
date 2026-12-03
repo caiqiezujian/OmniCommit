@@ -49,4 +49,7 @@ def validate_manifest(tokenizer, manifest):
 
 def build_backend(args, *, engine_factory=None):
     from .runtime.stream_cli import build_backend as load_backend
-    return load_backend(args, manifest_validator=validate_manifest, engine_factory=engine_factory)
+    options = {}
+    if getattr(args, "enable_recovery", False) and getattr(args, "recovery_mode", None) == "merged_audio":
+        options["max_audio_item_seconds"] = args.chunk_seconds * args.recovery_wait_turns
+    return load_backend(args, manifest_validator=validate_manifest, engine_factory=engine_factory, **options)

@@ -18,7 +18,7 @@ import pytest
     ("speaker", [], (64, 4352), 64, 5),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4",
-                  "--save-wait-audio", "--recovery-wait-turns", "3",
+                  "--save-wait-audio", "--recovery-wait-turns", "3", "--recovery-mode", "merged_audio",
                   "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8),
     ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0),
 ])
@@ -51,6 +51,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     def inspect(factory, options, **limits):
         assert options.protocol == protocol and options.enable_recovery
         assert options.recovery_wait_turns == (3 if "--recovery-wait-turns" in extra else 5)
+        assert options.recovery_mode == ("merged_audio" if "--recovery-mode" in extra else "per_turn")
         assert limits["repetition_turns"] == (4 if "--repetition-turns" in extra else 3)
         assert limits["repeat_early_stop_count"] == expected_repeats
         assert options.chunk_seconds == 1 and options.context_policy == "window"
@@ -77,7 +78,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     factory = engine.call_args.kwargs["engine_factory"]
     assert factory.func is vllm_backend.create_async_engine and factory.keywords["collect_request_metrics"] is True
     assert engine.call_args.kwargs["max_audio_turns"] == 60
-    assert engine.call_args.kwargs["max_audio_seconds"] == 1
+    assert engine.call_args.kwargs["max_audio_seconds"] == (3 if "--recovery-mode" in extra else 1)
     assert engine.call_args.kwargs["max_batch_size"] == 6
     run.assert_called_once_with("app", host="127.0.0.1", port=18892, workers=1)
     assert json.loads(request_log.read_text(encoding="utf-8"))["event"] == "test_event"
@@ -128,6 +129,7 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert args[args.index("--chunk-ms") + 1] == "1000"
     assert "--recovery" in args and "--no-recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "5"
+    assert args[args.index("--recovery-mode") + 1] == "merged_audio"
     assert args[args.index("--repetition-turns") + 1] == "3"
     assert args[args.index("--max-new-tokens") + 1] == "64"
     assert args[args.index("--forced-max-new-tokens") + 1] == "64"
@@ -144,6 +146,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"HTTP_SAVE_WAIT_AUDIO=false", b"HTTP_SAVE_WAIT_AUDIO=true")
     config = config.replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
     config = config.replace(b"RECOVERY_WAIT_TURNS=5", b"RECOVERY_WAIT_TURNS=3")
+    config = config.replace(b"RECOVERY_MODE=merged_audio", b"RECOVERY_MODE=per_turn")
     config = config.replace(b"REPETITION_TURNS=3", b"REPETITION_TURNS=4")
     config = config.replace(b"\nMAX_NEW_TOKENS=64", b"\nMAX_NEW_TOKENS=100")
     config = config.replace(b"FORCED_MAX_NEW_TOKENS=64", b"FORCED_MAX_NEW_TOKENS=40")
@@ -154,6 +157,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     assert args.count("--save-wait-audio") == 1
     assert "--no-recovery" in args and "--recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "3"
+    assert args[args.index("--recovery-mode") + 1] == "per_turn"
     assert args[args.index("--repetition-turns") + 1] == "4"
     assert args[args.index("--max-new-tokens") + 1] == "100"
     assert args[args.index("--forced-max-new-tokens") + 1] == "40"

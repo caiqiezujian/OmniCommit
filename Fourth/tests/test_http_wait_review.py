@@ -9,7 +9,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fourth_asr.http_service import create_app
+from fourth_asr.http_service import HTTPStreamSession, create_app
 from fourth_asr.protocol import DIRECT, WAIT
 from fourth_asr.runtime.streaming import GenerationTruncated
 from fourth_asr.service_session import FourthStreamOptions
@@ -22,10 +22,12 @@ class Backend:
     def __init__(self, replies):
         self.replies = iter(replies)
         self.calls = []
+        self.audio_calls = []
 
     def generate(self, messages, audios):
         ids = [round(float(audio[0]) * 32768) for audio in audios]
         self.calls.append((ids, [(m["role"], m["content"]) for m in messages]))
+        self.audio_calls.append(tuple(audios))
         reply = next(self.replies)
         if isinstance(reply, Exception):
             raise reply
@@ -151,3 +153,96 @@ def test_review_spans_window_cut_without_extending_the_next_primary_window():
     assert_context(backend.calls[3], [4], [], system)
     assert_context(backend.calls[4], [2, 3, 4], [WAIT, WAIT], system)
     assert_context(backend.calls[5], [4, 5], [heard], system)
+
+
+def test_merged_review_uses_five_original_chunks_and_extends_that_prompt_on_next_request():
+    first, reviewed, following = (DIRECT + text for text in ("First.", " Found", " it."))
+    backend = Backend([first, *([WAIT] * 5), reviewed, following])
+    with client_for(backend, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2, 3, 4, 5, 6) == "First."
+        row = latest(client)
+        assert row["turn"] == 6 and row["text"] == reviewed
+        assert (row["start_seconds"], row["end_seconds"]) == (5, 6)
+        assert (row["window_start_seconds"], row["retained_audio_seconds"]) == (1, 5)
+        assert row["recovery"]["input_mode"] == "merged_audio"
+        assert row["recovery"]["status"] == "accepted"
+        assert packet(client, 7) == " Found it."
+    system = backend.calls[0][1][0]
+    assert_context(backend.calls[6], [2], [], system)
+    assert_context(backend.calls[7], [2, 7], [reviewed], system)
+    (review_pcm,) = backend.audio_calls[6]
+    original = np.concatenate([call[-1] for call in backend.audio_calls[1:6]])
+    np.testing.assert_array_equal(review_pcm, original)
+    np.testing.assert_array_equal(backend.audio_calls[7][0], review_pcm)
+
+
+def test_merged_wait_at_session_start_is_reviewed_once_until_real_direct():
+    direct = DIRECT + "Hello"
+    backend = Backend([WAIT, WAIT, WAIT, WAIT, WAIT, WAIT, direct, WAIT, WAIT, WAIT])
+    with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2) == ""
+        assert latest(client)["recovery"]["status"] == "wait"
+        assert packet(client, 3, 4, 5) == ""
+        assert all("recovery" not in row for row in client.get(URL + "/result").json()["turns"])
+        assert packet(client, 6) == "Hello"
+        assert packet(client, 7, 8) == ""
+        assert latest(client)["recovery"]["status"] == "wait"
+    system = backend.calls[0][1][0]
+    assert len(backend.calls) == 10
+    assert_context(backend.calls[2], [1], [], system)
+    assert_context(backend.calls[3], [1, 3], [WAIT], system)
+    assert_context(backend.calls[-1], [7], [], system)
+    np.testing.assert_array_equal(backend.audio_calls[3][0], np.concatenate([
+        backend.audio_calls[0][-1], backend.audio_calls[1][-1]]))
+
+
+@pytest.mark.parametrize("candidate,status", [
+    (DIRECT + "Old.", "rejected"),
+    (GenerationTruncated("test", 8, 12, 8, 20), "truncated"),
+])
+def test_failed_merged_review_keeps_primary_prompt(candidate, status):
+    first = DIRECT + "Old."
+    backend = Backend([first, WAIT, WAIT, candidate, WAIT])
+    with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2, 3) == "Old."
+        assert latest(client)["recovery"]["status"] == status
+        assert packet(client, 4) == ""
+    assert_context(backend.calls[-1], range(1, 5), [first, WAIT, WAIT], backend.calls[0][1][0])
+
+
+def test_merged_review_crosses_a_window_cut_and_later_expires_as_one_audio_item():
+    heard = DIRECT + " Heard"
+    backend = Backend([DIRECT + "Old", DIRECT + " text", WAIT, WAIT, WAIT, heard, WAIT, WAIT])
+    with client_for(backend, threshold=3, recovery_mode="merged_audio",
+                    window_seconds=4, discard_seconds=4) as client:
+        assert packet(client, 1, 2, 3, 4, 5) == "Old text"
+        reviewed = latest(client)
+        assert (reviewed["window_start_seconds"], reviewed["end_seconds"]) == (2, 5)
+        assert packet(client, 6) == ""
+        assert packet(client, 7) == " Heard"
+        assert latest(client)["window_start_seconds"] == 6
+    system = backend.calls[0][1][0]
+    assert_context(backend.calls[4], [5], [], system)
+    assert_context(backend.calls[5], [3], [], system)
+    np.testing.assert_array_equal(backend.audio_calls[5][0],
+                                  np.concatenate([call[-1] for call in backend.audio_calls[2:5]]))
+    assert_context(backend.calls[6], [3, 6], [heard], system)
+    assert_context(backend.calls[7], [7], [], system)
+
+
+def test_merged_review_omits_pause_padding_from_middle_and_end_of_source_audio():
+    # A pause can flush a sub-500 ms PCM turn. The streaming prompt pads it for
+    # decoding, but the real recording and its serving clock have no such gap.
+    source = [np.full(size, value, np.float32)
+              for size, value in [(16000, .1), (3200, .2), (16000, .3), (4800, .4)]]
+    backend = Backend([DIRECT + "Start", WAIT, WAIT, WAIT, WAIT, DIRECT + "Next"])
+    options = FourthStreamOptions(enable_recovery=True, recovery_wait_turns=3, recovery_mode="merged_audio")
+    session = HTTPStreamSession(backend, options)
+    for wave in source:
+        result = session.step(wave, final_chunk=len(wave) < 16000)
+    assert result["turn"] == 4 and result["recovery"]["status"] == "wait"
+    assert (result["start_seconds"], result["end_seconds"]) == pytest.approx((2.2, 2.5))
+    assert (result["window_start_seconds"], result["retained_audio_seconds"]) == pytest.approx((1, 1.5))
+    session.step(source[0])
+    for call in (backend.audio_calls[4], backend.audio_calls[5]):
+        np.testing.assert_array_equal(call[0], np.concatenate(source[1:]))
