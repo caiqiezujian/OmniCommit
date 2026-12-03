@@ -13,6 +13,16 @@ if (( $# == 0 )); then
   if [[ -v RECOVERY_MODE ]]; then
     HTTP_ARGS+=(--recovery-mode "$RECOVERY_MODE")
   fi
+  if [[ -v HTTP_SPEAKER_DELAY_ENABLED ]]; then
+    case "$HTTP_SPEAKER_DELAY_ENABLED" in
+      true) HTTP_ARGS+=(--speaker-delay) ;;
+      false) HTTP_ARGS+=(--no-speaker-delay) ;;
+      *) echo 'HTTP_SPEAKER_DELAY_ENABLED must be true or false' >&2; exit 2 ;;
+    esac
+  fi
+  if [[ -v HTTP_SPEAKER_DELAY_TURNS ]]; then
+    HTTP_ARGS+=(--speaker-delay-turns "$HTTP_SPEAKER_DELAY_TURNS")
+  fi
   if [[ -v HTTP_EVENT_LOG_MODE ]]; then
     HTTP_ARGS+=(--event-log-mode "$HTTP_EVENT_LOG_MODE")
   fi

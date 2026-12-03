@@ -34,6 +34,10 @@ def main(argv=None):
     parser.add_argument("--window-seconds", type=float, default=FourthStreamOptions.window_seconds)
     parser.add_argument("--discard-seconds", type=float, default=FourthStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
+    parser.add_argument("--speaker-delay", action=argparse.BooleanOptionalAction, default=True,
+                        help="Hold new speaker text and return its speaker marker when delivered (default: enabled)")
+    parser.add_argument("--speaker-delay-turns", type=int, default=2,
+                        help="Audio turns to hold starting with the switch turn; another switch releases the earlier span")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
                         help="Review the recent audio at the WAIT threshold, once until new text")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
@@ -69,6 +73,8 @@ def main(argv=None):
         parser.error("--port must be in 1..65535")
     if args.repetition_turns < 2:
         parser.error("--repetition-turns must be at least 2")
+    if args.speaker_delay_turns < 1:
+        parser.error("--speaker-delay-turns must be at least 1")
     if args.max_new_tokens < 1 or args.forced_max_new_tokens < 1:
         parser.error("--max-new-tokens and --forced-max-new-tokens must be positive")
     if args.repeat_early_stop_count < 0 or args.repeat_early_stop_count == 1:
@@ -122,6 +128,7 @@ def main(argv=None):
                   file=sys.stderr, flush=True)
         app = create_app(load_model, options, max_meetings=args.max_meetings, max_in_flight=args.max_in_flight,
                          idle_timeout_seconds=args.idle_timeout_seconds, repetition_turns=args.repetition_turns,
+                         speaker_delay_enabled=args.speaker_delay, speaker_delay_turns=args.speaker_delay_turns,
                          repeat_early_stop_count=args.repeat_early_stop_count,
                          max_packet_seconds=args.max_packet_seconds, upload_timeout_seconds=args.upload_timeout_seconds,
                          debug_dir=args.debug_dir, debug_model=str(args.model) if args.model is not None else None,

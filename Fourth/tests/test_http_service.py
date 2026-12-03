@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import Meeting, create_app
+from fourth_asr.protocol import SPK_CHANGE
 from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
 
@@ -87,7 +88,7 @@ def test_speaker_http_src_and_detailed_history():
         assert row["text"] == raw
         assert row["transcript_parts"] == [{"text": "能。", "speaker_change": True},
                                            {"text": "好。", "speaker_change": True}]
-        assert_src(client.post(BASE + "s/end"), "能。好。")
+        assert_src(client.post(BASE + "s/end"), SPK_CHANGE + "能。" + SPK_CHANGE + "好。")
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -110,8 +111,8 @@ def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(part
             packet = np.concatenate((np.zeros(STEP, dtype="<i2"), packet))
         failed = client.post(BASE + "s/chunks", headers=RAW, content=packet.tobytes())
         assert failed.status_code == 500
-        assert failed.json()["text"] == ("B C" if partial else "")
-        assert_src(audio(client, "s"), " D" if partial else "B D")
+        assert failed.json()["text"] == (SPK_CHANGE + "B C" if partial else "")
+        assert_src(audio(client, "s"), " D" if partial else SPK_CHANGE + "B D")
 
 
 def test_json_float32_is_lossless_across_json_wav_and_pcm_packets():

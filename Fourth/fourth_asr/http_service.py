@@ -566,8 +566,8 @@ class SpeakerDelivery:
     """Already committed words up to the next speaker boundary."""
     packet: Optional[int]
     start_turn: int
-    text: str = ""
-    waits: tuple = ()
+    text: str
+    due_turn: Optional[int] = None
     release_reason: Optional[str] = None
     release_turn: Optional[int] = None
 
@@ -575,19 +575,6 @@ class SpeakerDelivery:
         if self.release_reason is None:
             self.release_reason = reason
             self.release_turn = turn
-
-    def observe(self, turn, *, from_previous_packet):
-        if self.release_reason is not None:
-            return
-        number = turn["turn"]
-        if turn["action"] == "WAIT":
-            self.waits += (number,)
-            if len(self.waits) == 2:
-                self.release("连续两轮WAIT", number)
-        elif from_previous_packet and turn["action"] == "DIRECT":
-            self.release("下一轮DIRECT", number)
-        else:
-            self.waits = ()
 
 
 @dataclass
@@ -608,6 +595,8 @@ class Meeting:
     recording_review_audio: bool = False
     recent_review_audio: deque = field(init=False)
     flushed: bool = False
+    speaker_delay_enabled: bool = True
+    speaker_delay_turns: int = 2
     # Already committed to model history, awaiting delivery in an HTTP response.
     pending_delivery: deque = field(default_factory=deque)
 
@@ -636,8 +625,6 @@ class Meeting:
         self.tail_silence_ms = None
         self.consecutive_waits = 0
         self.recent_review_audio.clear()
-        if self.pending_delivery and self.pending_delivery[-1].release_reason is None:
-            self.pending_delivery[-1].waits = ()
 
     def record_legacy_audio(self, trace, turn, *, model_wait):
         pcm = self.session.current_turn_audio
@@ -752,47 +739,62 @@ class Meeting:
         trace.debug("turn_finished", turn=turn, turn_result=result, decodes=decodes)
         return result
 
+    def queue_speaker_text(self, reply, number, packet):
+        # Use the final committed reply, including an explicit first-turn marker.
+        # The Web-oriented transcript_parts suppresses that first marker.
+        queue = self.pending_delivery
+        opening, *changes = reply.removeprefix(DIRECT).split(SPK_CHANGE)
+        leading_space = ""
+        if opening:
+            if queue:
+                queue[-1].text += opening
+            elif opening.strip():
+                queue.append(SpeakerDelivery(packet, number, opening))
+            else:
+                leading_space = opening
+        for words in changes:
+            if queue:
+                queue[-1].release("已遇到后续换人", number)
+            queue.append(SpeakerDelivery(packet, number, leading_space + SPK_CHANGE + words,
+                                         due_turn=number + self.speaker_delay_turns))
+            leading_space = ""
+
     def response_text(self, turns, trace, *, flush=False, failed=False):
         """Format this packet after decoding. Never change turns or inference history."""
+        if not self.speaker_delay_enabled or not self.session.protocol.speaker_changes:
+            return "".join(turn["display_text"] for turn in turns)
+
         queue = self.pending_delivery
         previous = queue[0] if queue else None
-        previous_tail = queue[-1] if queue else None
         previous_text = "".join(span.text for span in queue) if trace.archive else ""
-        previous_waits = previous.waits if previous else ()
-
         for turn in turns:
-            if queue:
-                queue[-1].observe(turn, from_previous_packet=queue[-1] is previous_tail)
-            for part in turn.get("transcript_parts", ()):
-                # A packet-leading marker also splits from words held by an earlier packet.
-                if queue and part["speaker_change"] and queue[-1].text.strip():
-                    queue[-1].release("已遇到后续换人", turn["turn"])
-                    queue.append(SpeakerDelivery(trace.packet_number, turn["turn"]))
-                elif not queue:
-                    queue.append(SpeakerDelivery(trace.packet_number, turn["turn"]))
-                queue[-1].text += part["text"]
+            number = turn["turn"]
+            if queue and queue[-1].due_turn is not None and number >= queue[-1].due_turn:
+                queue[-1].release("已到配置释放轮", number)
+            if turn["action"] == "DIRECT":
+                self.queue_speaker_text(turn["text"], number, trace.packet_number)
 
         if not queue:
             return ""
         head = queue[0]
-        reason = head.release_reason
+        reason, trigger_turn = head.release_reason, head.release_turn
         if flush or (failed and any(turn["display_text"] for turn in turns)):
-            reason = reason or ("收尾" if flush else "部分结果")
+            reason = "收尾" if flush else "部分结果"
             outgoing = "".join(span.text for span in queue)
             queue.clear()
-        elif not failed and (previous is None or reason):
+        elif not failed and (head.due_turn is None or reason):
             outgoing = queue.popleft().text
         else:
             outgoing = ""
 
-        if trace.archive and (previous or queue) and (outgoing or previous_waits != head.waits):
+        if trace.archive and (previous or queue or head.due_turn is not None) and (turns or outgoing):
             fields = {}
-            if previous and outgoing:
-                fields.update(释放原因=reason, 触发释放轮=head.release_turn)
-            if queue and outgoing:
-                fields.update(换人暂存起始轮=queue[0].start_turn, 新暂存后WAIT轮=list(queue[0].waits))
-            trace.note("换人延迟回包", 上次暂存来源包=previous.packet if previous else None,
-                       上次暂存=previous_text, 暂存后WAIT轮=list(head.waits) if previous else [],
+            if outgoing and reason:
+                fields.update(释放原因=reason, 触发释放轮=trigger_turn)
+            if queue:
+                fields.update(换人暂存起始轮=queue[0].start_turn, 计划释放轮=queue[0].due_turn)
+            trace.note("换人延迟回包", 配置等待轮数=self.speaker_delay_turns,
+                       上次暂存来源包=previous.packet if previous else None, 上次暂存=previous_text,
                        本次返回正文=outgoing, 本包结束后暂存="".join(span.text for span in queue),
                        待发说话段数=len(queue), **fields)
         return outgoing
@@ -866,10 +868,14 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
                idle_timeout_seconds=600, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
-               save_wait_audio=False):
+               save_wait_audio=False, speaker_delay_enabled=True, speaker_delay_turns=2):
     """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
     if type(repetition_turns) is not int or repetition_turns < 2:
         raise ValueError("repetition_turns must be an integer of at least 2")
+    if type(speaker_delay_enabled) is not bool:
+        raise ValueError("speaker_delay_enabled must be a boolean")
+    if type(speaker_delay_turns) is not int or speaker_delay_turns < 1:
+        raise ValueError("speaker_delay_turns must be a positive integer")
     if type(repeat_early_stop_count) is not int or (repeat_early_stop_count != 0 and repeat_early_stop_count < 2):
         raise ValueError("repeat_early_stop_count must be zero or at least two")
     for name, value in (("max_meetings", max_meetings), ("max_in_flight", max_in_flight)):
@@ -988,6 +994,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 "repeat_early_stop_count": getattr(backend, "repeat_early_stop_count", repeat_early_stop_count),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "action_protocol": options.protocol, "context_policy": options.context_policy,
+                "speaker_delay_enabled": speaker_delay_enabled, "speaker_delay_turns": speaker_delay_turns,
                 "repetition_turns": repetition_turns,
                 "gap_recovery": options.enable_recovery and options.protocol in ("speaker", "explicit"),
                 "recovery_wait_turns": options.recovery_wait_turns,
@@ -1182,9 +1189,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                             repeat_early_stop_count=getattr(backend, "repeat_early_stop_count",
                                                                             repeat_early_stop_count))
                 meeting = active[key] = Meeting(key, session, time.monotonic(),
-                                                archive=trace.archive, save_wait_audio=save_wait_audio)
+                                                archive=trace.archive, save_wait_audio=save_wait_audio,
+                                                speaker_delay_enabled=speaker_delay_enabled,
+                                                speaker_delay_turns=speaker_delay_turns)
                 if trace.detailed:
                     trace.debug("session_started", model=debug_model, options=asdict(options),
+                                speaker_delay_enabled=speaker_delay_enabled, speaker_delay_turns=speaker_delay_turns,
                                 repetition_turns=repetition_turns,
                                 backend=getattr(backend, "backend_name", type(backend).__name__),
                                 max_context_tokens=getattr(backend, "max_context_tokens", None),

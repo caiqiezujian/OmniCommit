@@ -19,6 +19,7 @@ import pytest
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4",
                   "--save-wait-audio", "--recovery-wait-turns", "3", "--recovery-mode", "merged_audio",
+                  "--no-speaker-delay", "--speaker-delay-turns", "4",
                   "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8),
     ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0),
 ])
@@ -59,6 +60,8 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         assert limits["max_in_flight"] == 8 and "response_timeout_ms" not in limits
         assert limits["event_log_mode"] == ("detailed" if "--event-log-mode" in extra else "readable")
         assert limits["save_wait_audio"] == ("--save-wait-audio" in extra)
+        assert limits["speaker_delay_enabled"] == ("--no-speaker-delay" not in extra)
+        assert limits["speaker_delay_turns"] == (4 if "--speaker-delay-turns" in extra else 2)
         adapter = factory()
         try:
             assert adapter.scheduling_mode == "async_llm" and adapter.max_batch_size == 6
@@ -130,6 +133,8 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert "--recovery" in args and "--no-recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "5"
     assert args[args.index("--recovery-mode") + 1] == "merged_audio"
+    assert "--speaker-delay" in args and "--no-speaker-delay" not in args
+    assert args[args.index("--speaker-delay-turns") + 1] == "2"
     assert args[args.index("--repetition-turns") + 1] == "3"
     assert args[args.index("--max-new-tokens") + 1] == "64"
     assert args[args.index("--forced-max-new-tokens") + 1] == "64"
@@ -147,6 +152,8 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
     config = config.replace(b"RECOVERY_WAIT_TURNS=5", b"RECOVERY_WAIT_TURNS=3")
     config = config.replace(b"RECOVERY_MODE=merged_audio", b"RECOVERY_MODE=per_turn")
+    config = config.replace(b"HTTP_SPEAKER_DELAY_ENABLED=true", b"HTTP_SPEAKER_DELAY_ENABLED=false")
+    config = config.replace(b"HTTP_SPEAKER_DELAY_TURNS=2", b"HTTP_SPEAKER_DELAY_TURNS=4")
     config = config.replace(b"REPETITION_TURNS=3", b"REPETITION_TURNS=4")
     config = config.replace(b"\nMAX_NEW_TOKENS=64", b"\nMAX_NEW_TOKENS=100")
     config = config.replace(b"FORCED_MAX_NEW_TOKENS=64", b"FORCED_MAX_NEW_TOKENS=40")
@@ -158,6 +165,8 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     assert "--no-recovery" in args and "--recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "3"
     assert args[args.index("--recovery-mode") + 1] == "per_turn"
+    assert "--no-speaker-delay" in args and "--speaker-delay" not in args
+    assert args[args.index("--speaker-delay-turns") + 1] == "4"
     assert args[args.index("--repetition-turns") + 1] == "4"
     assert args[args.index("--max-new-tokens") + 1] == "100"
     assert args[args.index("--forced-max-new-tokens") + 1] == "40"

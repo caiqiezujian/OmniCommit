@@ -135,10 +135,10 @@ def test_new_words_in_a_speaker_change_turn_restart_the_count():
     model = RecordingBackend([KNOWN, DOUBLE, novel, KNOWN, DOUBLE, KNOWN, WAIT], [retry])
     with client_for(model) as client:
         assert packet(client, 1, 2, 3) == "我知道我知道，我知道。我知道，我知道，"
-        assert packet(client, 4, 5, 6) == "但是时间变了。我知道我知道，我知道。"
+        assert packet(client, 4, 5, 6) == SPK_CHANGE + "但是时间变了。我知道我知道，我知道。"
         assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [4, 5, 6]
         assert packet(client, 7) == ""
-        assert client.post(MEETING + "/end").json() == {"src": "明天再说"}
+        assert client.post(MEETING + "/end").json() == {"src": SPK_CHANGE + "明天再说"}
     assert [call for call in model.calls if call[0]] == [(DIRECT, (6,), prompt())]
     assert model.calls[-1] == ("", (6, 7), prompt(retry))
 
@@ -161,13 +161,13 @@ def test_leading_or_midturn_speaker_marker_preserves_visible_phrase_key_on_prima
     model = RecordingBackend([DIRECT + text, DIRECT + SPK_CHANGE + text, DIRECT + midturn, WAIT],
                              [DIRECT + midturn])
     with client_for(model, protocol="speaker") as client:
-        assert [packet(client, i) for i in range(1, 4)] == [text, text, ""]
+        assert [packet(client, i) for i in range(1, 4)] == [text, "", ""]
         info = last_turn(client)["repetition"]
         assert info["matched_turns"] == [
             {"turn": 1, "text": text}, {"turn": 2, "text": text}, {"turn": 3, "text": text},
         ]
         assert info["status"] == "suppressed" and info["reason"] == "still_repeated"
-        assert packet(client, 4) == ""
+        assert packet(client, 4) == SPK_CHANGE + text
     assert model.calls[-2:] == [(DIRECT, (3,), prompt()), ("", (3, 4), prompt(WAIT))]
 
 
