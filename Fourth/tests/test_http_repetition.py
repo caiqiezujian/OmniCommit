@@ -67,6 +67,51 @@ DOUBLE = DIRECT + "我知道，我知道。"
 TRIPLE = DIRECT + "我知道，我知道，我知道。"
 
 
+def test_speaker_deadline_rejects_third_repeat_and_checks_the_ordinary_fallback():
+    marked = DIRECT + SPK_CHANGE + "是的。"
+    repeat = DIRECT + "是的。"
+    merged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, KNOWN, marked, repeat, merged, repeat, WAIT], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
+        assert packet(client, 5) == "是的。是的。明天再说"
+        assert last_turn(client)["repetition"]["status"] == "accepted"
+        assert packet(client, 6) == ""
+    assert model.calls[-2:] == [(DIRECT, (5,), prompt()), ("", (5, 6), prompt(NOVEL))]
+
+
+@pytest.mark.parametrize("trigger", ["new_speaker", "pause", "end"])
+def test_early_speaker_release_preserves_pending_words_when_merge_is_third_repeat(trigger):
+    opening = DIRECT + SPK_CHANGE + "我有个问题。"
+    next_speaker = DIRECT + SPK_CHANGE + "请说。"
+    merged = DIRECT + SPK_CHANGE + "我知道。"
+    replies = [KNOWN, KNOWN, opening, WAIT]
+    if trigger == "new_speaker":
+        replies.append(next_speaker)
+    model = RecordingBackend([*replies, merged, WAIT])
+    app = create_app(lambda: model, FourthStreamOptions(protocol="speaker"), speaker_delay_turns=3)
+    with TestClient(app) as client:
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
+        if trigger == "new_speaker":
+            assert packet(client, 5) == "我有个问题。"
+            assert client.post(MEETING + "/end").json() == {"src": "请说。"}
+        else:
+            response = client.post(MEETING + "/end", json={"post_msg_end_msg": trigger == "end"})
+            assert response.json() == {"src": "我有个问题。"}
+            if trigger == "pause":
+                assert packet(client, 5) == ""
+                assert model.calls[-1][2] == prompt(KNOWN, KNOWN, opening, WAIT)
+
+
+def test_speaker_review_counts_provisional_phrase_only_once():
+    tagged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, tagged, WAIT, tagged, KNOWN], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", "我知道。", "明天再说"]
+        assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 4, 5]
+    assert model.calls[-2] == ("", (1, 2, 5), prompt(KNOWN, tagged))
+
+
 @pytest.mark.parametrize("protocol", ["explicit", "speaker"])
 @pytest.mark.parametrize("retry, committed, status", [
     (NOVEL, NOVEL, "accepted"),

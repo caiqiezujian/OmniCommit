@@ -462,6 +462,25 @@ def test_invalid_audio_does_not_allocate_or_modify_a_meeting():
         assert_src(audio(client, "test", 100), "")
 
 
+def test_repeated_capacity_rejections_do_not_create_meeting_archives(request_records, tmp_path):
+    api = app(ReplayBackend(), max_meetings=1, debug_dir=tmp_path, event_log_mode="detailed")
+    with TestClient(api) as client:
+        assert_src(audio(client, "live"), "")
+        for _ in range(3):
+            rejected = audio(client, "waiting")
+            assert rejected.status_code == 429
+            entry, = request_records("request_rejected", response=rejected)
+            assert entry["reason"] == "meeting_capacity"
+        assert not (tmp_path / "waiting").exists()
+        assert_src(client.post(BASE + "live/end", json={"post_msg_end_msg": True}), "")
+        accepted = audio(client, "waiting")
+        assert_src(accepted, "")
+    events, = (tmp_path / "waiting").glob("*/events.jsonl")
+    rows = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+    packet, = [row for row in rows if row["事件"] == "收包"]
+    assert (packet["包"], packet["请求号"]) == (1, accepted.headers["X-Request-ID"])
+
+
 def test_idle_meeting_expiry_and_bounded_terminal_cache(request_records):
     with TestClient(app(ReplayBackend(), idle_timeout_seconds=.1, max_meetings=1)) as client:
         first = audio(client, "inactive", count=2)

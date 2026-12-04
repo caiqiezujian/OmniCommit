@@ -52,4 +52,12 @@ def build_backend(args, *, engine_factory=None):
     options = {}
     if getattr(args, "enable_recovery", False) and getattr(args, "recovery_mode", None) == "merged_audio":
         options["max_audio_item_seconds"] = args.chunk_seconds * args.recovery_wait_turns
+    if getattr(args, "speaker_delay", False) and args.protocol == "speaker":
+        # A marked WAIT review (either mode), or an already reviewed shared
+        # boundary, can supply the first audio item of the next speaker review.
+        delay = args.speaker_delay_turns
+        source_turns = max(1 + delay, args.recovery_wait_turns if args.enable_recovery else 1)
+        window = args.window_seconds if args.context_policy == "window" else args.max_context_seconds
+        review_seconds = min(window, args.chunk_seconds * (source_turns + delay))
+        options["max_audio_item_seconds"] = max(review_seconds, options.get("max_audio_item_seconds", 0))
     return load_backend(args, manifest_validator=validate_manifest, engine_factory=engine_factory, **options)

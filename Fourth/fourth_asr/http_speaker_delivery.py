@@ -135,6 +135,8 @@ class SpeakerDelivery:
         reply, error = None, None
         try:
             reply = session.review_speaker_audio(self.source.history, audio)
+            if session.speaker_review_repeats(self.source, reply):
+                error = "合并候选触发跨轮重复保护，保留逐轮正文"
         except GenerationTruncated as exc:
             reply, error = exc.candidate_text, "复核解码触顶"
         except Exception as exc:
@@ -155,7 +157,7 @@ class SpeakerDelivery:
         adopted = None
         elapsed = 0.
         if self.over_window:
-            detail = "合并音频超过配置窗口"
+            detail = "合并音频超过窗口或单段容量，沿用逐轮正文"
         elif not allow_review or self.gap or source is None:
             detail = "音频或前缀不完整"
         elif not self.more_audio:

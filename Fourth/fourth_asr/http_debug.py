@@ -206,6 +206,8 @@ def wait_review_fields(recovery, action, display_text):
               "状态": recovery["status"], "最终动作": action, "最终提交正文": display_text}
     if recovery.get("reason"):
         fields["原因"] = recovery["reason"]
+    if "recount_from_turn" in recovery:
+        fields["重新累计WAIT起始轮"] = recovery["recount_from_turn"]
     return fields
 
 

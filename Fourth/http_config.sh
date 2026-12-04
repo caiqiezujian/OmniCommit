@@ -10,14 +10,14 @@ ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-06324
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
 # 第 5 次连续自然 WAIT 当轮复核最近 5 轮，让模型自行决定 WAIT 或 DIRECT。
-# 同一段连续 WAIT 只触发一次。直到模型提交有效正文，才允许下一段连续 WAIT 再次触发。
+# 复核也给 WAIT 时，等模型提交有效正文后重新计数。复核引擎临时出错时，从下一轮重新累计。
 RECOVERY_WAIT_TURNS=5
 # 方案 1 merged_audio：将这几轮拼成一段音频。复核有效时，下一轮从“整段音频 + 复核结果”接着推。
 # 方案 2 per_turn：复核输入逐秒排列，中间保留 WAIT。下一轮沿用原会议窗口和本轮最终回复。
 RECOVERY_MODE=merged_audio
 
 # true 时按 <|SPK_CHANGE|> 暂存新人发言。到期轮先将暂存音频和当前音频拼为一段解码。
-# 成功后以整段回复交付纯正文，后续从「原前缀 + 合并音频 + 合并回复」继续推理。单人整段 WAIT 时该段正文为空。
+# 成功后以整段回复交付纯正文，后续从「原前缀 + 合并音频 + 合并回复」继续推理。合并回复为 WAIT 且已有暂存正文时，回到逐轮结果交付。
 # false 时直接交付本包逐轮正文。两种设置的 src 都只含正文。
 HTTP_SPEAKER_DELAY_ENABLED=true
 # 从换人当轮起扣住几轮，填正整数。2 表示第 T、T+1 轮暂存，到 T+2 轮可发，WAIT 也算一轮。
@@ -36,10 +36,10 @@ MAX_NEW_TOKENS=64
 # 跨轮正文重复时预填 DIRECT 重推的 token 上限。连续 WAIT 的自由复核使用 MAX_NEW_TOKENS。
 # vLLM 实际使用本值与 MAX_NEW_TOKENS 中较小的一个。
 FORCED_MAX_NEW_TOKENS=64
-# 单轮重复看“一次解码里连说了几遍”。例如同一轮生成「对的吧，」连续 5 遍，
+# 单轮重复看“一次解码里连说了几遍”。例如同一轮生成「对的吧，」连续 10 遍，
 # vLLM 可以在生成过程中提前停止，本轮写入 WAIT。遇到换人标记，从标记后检查。
 # 设为 0 关闭单轮检查，开启时至少为 2。跨轮规则由上面的 REPETITION_TURNS 单独控制。
-HTTP_REPEAT_EARLY_STOP_COUNT=5
+HTTP_REPEAT_EARLY_STOP_COUNT=10
 
 # readable 按会议写 events.jsonl。查哪一轮换了人，搜“说话人切换”即可，无需开启 detailed。
 # “首次候选”保留模型输出的 <|SPK_CHANGE|> 及其位置；“最终提交”显示本轮采纳的正文和标记。

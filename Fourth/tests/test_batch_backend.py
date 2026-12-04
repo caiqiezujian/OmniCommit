@@ -411,7 +411,7 @@ def test_loop_is_cancelled_midstream_only_for_the_offending_meeting(forced):
             marker = round(float(prompt["multi_modal_data"]["audio"][0][0]) * 32768)
             budgets.append((marker, sampling.max_tokens, sampling.output_kind))
             words = ([DIRECT + "hello"] if marker == 1 else
-                     ["我说过" + "对的把，" * n for n in range(1, 6)])
+                     ["我说过" + "对的把，" * n for n in range(1, 11)])
             if marker == 1:
                 active.set()
                 await asyncio.wrap_future(release)
@@ -446,7 +446,7 @@ def test_loop_is_cancelled_midstream_only_for_the_offending_meeting(forced):
                 else:
                     stopped = worker.generate(MESSAGES, wave(2))
                 assert stopped["text"] == "<|WAIT|>" and stopped["early_stop"]["unit"] == "对的把"
-                assert stopped["early_stop"]["repeats"] == stopped["early_stop"]["generated_tokens"] == 5
+                assert stopped["early_stop"]["repeats"] == stopped["early_stop"]["generated_tokens"] == 10
                 assert stopped["early_stop"]["engine_finish_reason"] is None
                 assert stopped["early_stop"].get("prefix", "") == (DIRECT if forced else "")
                 assert stopped["early_stop"]["max_new_tokens"] == (64 if forced else 128)
@@ -463,7 +463,7 @@ def test_loop_is_cancelled_midstream_only_for_the_offending_meeting(forced):
 @pytest.mark.parametrize("reason", ["stop", "length"])
 def test_coalesced_final_loop_is_suppressed_but_final_reason_is_preserved(reason):
     engine = AsyncEngineFixture()
-    candidate = DIRECT + "我先可能" + "先" * 5
+    candidate = DIRECT + "我先可能" + "先" * 10
     def build():
         backend = engine.build()
         backend.tokenizer.decode = lambda *args, **kwargs: candidate

@@ -178,6 +178,21 @@ class HTTPStreamSession(FourthStreamSession):
         repetition = tuple((item["turn"], item["text"]) for item in self.repeated_turns.turns)
         return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds, repetition)
 
+    def speaker_review_repeats(self, source, reply):
+        """Test the merged answer against the evidence preceding its audio interval."""
+        if reply == WAIT:
+            return False
+        if source.prior_state is not None:
+            previous = source.prior_state.repetition
+        else:
+            previous = ((t.number, self.protocol.parse_reply(t.reply).replace(SPK_CHANGE, ""))
+                        for t in source.history if t.reply != WAIT)
+        tracker = RepeatedTurns(self.repeated_turns.threshold)
+        for number, body in previous:
+            tracker.observe(number, body)
+        body = self.protocol.parse_reply(reply).replace(SPK_CHANGE, "")
+        return tracker.observe(self.turn_count + 1, body) is not None
+
     def _observe_adopted_turn(self, turn):
         if turn.reply == WAIT:
             return
@@ -337,6 +352,11 @@ class HTTPStreamSession(FourthStreamSession):
                 raise
             if isinstance(exc, (ValueError, KeyError, TypeError)):
                 info["status"] = "rejected"
+            elif isinstance(exc, (OSError, RuntimeError)) and not isinstance(exc, ContextBudgetError):
+                # No model decision was available. Start a fresh WAIT group on
+                # the next audio turn, without retrying any of this group's audio.
+                self._review_locked = False
+                info["recount_from_turn"] = number + 1
         else:
             guard = parsed.get("output_guard")
             if guard:
@@ -946,9 +966,11 @@ class Meeting:
             words = changes[index]
             options = self.session.options
             window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
+            item_limit = getattr(self.session.backend, "max_audio_seconds", None)
+            review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
             queue.append(SpeakerDelivery(trace.packet_number, number, leading_space + words,
                                          due_turn=number + self.speaker_delay_turns, source=source,
-                                         before=tuple(before), max_samples=round(window_seconds * SAMPLE_RATE)))
+                                         before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
             before.append(words)
             leading_space = ""
         if queue and queue[-1].due_turn is not None and number >= queue[-1].due_turn:
@@ -1232,6 +1254,13 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return JSONResponse({"meeting_id": key, "status": "processing", "action": None, "result_url": url},
                             status_code=202, headers={"Location": url, "Cache-Control": "no-store"})
 
+    def attach_archive(trace, archive, request):
+        trace.archive = archive
+        if trace.operation == "chunks":
+            trace.packet_number = next(archive.packet_numbers)
+        trace.debug("request_received", peer=trace.peer, content_type=request.headers.get("content-type"),
+                    content_length=request.headers.get("content-length"))
+
     def reserve(trace):
         key = trace.meeting_id
         if not getattr(backend, "ready", True):
@@ -1323,14 +1352,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         if debug_dir is not None:
             # A conflict may arrive while the first upload is still creating its meeting.
             owner = reserved.get(key) or active.get(key) or terminal.get(key)
-            if owner is not None:
-                trace.archive = owner.archive
-            elif not ending:
-                trace.archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
-            if trace.archive is not None and not ending:
-                trace.packet_number = next(trace.archive.packet_numbers)
-            trace.debug("request_received", peer=trace.peer, content_type=request.headers.get("content-type"),
-                        content_length=request.headers.get("content-length"))
+            if owner is not None and owner.archive is not None:
+                attach_archive(trace, owner.archive, request)
         # A flush has no new audio. Wait until its tail commits before admitting
         # the next packet so a late model reply cannot overwrite newer history.
         while (blocker := reserved.get(key)) is not None and blocker.operation == "end":
@@ -1353,6 +1376,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         reserve(trace)
         job = None
         try:
+            if debug_dir is not None and not ending and trace.archive is None:
+                # Publish the first admitted packet's archive before awaiting any upload bytes.
+                archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
+                attach_archive(trace, archive, request)
             trace.log("request_started")
             if ending:
                 trace.note("会议结束请求" if final else "收尾请求", post_msg_end_msg=final)
@@ -1441,13 +1468,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                    "description": "Standard base64 of normalized mono float32 LE samples"},
                           "tail_silence": {"type": "number", "minimum": 0,
                                   "description": "Caller-reported silence duration for this packet in seconds. "
-                                                 "When enabled, the last committed sentence period is removed below "
-                                                 "the lower threshold or changed to a comma below the upper threshold. "
-                                                 "The same thresholds apply in every language. "
-                                                 "Send only one silence field per packet."},
+                                                 "Recorded for diagnostics. Send only one silence field per packet."},
                           "silence_ms": {"type": "number", "minimum": 0,
-                                  "description": "Total silence in this audio packet (milliseconds). Optional. "
-                                                 "Uses the same thresholds as tail_silence."},
+                                  "description": "Alternative silence measurement in milliseconds for diagnostics."},
                           "trailing_silence_ms": {"type": "number", "minimum": 0,
                                   "description": "Legacy measurement field accepted in place of silence_ms."}}}},
                       **{media: {"schema": {"type": "string", "format": "binary"}}

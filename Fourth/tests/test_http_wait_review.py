@@ -95,7 +95,6 @@ def test_accepted_fifth_wait_commits_to_full_history_and_returns_immediately(fol
     (DIRECT + "First.", "rejected"),
     ("<malformed>", "rejected"),
     (GenerationTruncated("test", 8, 12, 8, 20), "truncated"),
-    (RuntimeError("review unavailable"), "error"),
 ])
 def test_unsuccessful_review_runs_once_until_a_new_commit(candidate, status):
     first = DIRECT + "First."
@@ -116,6 +115,29 @@ def test_unsuccessful_review_runs_once_until_a_new_commit(candidate, status):
     assert_context(backend.calls[4], [1, 2, 3, 4], [first, WAIT, WAIT], system)
     assert_context(backend.calls[-1], [11, 12], [WAIT], system)
     assert len(backend.calls) == 14
+
+
+@pytest.mark.parametrize("mode,error", [
+    ("merged_audio", RuntimeError("temporary engine failure")),
+    ("per_turn", TimeoutError("temporary engine timeout")),
+])
+def test_review_engine_failure_retries_after_five_new_waits(mode, error):
+    reviewed = DIRECT + "Recovered."
+    backend = Backend([DIRECT + "Start.", *([WAIT] * 5), error, *([WAIT] * 5), reviewed, WAIT])
+    with client_for(backend, recovery_mode=mode) as client:
+        assert packet(client, 1, 2, 3, 4, 5, 6) == "Start."
+        failed_review = latest(client)["recovery"]
+        assert (failed_review["status"], failed_review["recount_from_turn"]) == ("error", 7)
+        assert packet(client, 7, 8, 9, 10) == ""
+        assert len(backend.calls) == 11
+        assert packet(client, 11) == "Recovered."
+        retry = latest(client)["recovery"]
+        assert (retry["status"], retry["start_turn"], retry["end_turn"]) == ("accepted", 7, 11)
+        assert packet(client, 12) == ""
+    assert len(backend.calls) == 14
+    for call, first in [(6, 2), (12, 7)]:
+        pcm = np.concatenate(backend.audio_calls[call])
+        np.testing.assert_array_equal(pcm, np.repeat(np.arange(first, first + 5), 16000) / 32768)
 
 
 def test_identical_initial_window_consumes_the_episode_without_a_second_decode():

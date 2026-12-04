@@ -100,6 +100,7 @@ class HttpVLLMWorker:
                 self.forced_max_new_tokens = min(self.forced_max_new_tokens, self.max_new_tokens)
             self.max_context_tokens = getattr(backend, "max_context_tokens", None)
             self.max_audio_turns = getattr(backend, "max_audio_turns", None)
+            self.max_audio_seconds = getattr(backend, "max_audio_seconds", None)
             self.allowed_tokens = getattr(backend, "allowed_tokens", None)
             self.enable_prefix_caching = getattr(backend, "enable_prefix_caching", False)
             started.set_result(None)
