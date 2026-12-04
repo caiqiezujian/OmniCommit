@@ -116,6 +116,24 @@ def test_adopt_preserves_real_suffix_and_rebases_new_speaker_state():
     assert session.history == before
 
 
+def test_revising_the_previous_speaker_cannot_undo_a_break_on_the_next_boundary():
+    first = DIRECT + SPK_CHANGE + "明天几点开会？"
+    second = DIRECT + SPK_CHANGE + "我知道。"
+    session = HTTPStreamSession(Backend([first, WAIT, second, DIRECT + "我知道。"]), FourthStreamOptions())
+    session.step(samples(1))
+    source = session.speaker_review_source
+    session.step(samples(2))
+    session.step(samples(3))
+    new_source = session.speaker_review_source
+    # The earlier span is revised to match the words of the new speaker.
+    assert session.adopt_speaker_review(source, np.concatenate([samples(1), samples(2)]), second, 1, 2)
+    rebased = session.rebase_speaker_source(new_source)
+    assert [t.reply for t in rebased.history] == [second]
+    assert rebased.prior_state.repetition == ()
+    assert "repetition" not in session.step(samples(4))
+    assert [entry["turn"] for entry in session.repeated_turns.turns] == [3, 4]
+
+
 def test_predecoded_reply_is_disarmed_on_bad_audio_and_guarded_wait_is_not_natural_wait():
     backend = Backend([DIRECT, DIRECT + "Thank you.", WAIT, DIRECT + "Normal"])
     session = HTTPStreamSession(backend, FourthStreamOptions())

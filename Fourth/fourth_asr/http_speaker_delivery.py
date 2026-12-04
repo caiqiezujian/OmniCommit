@@ -1,5 +1,5 @@
 """HTTP delivery of one speaker's words, with an optional isolated audio review."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 import unicodedata
 from typing import Optional
@@ -7,6 +7,7 @@ from typing import Optional
 import numpy as np
 
 from .http_output_guard import repeated_tail
+from .http_repetition import phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .runtime.audio_identity import snapshot_audio
 from .runtime.streaming import AudioTurn, GenerationTruncated, SAMPLE_RATE
@@ -27,6 +28,17 @@ class SpeakerReviewSource:
     audio: np.ndarray
     start_seconds: float
     prior_state: Optional[SpeakerGuardState] = None
+    repetition_interrupted: bool = False
+
+    def observe_provisional(self, display_text):
+        """Remember a change of words even if a later merged decode revises them."""
+        if self.repetition_interrupted or not self.prior_state or not self.prior_state.repetition:
+            return self
+        phrase = phrase_key(display_text)
+        previous = self.prior_state.repetition[-1][1]
+        if phrase and phrase != phrase_key(previous):
+            return replace(self, repetition_interrupted=True)
+        return self
 
 
 def _anchor(text):

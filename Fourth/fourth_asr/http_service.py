@@ -180,7 +180,7 @@ class HTTPStreamSession(FourthStreamSession):
 
     def speaker_review_repeats(self, source, reply):
         """Test the merged answer against the evidence preceding its audio interval."""
-        if reply == WAIT:
+        if reply == WAIT or source.repetition_interrupted:
             return False
         if source.prior_state is not None:
             previous = source.prior_state.repetition
@@ -257,8 +257,15 @@ class HTTPStreamSession(FourthStreamSession):
             self.last_text_end = self.inferred_commit_seconds = 0.
             for t in source.history:
                 self._observe_adopted_turn(t)
+        if source.repetition_interrupted:
+            self.repeated_turns.reset()
         self._observe_adopted_turn(merged)
         for t in suffix:
+            # A leading change on the current turn may release an earlier speaker.
+            # Keep the break first observed on that boundary when replaying its suffix.
+            boundary = self.speaker_review_source
+            if t.number == self.turn_count and boundary is not None and boundary.repetition_interrupted:
+                self.repeated_turns.reset()
             self._rebased_speaker_states[round(t.start * SAMPLE_RATE)] = self._speaker_state()
             self._observe_adopted_turn(t)
         self.history = [*source.history, merged, *suffix]
@@ -306,6 +313,7 @@ class HTTPStreamSession(FourthStreamSession):
                                                                  state)
             else:
                 self.speaker_review_source = replace(self.speaker_review_source, prior_state=state)
+            self.speaker_review_source = self.speaker_review_source.observe_provisional(parsed["display_text"])
         else:
             # A cross-turn guard may have suppressed a marked WAIT-review candidate.
             self.speaker_review_source = None
@@ -937,7 +945,11 @@ class Meeting:
         # change shares the chunk; anchors identify each side during review.
         shared_chunk = bool(opening.strip())
         if queue and (not changes or shared_chunk):
-            queue[-1].extend_audio(turn, pcm)
+            span = queue[-1]
+            if (attempt is None and span.source is not None and not span.release_reason
+                    and turn["action"] == "DIRECT"):
+                span.source = span.source.observe_provisional(turn["display_text"])
+            span.extend_audio(turn, pcm)
         elif queue and source is not None:
             queue[-1].end_before(source.start_seconds)
         leading_space = ""
@@ -963,6 +975,8 @@ class Meeting:
                     source = replace(adopted.source, audio=adopted.audio)
                 elif adopted is not None and source is not None:
                     source = self.session.rebase_speaker_source(source)
+                if adopted is not None and source is not None:
+                    source = source.observe_provisional(turn["display_text"])
             words = changes[index]
             options = self.session.options
             window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
