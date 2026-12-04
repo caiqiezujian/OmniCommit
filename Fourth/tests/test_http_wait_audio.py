@@ -3,7 +3,6 @@ import base64
 import json
 from pathlib import Path
 import sys
-import time
 
 import numpy as np
 import pytest
@@ -234,20 +233,21 @@ def test_only_a_gap_after_trigger_is_saved(tmp_path):
     assert last["新增音频_s"] == pytest.approx([12., 12. + 7 / RATE])
 
 
-@pytest.mark.parametrize("termination", ["end", "expire", "shutdown", "failure"])
+@pytest.mark.parametrize("termination", ["end", "pause_resume", "shutdown", "failure"])
 def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
     model = ReplayBackend([WAIT, "invalid model reply"] if termination == "failure" else None)
-    options = {"idle_timeout_seconds": .1} if termination == "expire" else {}
     audio = np.ones(RATE, dtype="<f4")
-    with client_for(tmp_path, model, save_wait_audio=True, **options) as client:
+    with client_for(tmp_path, model, save_wait_audio=True) as client:
         post(client, "healthy", audio)
         folder = session_folder(tmp_path, "healthy")
         assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
         if termination == "end":
+            response = client.post(BASE + "healthy/end", json={"post_msg_end_msg": True})
+            assert response.status_code == 200
+        elif termination == "pause_resume":
             end(client, "healthy")
-        elif termination == "expire":
-            time.sleep(.15)
-            assert client.get(BASE + "healthy/result").status_code == 410
+            post(client, "healthy", audio)
+            assert session_folder(tmp_path, "healthy") == folder
         elif termination == "failure":
             data = base64.b64encode(audio).decode("ascii")
             response = client.post(BASE + "healthy/chunks", json={"data": data})

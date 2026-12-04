@@ -17,7 +17,7 @@ import pytest
 @pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats, item_seconds", [
     ("speaker", [], (64, 4352), 64, 10, 7),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
-                  "--event-log-mode", "detailed", "--repetition-turns", "4",
+                  "--event-log-mode", "detailed", "--repetition-turns", "4", "--idle-timeout-seconds", "600",
                   "--save-wait-audio", "--recovery-wait-turns", "3", "--recovery-mode", "merged_audio",
                   "--no-speaker-delay", "--speaker-delay-turns", "4",
                   "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8, 3),
@@ -51,6 +51,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     monkeypatch.setattr(uvicorn, "run", run)
 
     def inspect(factory, options, **limits):
+        assert "idle_timeout_seconds" not in limits
         assert options.protocol == protocol and options.enable_recovery
         assert options.recovery_wait_turns == (3 if "--recovery-wait-turns" in extra else 5)
         assert options.recovery_mode == ("merged_audio" if "--recovery-mode" in extra else "per_turn")

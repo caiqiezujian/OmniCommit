@@ -136,7 +136,7 @@ HTTP_SPEAKER_DELAY_TURNS=2
 
 例如步长为 1 秒，发送 3.4 秒音频后，余下 0.4 秒暂存。发送 `false` 会取出这 0.4 秒对应的新增正文。随后再发 1 秒，服务处理第 3.4 至 4.4 秒。此时发送 `true`，缓冲区已空，服务返回空正文并结束会议。若直接在 3.4 秒时发送 `true`，这 0.4 秒的新增正文随正式结束响应返回。字段使用 JSON 布尔值，字符串 `"true"`、`"false"` 会返回 `422`。
 
-普通收尾后闲置的会议会在空闲到期时释放。达到会议容量上限、新会议需要位置时，服务优先回收这类闲置场次。释放后再次向原 ID 的 `/chunks` 送音频，会以新窗口建立场次。两场实际不同的会议应分配不同 ID。
+会议挂着或普通收尾后暂停，都可以在茶歇后向原会议 ID 的 `/chunks` 继续发音频。服务按原场次接着转录，空闲时间没有上限。仅在会议名额已满且有新会议进入时，普通收尾后暂停的场次可被回收；此时再向原 ID 发音频，会自动以新窗口继续。两场实际不同的会议应分配不同 ID。
 
 同一会议应按顺序发送请求，等上一包 `/chunks` 返回再发 `/end`。上一包音频仍在上传或转录时，`/end` 可返回 `409 in_flight`，此时结束信号尚未生效。普通收尾过程中收到正式结束信号时，服务只处理一次尾音，最先处理尾音的请求返回新增正文。
 
@@ -251,7 +251,7 @@ jq -c --arg r '替换为请求ID' \
 
 - `request_rejected` 且 `reason=in_flight` 表示本次请求被拒绝。用 `blocking_request_id` 查上一条请求。`blocking_operation` 标识正在执行的操作，`blocking_phase=upload` 表示还在收包，`processing` 表示正在处理。每个会议串行发包，最后一包返回后再调用 `/end`。
 - 若上一包正在处理具体音频轮，`409 in_flight` 还给出 `blocking_turn` 和 `blocking_turn_elapsed_ms`，便于直接定位到该会议的逐轮日志。
-- `410 expired` 表示处于转录中的场次空闲过期。可用 `last_request_id` 查最近一次请求。空闲超时默认 600 秒，实际值见 `/health` 中的 `idle_timeout_seconds`。
+- `/health` 中的 `idle_timeout_seconds` 为 `null`，表示服务会在两次音频请求之间持续等待。旧启动命令中的 `--idle-timeout-seconds` 已停用。
 - `429 meeting_capacity` 和 `429 inference_capacity` 分别表示会议容量和并发请求容量已满。响应的 `used` 和 `limit` 给出当前占用和配置上限。引擎不可用时，新请求收到 `503 model_unavailable`。
 - `reason=ended` 表示该会议已正式结束。可用 `last_request_id` 查相应的结束请求，检查调用方发送 `true` 的时机。
 - 成功请求的 `request_finished` 给出耗时 `duration_ms` 和新增文本的字符数 `src_chars`。`src_chars=0` 是有效结果。如果前一包在客户端超时，服务器可能仍在处理，先查该会议的日志或 `GET /v1/meetings/{meeting_id}/result`。该接口返回最近一包的状态，自动重发同一包可能重复转录。

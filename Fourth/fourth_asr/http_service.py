@@ -43,6 +43,7 @@ from .service_session import FourthStreamSession
 PCM_TYPES = {"audio/pcm", "application/octet-stream"}
 WAV_TYPES = {"audio/wav", "audio/wave", "audio/x-wav"}
 WAIT_AUDIO_THRESHOLD = 10
+CLOSED_RESULT_RETENTION_SECONDS = 600
 logger = logging.getLogger(__name__)
 
 
@@ -1099,10 +1100,10 @@ class Meeting:
 
 def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, repetition_turns=DEFAULT_REPETITION_TURNS,
                repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
-               idle_timeout_seconds=600, max_packet_seconds=8.0,
+               idle_timeout_seconds=None, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
                save_wait_audio=False, speaker_delay_enabled=True, speaker_delay_turns=2):
-    """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
+    """Create one shared inference adapter. Legacy idle_timeout_seconds is accepted and ignored."""
     if type(repetition_turns) is not int or repetition_turns < 2:
         raise ValueError("repetition_turns must be an integer of at least 2")
     if type(speaker_delay_enabled) is not bool:
@@ -1114,8 +1115,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
     for name, value in (("max_meetings", max_meetings), ("max_in_flight", max_in_flight)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
-    for name, value in (("idle_timeout_seconds", idle_timeout_seconds),
-                        ("max_packet_seconds", max_packet_seconds), ("upload_timeout_seconds", upload_timeout_seconds)):
+    for name, value in (("max_packet_seconds", max_packet_seconds), ("upload_timeout_seconds", upload_timeout_seconds)):
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be positive and finite")
     sample_limit = int(max_packet_seconds * SAMPLE_RATE)
@@ -1149,28 +1149,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return [meeting for key, meeting in active.items()
                 if meeting.flushed and key not in reserved and meeting.job is None]
 
-    def expire():
-        cutoff = time.monotonic() - idle_timeout_seconds
-        for key, closed in list(terminal.items()):
-            if closed.closed_at < cutoff:
-                del terminal[key]
-        for key, meeting in list(active.items()):
-            if key not in reserved and meeting.job is None and meeting.touched < cutoff:
-                if meeting.flushed:
-                    release_flushed(meeting, "idle_timeout")
-                    continue
-                idle_seconds = round(time.monotonic() - meeting.touched, 3)
-                request_event("meeting_expired", meeting_id=key, last_request_id=meeting.last_request_id,
-                              idle_seconds=idle_seconds)
-                if meeting.archive is not None:
-                    meeting.archive.note("会议空闲过期", 空闲_s=idle_seconds, 前次请求号=meeting.last_request_id)
-                    meeting.archive.event(meeting.last_request_id, "meeting_expired", idle_seconds=idle_seconds)
-                retire(meeting, (410, {"meeting_id": key, "status": "expired"}))
-
-    async def cleanup_loop():
-        while True:
-            await asyncio.sleep(min(60., idle_timeout_seconds))
-            expire()
+    def prune_closed_results():
+        cutoff = time.monotonic() - CLOSED_RESULT_RETENTION_SECONDS
+        while terminal and next(iter(terminal.values())).closed_at < cutoff:
+            terminal.popitem(last=False)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1178,12 +1160,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         backend = await asyncio.to_thread(backend_factory)
         executor = ThreadPoolExecutor(max_workers=min(max_meetings, max_in_flight),
                                       thread_name_prefix="fourth-meeting")
-        cleaner = asyncio.create_task(cleanup_loop())
         try:
             yield
         finally:
-            cleaner.cancel()
-            await asyncio.gather(cleaner, return_exceptions=True)
             jobs = [meeting.job for meeting in active.values() if meeting.job is not None]
             if jobs:
                 await asyncio.gather(*jobs, return_exceptions=True)
@@ -1244,7 +1223,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                               and options.protocol in ("speaker", "explicit")),
                 "save_wait_audio": save_wait_audio and debug_dir is not None,
                 "event_log_mode": event_log_mode if debug_dir is not None else "off",
-                "idle_timeout_seconds": idle_timeout_seconds,
+                "idle_timeout_seconds": None,
                 "max_packet_seconds": max_packet_seconds, "upload_timeout_seconds": upload_timeout_seconds}
 
     def respond(outcome, request_id=None):
@@ -1282,8 +1261,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            trace.reject(410 if body["status"] == "expired" else 409,
-                         f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
+            trace.reject(409, f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
@@ -1362,7 +1340,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             trace.final_request_id = trace.request_id
         if not key.strip() or len(key) > 256 or key in {".", ".."}:
             trace.reject(422, "Invalid meeting_id", "invalid_meeting_id")
-        expire()
+        prune_closed_results()
         if debug_dir is not None:
             # A conflict may arrive while the first upload is still creating its meeting.
             owner = reserved.get(key) or active.get(key) or terminal.get(key)
@@ -1491,7 +1469,6 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
               responses={200: {"description": "Transcript to append now; may include a previous packet's deferred speaker text"},
                          409: {"description": "Outstanding audio request or explicitly ended meeting"},
-                         410: {"description": "Meeting expired after inactivity"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
         return await post(meeting_id, request, False)
@@ -1503,7 +1480,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
 
     @app.get("/v1/meetings/{meeting_id}/result", include_in_schema=False)
     async def result(meeting_id: str):
-        expire()
+        prune_closed_results()
         if meeting_id in terminal:
             return respond(terminal[meeting_id].outcome)
         meeting = active.get(meeting_id)

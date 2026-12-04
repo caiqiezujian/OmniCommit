@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from unittest.mock import Mock
 import wave
 
 import numpy as np
@@ -481,35 +482,47 @@ def test_repeated_capacity_rejections_do_not_create_meeting_archives(request_rec
     assert (packet["包"], packet["请求号"]) == (1, accepted.headers["X-Request-ID"])
 
 
-def test_idle_meeting_expiry_and_bounded_terminal_cache(request_records):
-    with TestClient(app(ReplayBackend(), idle_timeout_seconds=.1, max_meetings=1)) as client:
-        first = audio(client, "inactive", count=2)
-        assert first.status_code == 200
-        time.sleep(.12)
-        assert client.get(BASE+"inactive/result").status_code == 410
-        conflict = client.post(BASE+"inactive/end")
-        assert conflict.status_code == 410
-        assert conflict.json()["reason"] == "expired" and conflict.json()["accepted"] is False
-        rejection, = request_records("request_rejected", response=conflict)
-        assert (rejection["reason"], rejection["last_request_id"]) == ("expired", first.headers["X-Request-ID"])
-        for i in range(3):
-            key = str(i)
+@pytest.fixture
+def meeting_clock(monkeypatch):
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 1000
+    monkeypatch.setattr("fourth_asr.http_service.time", clock)
+    return clock.monotonic
+
+
+@pytest.mark.parametrize("pause", [False, True], ids=["no-pause", "soft-end"])
+@pytest.mark.parametrize("settings", [{}, {"idle_timeout_seconds": 600}], ids=["default", "legacy-timeout"])
+def test_meeting_continues_after_hours_without_audio(meeting_clock, pause, settings):
+    class Backend(ReplayBackend):
+        def generate(self, messages, audios):
+            previous_text = [m["content"] for m in messages if m["role"] == "assistant"]
+            return "again" if "first" in previous_text else "first"
+
+    path = BASE + "break"
+    with TestClient(app(Backend(), **settings)) as client:
+        assert client.get("/health").json()["idle_timeout_seconds"] is None
+        assert_src(audio(client, "break"), "first")
+        if pause:
+            assert_src(client.post(path + "/end", json={"post_msg_end_msg": False}), "")
+        meeting_clock.return_value += 4 * 3600
+        assert_src(audio(client, "break"), "again")
+        result = client.get(path + "/result").json()
+        assert result["heard_seconds"] == 1
+        resumed, = result["turns"]
+        assert (resumed["turn"], resumed["start_seconds"]) == (2, .5)
+
+
+def test_closed_results_have_bounded_size_and_retention(meeting_clock):
+    with TestClient(app(ReplayBackend(), max_meetings=1)) as client:
+        for key in ("oldest", "middle", "latest"):
             assert audio(client, key).status_code == 200
-            assert client.post(BASE+key+"/end").status_code == 200
-        assert client.get(BASE+"0/result").status_code == 404
-
-
-def test_idle_flushed_meeting_can_resume_with_same_id_after_context_expiry():
-    with TestClient(app(ReplayBackend(["first", "again"]), idle_timeout_seconds=.1)) as client:
-        path = BASE + "paused"
-        assert_src(audio(client, "paused"), "first")
-        assert_src(client.post(path + "/end"), "")
-        time.sleep(.12)
-        assert_src(client.post(path + "/end"), "")
-        assert client.get("/health").json()["active_meetings"] == 0
-        assert_src(audio(client, "paused"), "again")
-        fresh, = client.get(path + "/result").json()["turns"]
-        assert (fresh["turn"], fresh["start_seconds"]) == (1, 0)
+            assert client.post(BASE + key + "/end", json={"post_msg_end_msg": True}).status_code == 200
+        assert client.get(BASE + "oldest/result").status_code == 404
+        assert client.get(BASE + "middle/result").status_code == 200
+        ended = audio(client, "latest")
+        assert ended.status_code == 409 and ended.json()["reason"] == "ended"
+        meeting_clock.return_value += 601
+        assert client.get(BASE + "latest/result").status_code == 404
 
 
 def test_slow_upload_does_not_hold_an_inference_slot_or_consume_audio():
