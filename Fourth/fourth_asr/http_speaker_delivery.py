@@ -18,8 +18,6 @@ class SpeakerGuardState:
     last_text_end: float
     inferred_commit: float
     repetition: tuple
-    waits: tuple
-    wait_locked: bool
 
 
 @dataclass(frozen=True, eq=False)
@@ -64,9 +62,11 @@ class MergedSpeakerReply:
     error: Optional[str]
     elapsed_ms: float
 
-    def select(self, before, after, repeat_limit):
+    def select(self, before, after, repeat_limit, *, pending_text):
         if self.error:
             return None, self.error
+        if self.reply == WAIT and any(ch.isalnum() for ch in pending_text):
+            return None, "换人合并为WAIT，保留已识别的逐轮正文"
         words, detail = _select_speaker(self.reply, before, after)
         if words and (words.strip() == "Thank you." or repeated_tail(words, repeat_limit, final=True)):
             return None, "复核正文触发输出保护"
@@ -168,7 +168,8 @@ class SpeakerDelivery:
                 if attempted is None or attempted.source is not source or len(attempted.audio) != size:
                     attempted = self.decode(session)
                 candidate, elapsed = attempted.reply, attempted.elapsed_ms
-                words, detail = attempted.select(self.before, after, session.repeat_early_stop_count)
+                words, detail = attempted.select(self.before, after, session.repeat_early_stop_count,
+                                                 pending_text=original)
                 if words is not None:
                     if session.adopt_speaker_review(source, attempted.audio, candidate, self.start_turn, self.end_turn):
                         self.text = words

@@ -85,7 +85,7 @@ def test_merge_replaces_provisional_words_and_only_counts_one_authoritative_repl
     assert session.adopt_speaker_review(source, joined, aggregate, 2, 4)
     assert [(t.start, t.end, t.number, t.reply) for t in session.history] == [
         (0., 1., 1, intro), (1., 4., 4, aggregate)]
-    assert [t.number for t in session._review_waits] == ([4] if aggregate == WAIT else [])
+    assert not session._review_waits
     assert session.last_text_end == (1. if aggregate == WAIT else 4.)
     assert session.committed_tail == ("Intro." if aggregate == WAIT else "Intro.Hello, ")
     assert session.turn_count == 4 and session.heard_seconds == 4.
