@@ -37,7 +37,9 @@ class TestASRPreparation(unittest.TestCase):
         row["messages"][-1]["content_original"] = original
         row["timestamps"] = [
             {"language": "en", "speaker": "spk1", "time_ms": 400},
-            {"language": "en", "speaker": "spk2", "time_ms": 980}]
+            {"language": "en", "speaker": "spk2", "time_ms": 980, "changed": ["speaker"],
+             "tag_positions": [{"kind": "speaker", "tag": "<spk2>", "message_index": 1,
+                                "char_start": original.index("<spk2>"), "char_end": original.index("<spk2>") + 6}]}]
         prepared = prepare_record(row, self.root, timing_mode="aligned")
         self.assertEqual(prepared["messages"], initial_messages())
         self.assertNotIn("SECRET", json.dumps(prepared, ensure_ascii=False))
@@ -49,6 +51,14 @@ class TestASRPreparation(unittest.TestCase):
         self.assertEqual(task["alignment"], [])
         self.assertEqual([x["char_start"] for x in task["switches"]], [len("مرحبا، أنا"), len("مرحبا، أنا Alex.")])
         self.assertEqual(task["reference_text"], "مرحبا، أنا Alex. Hi!")
+        row["timestamps"][1]["tag_positions"][0]["char_start"] += 1
+        with self.assertRaisesRegex(ValueError, "tag_positions"):
+            self.task(row)
+        row["timestamps"][1]["tag_positions"][0]["char_start"] -= 1
+        row["timestamps"][1]["time_ms"] = 390
+        with self.assertRaisesRegex(ValueError, "strictly increase"):
+            self.task(row)
+        row["timestamps"][1]["time_ms"] = 980
         row["messages"][-1]["content_original"] += "?"
         with self.assertRaisesRegex(ValueError, "content_original"):
             self.task(row)
@@ -69,7 +79,7 @@ class TestASRPreparation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees"):
             self.task(row)
 
-    def test_native_third_semantic_alignment_and_synthesis_sources(self):
+    def test_native_semantic_alignment_and_synthesis_sources(self):
         row = self.source("<zh><spk1>预算<en><spk2> 30 dollars.")
         row["output"] = json.dumps({"segments": [
             {"source_text": "<zh><spk1>预算", "action": "WAIT"},

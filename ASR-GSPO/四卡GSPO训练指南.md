@@ -10,7 +10,9 @@
 
 ~~~bash
 cd /data/yb/Code/OmniCommit
-git pull --ff-only origin main
+git fetch origin
+git switch formal_omni
+git pull --ff-only origin formal_omni
 cd ASR-GSPO
 source /data/yb/vens/flex-gspo-online/bin/activate
 mkdir -p logs

@@ -97,12 +97,12 @@ def test_fourth_preserves_intervals_and_text(tmp_path, mode):
 
 
 @pytest.mark.parametrize("invalid", ["", " ", " <|WAIT|>", "<|WAIT|>x", "<zh>好", "<spk1>hey", "<|DIRECT|>x"])
-def test_third_rejects_mixed_or_tagged_replies(invalid):
+def test_rejects_mixed_or_tagged_replies(invalid):
     with pytest.raises(ValueError):
         parse_reply(invalid)
 
 
-def test_third_preserves_word_separator():
+def test_preserves_word_separator():
     assert parse_reply(" meet") == " meet"
     assert parse_reply(WAIT) == ""
 

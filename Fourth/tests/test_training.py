@@ -35,7 +35,7 @@ def test_attributed_and_mixed_outputs_fail(tmp_path, reply):
         validate_row(row_for(tmp_path / "sample.wav", [reply]))
 
 
-def test_third_check_cli_decodes_multilingual_turns(tmp_path):
+def test_check_cli_decodes_multilingual_turns(tmp_path):
     audio = tmp_path / "sample.wav"
     with wave.open(str(audio), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))

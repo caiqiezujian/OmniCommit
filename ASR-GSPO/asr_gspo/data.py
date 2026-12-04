@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import sys
 import unicodedata
 from pathlib import Path
 
@@ -12,6 +11,7 @@ import soundfile as sf
 
 from .audio import encode_chunk_ref
 from .protocol import initial_messages
+from .switch_annotations import switch_onsets
 from .tail_source import tail_text_metadata
 
 from fourth_asr.recast import validate_chunk_ms, end_frame
@@ -186,28 +186,6 @@ def _alignment(row, reference, duration_ms):
     return []
 
 
-def _switches(row, reference, duration_ms):
-    # A change is the onset of a new attribution. It provides neither the
-    # previous word's end (possible silence) nor the new first word's end.
-    timestamps = row.get("timestamps", [])
-    if not isinstance(timestamps, list) or not all(isinstance(s, dict) for s in timestamps):
-        raise ValueError("timestamps must be a list of objects")
-    if not any("time_ms" in s for s in timestamps):
-        return []
-    # Enforce the source annotator's existing checks for original header
-    # offsets, inline markers, complete span text and attribution fields.
-    repo = str(Path(__file__).resolve().parents[2])
-    if repo not in sys.path:
-        sys.path.insert(0, repo)
-    from omnicommit.prefix_source import parse_source
-
-    source = parse_source(row, duration_ms)
-    if source["text"] != reference:
-        raise ValueError("Switch annotations disagree with the reference text")
-    return [dict(char_start=e["char_offset"], time_ms=e["time_ms"], lang=e["language"], speaker=e["speaker"])
-            for e in source["events"]]
-
-
 def _source_ids(row, path, root):
     ids = {str(path)}
     extras = row.get("source_ids", [])
@@ -338,7 +316,7 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
     # independent filter uses just the final endpoint when punctuation needs it.
     # Keep an opt-in path for experiments with validated word/semantic timing.
     alignment = _alignment(row, original_reference, duration_ms) if timing_mode == "aligned" else []
-    switches = _switches(row, original_reference, duration_ms) if timing_mode == "aligned" else []
+    switches = switch_onsets(row, original_reference, duration_ms) if timing_mode == "aligned" else []
     if removed is not None:
         def projected_offset(i):
             return i - int(i > removed)

@@ -37,7 +37,7 @@ def python(*args, cwd, pythonpath=""):
 
 
 @pytest.mark.parametrize("registry,qwen_module", [("swift/llm/template", "template"), ("swift/template", "templates")])
-def test_recast_then_decode_third_training_row(deployed, tmp_path, registry, qwen_module):
+def test_recast_then_decode_fourth_training_row(deployed, tmp_path, registry, qwen_module):
     audio = tmp_path / "switch.wav"
     with wave.open(str(audio), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))

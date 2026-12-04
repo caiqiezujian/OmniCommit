@@ -1,5 +1,6 @@
-name: CPU data and protocol tests
+name: Fourth CPU tests
 on: [push, pull_request]
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -8,28 +9,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements-dev.txt -r Third/requirements-web.txt
-      - name: OmniCommit tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install audio tools and CPU test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg openssl
+          python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-dev.txt
+      - name: Check training, export and service launchers
+        run: find Fourth ASR-GSPO -name '*.sh' -print0 | xargs -0 -n 1 bash -n
+      - name: Test Fourth and ASR-GSPO
         run: python -m pytest -q
-      - name: Second streaming ASR tests
-        run: python -m pytest -q Second/tests
-      - name: Third standalone deployment
-        run: |
-          cp -a Third "$RUNNER_TEMP/Third"
-          cd "$RUNNER_TEMP/Third"
-          python -m pytest -q tests
-      - name: Fourth standalone training, export and serving
-        run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install safetensors peft==0.15.2 transformers==4.52.4 -r Fourth/requirements-web.txt
-          cp -a Fourth "$RUNNER_TEMP/Fourth"
-          cd "$RUNNER_TEMP/Fourth"
-          python -m pytest -q tests
-      - name: Meeting page and transcript export
-        run: node tests/test_web_ui_contract.mjs
-      - name: Check training, export and server launchers
-        run: |
-          find SFT-Scripts Second/SFT-Scripts Third/SFT-Scripts Fourth -name '*.sh' -print0 | xargs -0 -n 1 bash -n
-          bash -n start_server.sh
-          bash -n Second/start_server.sh
-          bash -n Third/start_server.sh
+      - name: Test the meeting page
+        run: node --test Fourth/tests/*.mjs

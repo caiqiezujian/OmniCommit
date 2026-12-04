@@ -1,5 +1,7 @@
--r requirements-data.txt
--r requirements-eval.txt
--r requirements-web.txt
+-r Fourth/requirements-web.txt
 pytest>=7,<9
 httpx>=0.27,<1
+rapidfuzz>=3,<4
+safetensors>=0.4,<1
+torch>=2.3
+transformers==4.57.1

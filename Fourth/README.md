@@ -2,7 +2,29 @@
 
 Fourth 从带语种、说话人和逐段时间戳的原始 JSONL 构建流式 SFT 数据。默认每轮接收 1 秒音频。模型提交原语言正文时先输出 `<|DIRECT|>`，无正文时单独输出 `<|WAIT|>`。换人时在新说话人的第一段正文前输出 `<|SPK_CHANGE|>`。同一人换语种时直接续写。
 
+`formal_omni` 分支沿用 `Fourth/` 的部署路径。按你手里的输入选择入口：
+
+| 现有输入 | 从哪里开始 |
+| --- | --- |
+| 原始音频和逐段时间戳 | 分段已合适时直接用 [recast_1s.py](Data-Scripts/recast_1s.py)；需合并短段时先用 [merge_timestamped_segments.py](Data-Scripts/merge_timestamped_segments.py)，再用 [build_sft.py](Data-Scripts/build_sft.py) 重铸。 |
+| Fourth 训练 JSONL 及其 token 清单 | 先用 [check_sft.py](SFT-Scripts/check_sft.py) 核对，再按本页第 3 节训练、第 4 节合并。 |
+| 已合并的 HF 模型 | 修改 [HTTP 配置](http_config.sh) 或 [网页配置](web_config.sh) 的 `ASR_MODEL` 与 GPU 编号，从仓库根目录运行 `bash Fourth/start_http.sh` 或 `bash Fourth/start_server.sh`。 |
+| 已运行的 HTTP 会议服务 | [工程场景手册](HTTP_ENGINEERING_SCENARIOS.md) 按 WAIT、重复、换人和回包解释实际行为；[接口文档](HTTP_API.md) 给出请求格式与命令。 |
+
 ## 1. 从原始标注生成训练集
+
+### 可选：先补齐语种切换样本
+
+已有按段标注起止时间、语种和说话人的源 JSONL 时，可以先生成新的双语和三语录音。以下命令按三种语言统计无序组合，已有记录计入目标；全量十语种数据可去掉 `--languages zh en de` 使用脚本默认语种。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+python Fourth/Data-Scripts/augment_codeswitch.py datasets/timestamped.jsonl \
+  --audio-dir datasets/aug01/wavs --output datasets/aug01/combined.jsonl \
+  --languages zh en de --pair-target 10000 --triple-target 3000
+~~~
+
+`combined.jsonl` 可直接交给下方重铸流程。例：两段完整录音 A、B 合成为 AB，新清单保留 AB；若中间还插入从 C 取出的一小段 C′，新清单保留 AC′B 和原始 C。其他未用的有效记录照常保留。新 WAV 统一保存为 16 kHz 单声道，片段时间戳随裁取、重采样与插入静音一起换算。源音频和源清单留在原处。素材不足时，查看运行末尾的 `missing_by_combination`。
 
 ### 从静音目录生成最多 3000 条全 WAIT 样本
 

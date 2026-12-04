@@ -6,11 +6,11 @@
 - [原始数据到在线轨迹](DATA_FORMAT.md)
 - [奖励公式、论文依据及限制](REWARD_DESIGN.md)
 
-**旧 Third tasks.jsonl 必须重新准备；起点必须是 Fourth 的合并 HF 模型。**
+**从原始录音标注生成本分支的 tasks.jsonl，以 Fourth 的合并 HF 模型为训练起点。**
 
 ## 环境和协议
 
-复用同仓库 Fourth/fourth_asr 的协议、音频读取和末尾投影，需要整个 OmniCommit checkout。GPU 环境沿用 FLEX-GSPO 的 ms-swift 提交 f15bb91439d756d4a366b51956d72d1f088b7af6、mcore-bridge 1.6.3 及原有 Megatron/vLLM。不要仅凭发行版本号替换镜像。数据准备需要 soundfile，非 16 kHz 音频按需使用 scipy。评分优先用 RapidFuzz，缺少时回退到同定义的 Python 编辑距离。
+在 `formal_omni` 分支中，`ASR-GSPO/` 和 `Fourth/` 位于同一层。GSPO 复用 `Fourth/fourth_asr` 的协议、音频读取和末尾投影。GPU 环境沿用 FLEX-GSPO 的 ms-swift 提交 f15bb91439d756d4a366b51956d72d1f088b7af6、mcore-bridge 1.6.3 及原有 Megatron/vLLM。数据准备需要 soundfile，非 16 kHz 音频按需使用 scipy。评分优先用 RapidFuzz，缺少时回退到同定义的 Python 编辑距离。
 
 ~~~text
 <|DIRECT|>新增正文
