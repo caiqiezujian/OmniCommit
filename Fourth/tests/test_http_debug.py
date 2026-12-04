@@ -177,7 +177,7 @@ def check_response(events, response):
 
 
 @pytest.mark.parametrize("candidate, reason", [
-    ("Thank you.", "整轮正文匹配 Thank you."), ("好，" + "对，" * 5, "本轮生成尾部连续重复"),
+    ("Thank you.", "整轮正文匹配 Thank you."), ("好，" + "对，" * 10, "本轮生成尾部连续重复"),
 ])
 def test_filtered_candidate_journal_matches_actual_history_and_packet_src(tmp_path, candidate, reason):
     reply = DIRECT + candidate
@@ -190,7 +190,7 @@ def test_filtered_candidate_journal_matches_actual_history_and_packet_src(tmp_pa
     assert entry["原因"] == reason and entry["本轮提交正文"] == ""
     assert entry["生成中提前停止"] is False
     if candidate.startswith("好"):
-        assert entry["重复片段"] == "对" and entry["连续次数"] == entry["触发阈值"] == 5
+        assert entry["重复片段"] == "对" and entry["连续次数"] == entry["触发阈值"] == 10
     else:
         assert "重复片段" not in entry
     events = read_archive(tmp_path)

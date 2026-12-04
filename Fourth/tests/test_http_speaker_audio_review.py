@@ -116,15 +116,33 @@ def test_accepted_german_review_is_the_history_seen_by_the_following_audio(tmp_p
     assert (review["状态"], review["采用正文"]) == ("采用复核正文", candidate)
 
 
-def test_wait_from_clean_merged_speaker_is_committed_and_skips_the_extra_single_second():
-    intro, opening = DIRECT + "Intro.", DIRECT + SPK_CHANGE + "Hello, "
-    model = AudioReplay([intro, opening, WAIT, DIRECT + "Unwanted.", DIRECT + "Next."], {(2, 3, 4): WAIT})
+@pytest.mark.parametrize("last_second, additional", [(WAIT, ""), (DIRECT + "还要十分钟。", "还要十分钟。")])
+def test_merged_wait_releases_buffered_chinese_and_preserves_ordinary_history(last_second, additional):
+    question = "零呢还要多久？"
+    primary = [DIRECT + "Intro.", DIRECT + SPK_CHANGE + question, WAIT, last_second, DIRECT + "Next."]
+    model = AudioReplay(primary, {(2, 3, 4): WAIT})
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["Intro.", "", "", "", "Next."]
+        assert [packet(client, i) for i in (1, 2, 3)] == ["Intro.", "", ""]
+        assert packet(client, 4) == question + additional
+        result = client.get(URL + "/result").json()
+        assert (result["action"], result["text"]) == ("DIRECT", question + additional)
+        assert result["turns"][-1]["text"] == last_second
+        assert result["turns"][-1]["action"] == ("WAIT" if last_second == WAIT else "DIRECT")
+        assert packet(client, 5) == "Next."
         assert client.post(URL + "/end").json() == {"src": ""}
-    assert model.redecodes() == [(((1,), (2, 3, 4)), (intro,))]
-    assert all(clips[-1] != (4,) for clips, _ in model.calls)
-    assert model.calls[-1] == (((1,), (2, 3, 4), (5,)), (intro, WAIT))
+    assert [clips[-1] for clips, _ in model.calls] == [(1,), (2,), (3,), (2, 3, 4), (4,), (5,)]
+    assert model.calls[-1] == (((1,), (2,), (3,), (4,), (5,)), tuple(primary[:4]))
+
+
+def test_merged_wait_at_new_boundary_returns_old_speaker_and_delays_new_one():
+    question, answer = "还要多久？", "马上。"
+    marked_question, marked_answer = (DIRECT + SPK_CHANGE + words for words in (question, answer))
+    primary = [DIRECT + "Intro.", marked_question, WAIT, marked_answer, WAIT, WAIT]
+    model = AudioReplay(primary, {(2, 3, 4): WAIT, (2, 3): WAIT, (4, 5, 6): marked_answer})
+    with client_for(model) as client:
+        assert [packet(client, i) for i in range(1, 7)] == ["Intro.", "", "", question, "", answer]
+        assert client.post(URL + "/end").json() == {"src": ""}
+    assert model.calls[-1] == (((1,), (2,), (3,), (4, 5, 6)), tuple(primary[:3]))
 
 
 def test_next_packet_decodes_against_the_german_sentence_actually_delivered():
@@ -296,20 +314,31 @@ def test_speaker_review_larger_than_window_falls_back_to_single_turn_decoding():
     assert [clips[-1] for clips, _ in model.calls] == [(1,), (2,), (3,), (4,)]
 
 
-def test_wait_review_places_entire_five_second_source_after_previous_speaker():
+def test_shared_boundary_cannot_extend_review_past_backend_item_limit(tmp_path):
+    primary = [DIRECT + SPK_CHANGE + "A", DIRECT + " ends" + SPK_CHANGE + "B",
+               DIRECT + " continues", WAIT, DIRECT + " Next."]
+    first_review = DIRECT + SPK_CHANGE + "A ends." + SPK_CHANGE + "B"
+    model = AudioReplay(primary, {(1, 2): first_review})
+    model.max_audio_seconds = 3
+    with client_for(model, debug_dir=tmp_path) as client:
+        assert [packet(client, i) for i in range(1, 6)] == ["", "A ends.", "", "B continues", " Next."]
+    assert model.redecodes() == [(((1, 2),), ())]
+    assert model.calls[-1] == (((1, 2), (3,), (4,), (5,)), (first_review, primary[2], WAIT))
+    journal, = tmp_path.rglob("events.jsonl")
+    rows = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("原因") == "合并音频超过窗口或单段容量，沿用逐轮正文" for r in rows)
+
+
+def test_long_speaker_delay_owns_waits_through_an_early_flush():
     primary = [DIRECT + SPK_CHANGE + "A", DIRECT + " speaks", *([WAIT] * 6)]
-    reviewed = DIRECT + SPK_CHANGE + "B"
-    model = AudioReplay(primary, {
-        (3, 4, 5, 6, 7): reviewed,
-        (1, 2): DIRECT + SPK_CHANGE + "A speaks.",
-        (3, 4, 5, 6, 7, 8): DIRECT + SPK_CHANGE + "B.",
-    })
+    combined = tuple(range(1, 9))
+    model = AudioReplay(primary, {combined: DIRECT + SPK_CHANGE + "A speaks."})
     with client_for(model, wait_review=True, delay=9) as client:
         assert packet(client, 1, 2, 3, 4, 5, 6) == ""
-        assert packet(client, 7) == "A speaks."
+        assert packet(client, 7) == ""
         assert packet(client, 8) == ""
-        assert client.post(URL + "/end").json() == {"src": "B."}
-    assert model.redecodes() == [(((3, 4, 5, 6, 7),), ()), (((1, 2),), ()), (((3, 4, 5, 6, 7, 8),), ())]
+        assert client.post(URL + "/end").json() == {"src": "A speaks."}
+    assert model.redecodes() == [((combined,), ())]
 
 
 def test_later_continuation_in_packet_is_added_after_review_exactly_once():
@@ -320,3 +349,112 @@ def test_later_continuation_in_packet_is_added_after_review_exactly_once():
         assert packet(client, 5) == ""
     assert model.redecodes() == [(((1, 2, 3),), ())]
     assert model.calls[-2] == (((1, 2, 3), (4,)), (DIRECT + SPK_CHANGE + "Ready?",))
+
+
+def send_packet(client, *numbers, expected=None):
+    src = packet(client, *numbers)
+    if expected is not None:
+        assert src == expected
+    turns = client.get(URL + "/result").json()["turns"]
+    assert [row["turn"] for row in turns] == list(numbers)
+    return turns
+
+
+def test_old_waits_and_merged_speaker_wait_stay_out_of_five_second_recovery(tmp_path):
+    # Local turns 2..12 correspond to meeting turns 6144..6154. Turn 7
+    # releases the three-second speaker review after a provisional DIRECT.
+    old_waits = [WAIT] * 3
+    question = "零呢还要多久？"
+    primary = [DIRECT + "Hola.", *old_waits, DIRECT + SPK_CHANGE + question, *([WAIT] * 7)]
+    next_five = (8, 9, 10, 11, 12)
+    model = AudioReplay(primary, {(5, 6, 7): WAIT, next_five: DIRECT + "再等一下。"})
+    with client_for(model, wait_review=True, debug_dir=tmp_path) as client:
+        rows = send_packet(client, 1, 2, 3, 4, expected="Hola.")
+        rows += send_packet(client, 5, 6, expected="")
+        rows += send_packet(client, 7, expected=question)
+        rows += send_packet(client, 8, 9, expected="")
+        rows += send_packet(client, 10, 11, 12, expected="再等一下。")
+        assert client.post(URL + "/end").json() == {"src": ""}
+
+    reviews = [(row["turn"], row["recovery"]) for row in rows if "recovery" in row]
+    assert [number for number, _ in reviews] == [12]
+    review = reviews[0][1]
+    assert (review["start_turn"], review["end_turn"], review["status"]) == (8, 12, "accepted")
+    assert (review["start_seconds"], review["end_seconds"]) == (7., 12.)
+    assert [clips[-1] for clips, _ in model.redecodes()] == [(5, 6, 7), next_five]
+    assert model.calls[-1] == ((next_five,), ())
+    journal, = tmp_path.rglob("events.jsonl")
+    events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    turns = {e["轮"]: e for e in events if e["事件"] == "逐轮"}
+    assert turns[4]["连续WAIT轮数"] == 3
+    assert all("连续WAIT轮数" not in turns[n] for n in (5, 6, 7))
+    assert all("WAIT计数说明" in turns[n] for n in (6, 7))
+    assert turns[8]["连续WAIT轮数"] == 1
+    released, = [e for e in events if e["事件"] == "说话人合并复核"]
+    assert (released["复核候选"], released["采用正文"], released["合并历史已采用"]) == (WAIT, question, False)
+    capture, = [e for e in events if e["事件"] == "开始保存音频"]
+    assert [item["轮"] for item in capture["回补音频"]] == list(next_five)
+
+
+@pytest.mark.parametrize("threshold", [1, 2])
+def test_consecutive_speakers_suspend_wait_recovery_through_release_turn(threshold):
+    # A and B start on consecutive rounds. B's four-round delay is longer
+    # than either threshold. Only WAITs after that delay own a recovery.
+    primary = [DIRECT + "Intro.", DIRECT + SPK_CHANGE + "A.",
+               DIRECT + SPK_CHANGE + "B.", *([WAIT] * (4 + threshold))]
+    speaker_audio = (3, 4, 5, 6, 7)
+    fresh_waits = tuple(range(8, 8 + threshold))
+    model = AudioReplay(primary, {speaker_audio: WAIT, fresh_waits: WAIT})
+    with client_for(model, wait_review=True, delay=4, recovery_wait_turns=threshold) as client:
+        rows = send_packet(client, 1, 2, 3)
+        rows += send_packet(client, 4, 5, 6, 7, *fresh_waits)
+
+    reviews = [(row["turn"], row["recovery"]) for row in rows if "recovery" in row]
+    assert [number for number, _ in reviews] == [fresh_waits[-1]]
+    review = reviews[0][1]
+    assert (review["start_turn"], review["end_turn"], review["status"]) == (8, fresh_waits[-1], "wait")
+    assert model.calls[-1] == ((fresh_waits,), ())
+
+
+
+@pytest.mark.parametrize("packet_lengths", [
+    [1] * 16,
+    [5, 3, 6, 2],
+    [8, 8],
+])
+@pytest.mark.parametrize("speaker_candidate", [
+    WAIT,
+    DIRECT + SPK_CHANGE + "对，" * 10,
+    GenerationTruncated("test", 64, 120, 64, 4352),
+], ids=["merged-wait", "merged-loop", "merged-length-limit"])
+def test_packet_boundaries_preserve_delivery_across_recovery_and_output_guards(packet_lengths, speaker_candidate):
+    # Two independent WAIT reviews surround a rejected speaker review and an
+    # adjacent Thank you. pair. HTTP packet sizes must not change those decisions.
+    greeting = DIRECT + "开场。"
+    reviewed = DIRECT + "旧话。" + SPK_CHANGE + "新话。"
+    continuation = DIRECT + "继续。"
+    thanks = DIRECT + "Thank you."
+    conclusion = DIRECT + "结论。"
+    last = DIRECT + "末尾。"
+    primary = [greeting, *([WAIT] * 6), continuation, thanks, thanks, *([WAIT] * 5), last]
+    first_review = (2, 3, 4, 5, 6)
+    speaker_audio = (*first_review, 7, 8)
+    second_review = (11, 12, 13, 14, 15)
+    model = AudioReplay(primary, {first_review: reviewed, speaker_audio: speaker_candidate,
+                                  second_review: conclusion})
+    outputs = []
+    with client_for(model, wait_review=True, window_seconds=9, discard_seconds=6) as client:
+        start = 1
+        for size in packet_lengths:
+            outputs.append(packet(client, *range(start, start + size)))
+            start += size
+        closed = client.post(URL + "/end", json={"post_msg_end_msg": True})
+        assert closed.status_code == 200
+        outputs.append(closed.json()["src"])
+        assert client.post(URL + "/end", json={"post_msg_end_msg": True}).json() == {"src": ""}
+
+    assert "".join(outputs) == "开场。旧话。新话。继续。Thank you.结论。末尾。"
+    assert [clips[-1] for clips, _ in model.redecodes()] == [first_review, speaker_audio, second_review]
+    assert next(history for clips, history in model.calls if clips[-1] == (9,)) == (reviewed, WAIT, continuation)
+    assert next(history for clips, history in model.calls if clips[-1] == (11,))[-2:] == (WAIT, thanks)
+    assert model.calls[-1] == ((second_review, (16,)), (conclusion,))

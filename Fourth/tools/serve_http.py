@@ -65,11 +65,13 @@ def main(argv=None):
     parser.add_argument("--response-timeout-ms", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--upload-timeout-seconds", type=float, default=10,
                         help="Release the meeting slot if the client stalls while uploading one packet")
-    parser.add_argument("--idle-timeout-seconds", type=float, default=600)
+    parser.add_argument("--idle-timeout-seconds", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--max-packet-seconds", type=float, default=8.0)
     args = parser.parse_args(argv)
     if args.response_timeout_ms is not None:
         print("--response-timeout-ms is obsolete: successful POST requests wait for src.", file=sys.stderr)
+    if args.idle_timeout_seconds is not None:
+        print("--idle-timeout-seconds is obsolete: meetings stay open during inactivity.", file=sys.stderr)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be in 1..65535")
     if args.repetition_turns < 2:
@@ -84,7 +86,7 @@ def main(argv=None):
         parser.error("--model is required for real inference")
     if min(args.max_meetings, args.max_in_flight, args.max_batch_size) < 1:
         parser.error("meeting, in-flight and batch limits must be positive")
-    for name in ("upload_timeout_seconds", "idle_timeout_seconds", "max_packet_seconds"):
+    for name in ("upload_timeout_seconds", "max_packet_seconds"):
         value = getattr(args, name)
         if not math.isfinite(value) or value <= 0:
             parser.error("--" + name.replace("_", "-") + " must be positive and finite")
@@ -128,7 +130,7 @@ def main(argv=None):
                   f"{args.debug_dir.expanduser().absolute()}/<meeting>/<session>/events.jsonl",
                   file=sys.stderr, flush=True)
         app = create_app(load_model, options, max_meetings=args.max_meetings, max_in_flight=args.max_in_flight,
-                         idle_timeout_seconds=args.idle_timeout_seconds, repetition_turns=args.repetition_turns,
+                         repetition_turns=args.repetition_turns,
                          speaker_delay_enabled=args.speaker_delay, speaker_delay_turns=args.speaker_delay_turns,
                          repeat_early_stop_count=args.repeat_early_stop_count,
                          max_packet_seconds=args.max_packet_seconds, upload_timeout_seconds=args.upload_timeout_seconds,

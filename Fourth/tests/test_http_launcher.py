@@ -14,17 +14,17 @@ from unittest.mock import Mock
 import pytest
 
 
-@pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats", [
-    ("speaker", [], (64, 4352), 64, 5),
+@pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats, item_seconds", [
+    ("speaker", [], (64, 4352), 64, 10, 7),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
-                  "--event-log-mode", "detailed", "--repetition-turns", "4",
+                  "--event-log-mode", "detailed", "--repetition-turns", "4", "--idle-timeout-seconds", "600",
                   "--save-wait-audio", "--recovery-wait-turns", "3", "--recovery-mode", "merged_audio",
                   "--no-speaker-delay", "--speaker-delay-turns", "4",
-                  "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8),
-    ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0),
+                  "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8, 3),
+    ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0, 1),
 ])
 def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
-        tmp_path, monkeypatch, protocol, extra, expected_budgets, expected_forced, expected_repeats):
+        tmp_path, monkeypatch, protocol, extra, expected_budgets, expected_forced, expected_repeats, item_seconds):
     uvicorn = pytest.importorskip("uvicorn")
     pytest.importorskip("fastapi")
     path = Path(__file__).resolve().parents[1] / "tools" / "serve_http.py"
@@ -41,8 +41,9 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     ids = {token: i for i, token in enumerate(tokens, start=80)}
     manifest = {**metadata, "tokens": tokens, "token_ids": ids, "tokenizer_length": 80 + len(tokens)}
     (tmp_path / "omnicommit_tokens.json").write_text(json.dumps(manifest), encoding="utf-8")
-    engine = Mock(return_value=SimpleNamespace(llm=SimpleNamespace(errored=False, shutdown=Mock()),
-                                               max_batch_size=6, max_new_tokens=expected_budgets[0]))
+    engine = Mock(side_effect=lambda *args, **kwargs: SimpleNamespace(
+        llm=SimpleNamespace(errored=False, shutdown=Mock()), max_batch_size=6,
+        max_new_tokens=kwargs["max_new_tokens"], max_audio_seconds=kwargs["max_audio_seconds"]))
     monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
     from fourth_asr.http_logging import request_event
 
@@ -50,6 +51,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     monkeypatch.setattr(uvicorn, "run", run)
 
     def inspect(factory, options, **limits):
+        assert "idle_timeout_seconds" not in limits
         assert options.protocol == protocol and options.enable_recovery
         assert options.recovery_wait_turns == (3 if "--recovery-wait-turns" in extra else 5)
         assert options.recovery_mode == ("merged_audio" if "--recovery-mode" in extra else "per_turn")
@@ -67,6 +69,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
             assert adapter.scheduling_mode == "async_llm" and adapter.max_batch_size == 6
             assert adapter.forced_max_new_tokens == expected_forced
             assert adapter.repeat_early_stop_count == expected_repeats
+            assert adapter.max_audio_seconds == item_seconds
         finally:
             adapter.close()
         return "app"
@@ -81,10 +84,30 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     factory = engine.call_args.kwargs["engine_factory"]
     assert factory.func is vllm_backend.create_async_engine and factory.keywords["collect_request_metrics"] is True
     assert engine.call_args.kwargs["max_audio_turns"] == 60
-    assert engine.call_args.kwargs["max_audio_seconds"] == (3 if "--recovery-mode" in extra else 1)
+    assert engine.call_args.kwargs["max_audio_seconds"] == item_seconds
     assert engine.call_args.kwargs["max_batch_size"] == 6
     run.assert_called_once_with("app", host="127.0.0.1", port=18892, workers=1)
     assert json.loads(request_log.read_text(encoding="utf-8"))["event"] == "test_event"
+
+
+@pytest.mark.parametrize("enabled, mode, delay, policy, expected_seconds", [
+    (True, "per_turn", True, "window", 3.5),
+    (True, "merged_audio", True, "window", 3.5),
+    (True, "merged_audio", False, "window", 2.5),
+    (False, "per_turn", True, "window", 2.5),
+    (False, "per_turn", True, "rolling", 2.0),
+])
+def test_review_capacity_tracks_chunk_size_and_enabled_decoders(
+        enabled, mode, delay, policy, expected_seconds, monkeypatch):
+    from fourth_asr import service_backend
+    from fourth_asr.runtime import stream_cli
+
+    monkeypatch.setattr(stream_cli, "build_backend", lambda args, **options: options)
+    args = SimpleNamespace(protocol="speaker", chunk_seconds=.5, enable_recovery=enabled,
+                           recovery_mode=mode, recovery_wait_turns=5, speaker_delay=delay,
+                           speaker_delay_turns=2, context_policy=policy, window_seconds=60,
+                           max_context_seconds=2)
+    assert service_backend.build_backend(args)["max_audio_item_seconds"] == expected_seconds
 
 
 @pytest.fixture
@@ -138,7 +161,7 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert args[args.index("--repetition-turns") + 1] == "3"
     assert args[args.index("--max-new-tokens") + 1] == "64"
     assert args[args.index("--forced-max-new-tokens") + 1] == "64"
-    assert args[args.index("--repeat-early-stop-count") + 1] == "5"
+    assert args[args.index("--repeat-early-stop-count") + 1] == "10"
     assert args[args.index("--debug-dir") + 1] == "logs/http-debug"
     assert args[args.index("--event-log-mode") + 1] == "readable"
     assert "--save-wait-audio" not in args
@@ -157,7 +180,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = config.replace(b"REPETITION_TURNS=3", b"REPETITION_TURNS=4")
     config = config.replace(b"\nMAX_NEW_TOKENS=64", b"\nMAX_NEW_TOKENS=100")
     config = config.replace(b"FORCED_MAX_NEW_TOKENS=64", b"FORCED_MAX_NEW_TOKENS=40")
-    config = config.replace(b"HTTP_REPEAT_EARLY_STOP_COUNT=5", b"HTTP_REPEAT_EARLY_STOP_COUNT=0")
+    config = config.replace(b"HTTP_REPEAT_EARLY_STOP_COUNT=10", b"HTTP_REPEAT_EARLY_STOP_COUNT=0")
     (recipe / "http_config.sh").write_bytes(config)
     _, _, args = json.loads(run("--foreground"))
     assert args[args.index("--event-log-mode") + 1] == "detailed"

@@ -43,6 +43,7 @@ from .service_session import FourthStreamSession
 PCM_TYPES = {"audio/pcm", "application/octet-stream"}
 WAV_TYPES = {"audio/wav", "audio/wave", "audio/x-wav"}
 WAIT_AUDIO_THRESHOLD = 10
+CLOSED_RESULT_RETENTION_SECONDS = 600
 logger = logging.getLogger(__name__)
 
 
@@ -82,6 +83,7 @@ class HTTPStreamSession(FourthStreamSession):
         self.recovery = None
         self._review_waits = deque(maxlen=self.options.recovery_wait_turns - 1)
         self._review_locked = False
+        self._speaker_delay_active = False
         self.failed_wait_review = None
         self.capture_speaker_review = True
         self.speaker_review_source = None
@@ -122,9 +124,11 @@ class HTTPStreamSession(FourthStreamSession):
         waiting["output_guard"] = guard
         return waiting
 
-    def step(self, *args, **kwargs):
+    def step(self, *args, speaker_pending=False, **kwargs):
         self.speaker_review_source = None
         self._rebased_speaker_states.clear()
+        speaker_pending = speaker_pending or self.predecoded_speaker_reply is not None
+        self._speaker_delay_active = speaker_pending
         try:
             result = super().step(*args, **kwargs)
         except Exception:
@@ -132,6 +136,7 @@ class HTTPStreamSession(FourthStreamSession):
             raise
         finally:
             self.predecoded_speaker_reply = None
+            self._speaker_delay_active = False
         if result["event"] != "audio":
             self._review_waits.clear()
             return result
@@ -144,7 +149,10 @@ class HTTPStreamSession(FourthStreamSession):
             if self._review_locked and result["action"] == "DIRECT" and phrase_key(result["display_text"]):
                 self._review_locked = False
                 result["recovery_rearmed"] = True
-            if result.get("primary_model_wait") and not self._review_locked and "recovery" not in result:
+            if speaker_pending and result.get("primary_model_wait"):
+                result["wait_excluded_by_speaker_delay"] = True
+            if (not speaker_pending and result.get("primary_model_wait")
+                    and not self._review_locked and "recovery" not in result):
                 self._review_waits.append(self.history[-1])
             else:
                 self._review_waits.clear()
@@ -169,22 +177,30 @@ class HTTPStreamSession(FourthStreamSession):
 
     def _speaker_state(self):
         repetition = tuple((item["turn"], item["text"]) for item in self.repeated_turns.turns)
-        return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds,
-                                 repetition, tuple(self._review_waits), self._review_locked)
+        return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds, repetition)
 
-    def _observe_adopted_turn(self, turn, *, model_wait):
+    def speaker_review_repeats(self, source, reply):
+        """Test the merged answer against the evidence preceding its audio interval."""
+        if reply == WAIT or source.repetition_interrupted:
+            return False
+        if source.prior_state is not None:
+            previous = source.prior_state.repetition
+        else:
+            previous = ((t.number, self.protocol.parse_reply(t.reply).replace(SPK_CHANGE, ""))
+                        for t in source.history if t.reply != WAIT)
+        tracker = RepeatedTurns(self.repeated_turns.threshold)
+        for number, body in previous:
+            tracker.observe(number, body)
+        body = self.protocol.parse_reply(reply).replace(SPK_CHANGE, "")
+        return tracker.observe(self.turn_count + 1, body) is not None
+
+    def _observe_adopted_turn(self, turn):
         if turn.reply == WAIT:
-            if model_wait and self.wait_review_enabled and not self._review_locked:
-                self._review_waits.append(turn)
-            else:
-                self._review_waits.clear()
             return
         body = self.protocol.parse_reply(turn.reply)
         self._text_tail = (self._text_tail + body.replace(SPK_CHANGE, " "))[-2048:]
         self.last_text_end = turn.end
         self.repeated_turns.observe(turn.number, body.replace(SPK_CHANGE, ""))
-        self._review_locked = False
-        self._review_waits.clear()
         if self.options.context_policy == "rolling":
             self.inferred_commit_seconds = max(self.inferred_commit_seconds, turn.end - self.options.rolling_tail_seconds)
 
@@ -227,28 +243,32 @@ class HTTPStreamSession(FourthStreamSession):
         self.protocol.parse_reply(reply)
         merged = AudioTurn(source.start_seconds, stop / SAMPLE_RATE, snapshot_audio(merged_pcm), reply, number=end_turn)
         state = source.prior_state
-        suffix_waits = {t.number for t in self._review_waits}
+        # WAIT recovery tracks ordinary input rounds. Rewriting the model's
+        # speaker history must not restore an old streak or enqueue a merged clip.
         self.repeated_turns.reset()
-        self._review_waits.clear()
         self._rebased_speaker_states.clear()
         if state is not None:
             self._text_tail = state.text_tail
             self.last_text_end = state.last_text_end
             self.inferred_commit_seconds = state.inferred_commit
-            self._review_locked = state.wait_locked
-            self._review_waits.extend(t for t in state.waits if t.end <= source.start_seconds)
             for number, text in state.repetition:
                 self.repeated_turns.observe(number, text)
         else:
             self._text_tail = ""
             self.last_text_end = self.inferred_commit_seconds = 0.
-            self._review_locked = False
             for t in source.history:
-                self._observe_adopted_turn(t, model_wait=False)
-        self._observe_adopted_turn(merged, model_wait=True)
+                self._observe_adopted_turn(t)
+        if source.repetition_interrupted:
+            self.repeated_turns.reset()
+        self._observe_adopted_turn(merged)
         for t in suffix:
+            # A leading change on the current turn may release an earlier speaker.
+            # Keep the break first observed on that boundary when replaying its suffix.
+            boundary = self.speaker_review_source
+            if t.number == self.turn_count and boundary is not None and boundary.repetition_interrupted:
+                self.repeated_turns.reset()
             self._rebased_speaker_states[round(t.start * SAMPLE_RATE)] = self._speaker_state()
-            self._observe_adopted_turn(t, model_wait=t.number in suffix_waits)
+            self._observe_adopted_turn(t)
         self.history = [*source.history, merged, *suffix]
         if not suffix:
             self._thank_you_wait_turn = None
@@ -275,7 +295,7 @@ class HTTPStreamSession(FourthStreamSession):
         generated, parsed, history = self._decode_turn(history, pcm, False)
         primary_wait = (parsed["action"] == "WAIT" and "output_guard" not in parsed
                         and "reply_normalization" not in parsed and "truncation" not in parsed)
-        if (primary_wait and self.wait_review_enabled and not self._review_locked
+        if (primary_wait and self.wait_review_enabled and not self._speaker_delay_active and not self._review_locked
                 and len(self._review_waits) == self.options.recovery_wait_turns - 1):
             generated, parsed = self._review_wait(generated, parsed, history, pcm, source_samples)
         state = self._speaker_state() if self.capture_speaker_review and parsed["action"] == "DIRECT" else None
@@ -294,6 +314,7 @@ class HTTPStreamSession(FourthStreamSession):
                                                                  state)
             else:
                 self.speaker_review_source = replace(self.speaker_review_source, prior_state=state)
+            self.speaker_review_source = self.speaker_review_source.observe_provisional(parsed["display_text"])
         else:
             # A cross-turn guard may have suppressed a marked WAIT-review candidate.
             self.speaker_review_source = None
@@ -340,6 +361,11 @@ class HTTPStreamSession(FourthStreamSession):
                 raise
             if isinstance(exc, (ValueError, KeyError, TypeError)):
                 info["status"] = "rejected"
+            elif isinstance(exc, (OSError, RuntimeError)) and not isinstance(exc, ContextBudgetError):
+                # No model decision was available. Start a fresh WAIT group on
+                # the next audio turn, without retrying any of this group's audio.
+                self._review_locked = False
+                info["recount_from_turn"] = number + 1
         else:
             guard = parsed.get("output_guard")
             if guard:
@@ -823,8 +849,10 @@ class Meeting:
 
     def step(self, trace, audio, *, final_chunk=False, speaker_attempt=None):
         session = self.session
+        span = self.pending_delivery[-1] if self.pending_delivery else None
+        speaker_pending = span is not None and span.due_turn is not None and span.release_reason is None
         if trace.archive is None:
-            return session.step(audio, final_chunk=final_chunk)
+            return session.step(audio, final_chunk=final_chunk, speaker_pending=speaker_pending)
         turn = session.turn_count + 1
         start_seconds = session.heard_seconds
         backend = session.backend
@@ -840,7 +868,7 @@ class Meeting:
         started = time.perf_counter()
         try:
             with capture_decode_timings(enabled=trace.detailed) as decodes:
-                result = session.step(audio, final_chunk=final_chunk)
+                result = session.step(audio, final_chunk=final_chunk, speaker_pending=speaker_pending)
         except Exception as exc:
             recovery = session.failed_wait_review
             fields = self.record_turn_audio(trace, turn, audio, model_wait=bool(recovery), recovery=recovery)
@@ -876,7 +904,9 @@ class Meeting:
         if journal.retry is not None:
             row["重试"] = dict(journal.retry, 动作=row["动作"])
         if session.wait_review_enabled:
-            model_wait = result["primary_model_wait"]
+            model_wait = result["primary_model_wait"] and not result.get("wait_excluded_by_speaker_delay")
+            if result.get("wait_excluded_by_speaker_delay"):
+                row["WAIT计数说明"] = "换人暂存中，本轮不计入连续WAIT复核"
         row.update(self.record_turn_audio(trace, turn, audio, model_wait=model_wait, recovery=result.get("recovery")))
         if "音频文件" in row:
             row["模型正文"] = result["display_text"]
@@ -893,10 +923,11 @@ class Meeting:
                 or span.end_sample != round(self.session.heard_seconds * SAMPLE_RATE)):
             return None, False
         attempt = span.decode(self.session, (audio,))
-        words, _ = attempt.select(span.before, (), self.session.repeat_early_stop_count)
+        words, _ = attempt.select(span.before, (), self.session.repeat_early_stop_count, pending_text=span.text)
         if words is None or not self.session.can_adopt_upcoming_speaker_review(
                 span.source, attempt.audio, span.start_turn, span.due_turn):
-            # A new boundary may be in the latest chunk. Decode that chunk to locate it.
+            # The merged answer cannot replace this speaker's words. Decode the
+            # current chunk against the original history, including any new boundary.
             return attempt, False
         self.session.predecoded_speaker_reply = attempt.reply
         return attempt, True
@@ -915,7 +946,11 @@ class Meeting:
         # change shares the chunk; anchors identify each side during review.
         shared_chunk = bool(opening.strip())
         if queue and (not changes or shared_chunk):
-            queue[-1].extend_audio(turn, pcm)
+            span = queue[-1]
+            if (attempt is None and span.source is not None and not span.release_reason
+                    and turn["action"] == "DIRECT"):
+                span.source = span.source.observe_provisional(turn["display_text"])
+            span.extend_audio(turn, pcm)
         elif queue and source is not None:
             queue[-1].end_before(source.start_seconds)
         leading_space = ""
@@ -941,12 +976,16 @@ class Meeting:
                     source = replace(adopted.source, audio=adopted.audio)
                 elif adopted is not None and source is not None:
                     source = self.session.rebase_speaker_source(source)
+                if adopted is not None and source is not None:
+                    source = source.observe_provisional(turn["display_text"])
             words = changes[index]
             options = self.session.options
             window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
+            item_limit = getattr(self.session.backend, "max_audio_seconds", None)
+            review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
             queue.append(SpeakerDelivery(trace.packet_number, number, leading_space + words,
                                          due_turn=number + self.speaker_delay_turns, source=source,
-                                         before=tuple(before), max_samples=round(window_seconds * SAMPLE_RATE)))
+                                         before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
             before.append(words)
             leading_space = ""
         if queue and queue[-1].due_turn is not None and number >= queue[-1].due_turn:
@@ -1044,10 +1083,10 @@ class Meeting:
             status = "partial"
         action = None
         if error is None:
-            if turns and not gaps and all(turn["action"] == "WAIT" for turn in turns):
-                action = "WAIT"
-            elif text:
+            if text:
                 action = "DIRECT"
+            elif turns and not gaps and all(turn["action"] == "WAIT" for turn in turns):
+                action = "WAIT"
         payload = dict(meeting_id=self.meeting_id, status=status, action=action, text=text, turns=turns, gaps=gaps,
                        heard_seconds=self.session.heard_seconds,
                        buffered_seconds=self.tail.size / SAMPLE_RATE if self.tail is not None else 0.0)
@@ -1061,10 +1100,10 @@ class Meeting:
 
 def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, repetition_turns=DEFAULT_REPETITION_TURNS,
                repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
-               idle_timeout_seconds=600, max_packet_seconds=8.0,
+               idle_timeout_seconds=None, max_packet_seconds=8.0,
                upload_timeout_seconds=10, debug_dir=None, debug_model=None, event_log_mode="readable",
                save_wait_audio=False, speaker_delay_enabled=True, speaker_delay_turns=2):
-    """backend_factory creates one thread-safe inference adapter, shared by all meeting workers."""
+    """Create one shared inference adapter. Legacy idle_timeout_seconds is accepted and ignored."""
     if type(repetition_turns) is not int or repetition_turns < 2:
         raise ValueError("repetition_turns must be an integer of at least 2")
     if type(speaker_delay_enabled) is not bool:
@@ -1076,8 +1115,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
     for name, value in (("max_meetings", max_meetings), ("max_in_flight", max_in_flight)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
-    for name, value in (("idle_timeout_seconds", idle_timeout_seconds),
-                        ("max_packet_seconds", max_packet_seconds), ("upload_timeout_seconds", upload_timeout_seconds)):
+    for name, value in (("max_packet_seconds", max_packet_seconds), ("upload_timeout_seconds", upload_timeout_seconds)):
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be positive and finite")
     sample_limit = int(max_packet_seconds * SAMPLE_RATE)
@@ -1111,28 +1149,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return [meeting for key, meeting in active.items()
                 if meeting.flushed and key not in reserved and meeting.job is None]
 
-    def expire():
-        cutoff = time.monotonic() - idle_timeout_seconds
-        for key, closed in list(terminal.items()):
-            if closed.closed_at < cutoff:
-                del terminal[key]
-        for key, meeting in list(active.items()):
-            if key not in reserved and meeting.job is None and meeting.touched < cutoff:
-                if meeting.flushed:
-                    release_flushed(meeting, "idle_timeout")
-                    continue
-                idle_seconds = round(time.monotonic() - meeting.touched, 3)
-                request_event("meeting_expired", meeting_id=key, last_request_id=meeting.last_request_id,
-                              idle_seconds=idle_seconds)
-                if meeting.archive is not None:
-                    meeting.archive.note("会议空闲过期", 空闲_s=idle_seconds, 前次请求号=meeting.last_request_id)
-                    meeting.archive.event(meeting.last_request_id, "meeting_expired", idle_seconds=idle_seconds)
-                retire(meeting, (410, {"meeting_id": key, "status": "expired"}))
-
-    async def cleanup_loop():
-        while True:
-            await asyncio.sleep(min(60., idle_timeout_seconds))
-            expire()
+    def prune_closed_results():
+        cutoff = time.monotonic() - CLOSED_RESULT_RETENTION_SECONDS
+        while terminal and next(iter(terminal.values())).closed_at < cutoff:
+            terminal.popitem(last=False)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1140,12 +1160,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         backend = await asyncio.to_thread(backend_factory)
         executor = ThreadPoolExecutor(max_workers=min(max_meetings, max_in_flight),
                                       thread_name_prefix="fourth-meeting")
-        cleaner = asyncio.create_task(cleanup_loop())
         try:
             yield
         finally:
-            cleaner.cancel()
-            await asyncio.gather(cleaner, return_exceptions=True)
             jobs = [meeting.job for meeting in active.values() if meeting.job is not None]
             if jobs:
                 await asyncio.gather(*jobs, return_exceptions=True)
@@ -1206,7 +1223,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                               and options.protocol in ("speaker", "explicit")),
                 "save_wait_audio": save_wait_audio and debug_dir is not None,
                 "event_log_mode": event_log_mode if debug_dir is not None else "off",
-                "idle_timeout_seconds": idle_timeout_seconds,
+                "idle_timeout_seconds": None,
                 "max_packet_seconds": max_packet_seconds, "upload_timeout_seconds": upload_timeout_seconds}
 
     def respond(outcome, request_id=None):
@@ -1230,6 +1247,13 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return JSONResponse({"meeting_id": key, "status": "processing", "action": None, "result_url": url},
                             status_code=202, headers={"Location": url, "Cache-Control": "no-store"})
 
+    def attach_archive(trace, archive, request):
+        trace.archive = archive
+        if trace.operation == "chunks":
+            trace.packet_number = next(archive.packet_numbers)
+        trace.debug("request_received", peer=trace.peer, content_type=request.headers.get("content-type"),
+                    content_length=request.headers.get("content-length"))
+
     def reserve(trace):
         key = trace.meeting_id
         if not getattr(backend, "ready", True):
@@ -1237,8 +1261,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         if key in terminal:
             closed = terminal[key]
             _, body = closed.outcome
-            trace.reject(410 if body["status"] == "expired" else 409,
-                         f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
+            trace.reject(409, f"Meeting has {body['status']}. Use a new meeting_id", body["status"],
                          last_request_id=closed.last_request_id, closed_ms_ago=round((time.monotonic() - closed.closed_at) * 1000, 1))
         meeting = active.get(key)
         if key in reserved:
@@ -1317,18 +1340,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             trace.final_request_id = trace.request_id
         if not key.strip() or len(key) > 256 or key in {".", ".."}:
             trace.reject(422, "Invalid meeting_id", "invalid_meeting_id")
-        expire()
+        prune_closed_results()
         if debug_dir is not None:
             # A conflict may arrive while the first upload is still creating its meeting.
             owner = reserved.get(key) or active.get(key) or terminal.get(key)
-            if owner is not None:
-                trace.archive = owner.archive
-            elif not ending:
-                trace.archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
-            if trace.archive is not None and not ending:
-                trace.packet_number = next(trace.archive.packet_numbers)
-            trace.debug("request_received", peer=trace.peer, content_type=request.headers.get("content-type"),
-                        content_length=request.headers.get("content-length"))
+            if owner is not None and owner.archive is not None:
+                attach_archive(trace, owner.archive, request)
         # A flush has no new audio. Wait until its tail commits before admitting
         # the next packet so a late model reply cannot overwrite newer history.
         while (blocker := reserved.get(key)) is not None and blocker.operation == "end":
@@ -1351,6 +1368,10 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         reserve(trace)
         job = None
         try:
+            if debug_dir is not None and not ending and trace.archive is None:
+                # Publish the first admitted packet's archive before awaiting any upload bytes.
+                archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
+                attach_archive(trace, archive, request)
             trace.log("request_started")
             if ending:
                 trace.note("会议结束请求" if final else "收尾请求", post_msg_end_msg=final)
@@ -1439,20 +1460,15 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                                    "description": "Standard base64 of normalized mono float32 LE samples"},
                           "tail_silence": {"type": "number", "minimum": 0,
                                   "description": "Caller-reported silence duration for this packet in seconds. "
-                                                 "When enabled, the last committed sentence period is removed below "
-                                                 "the lower threshold or changed to a comma below the upper threshold. "
-                                                 "The same thresholds apply in every language. "
-                                                 "Send only one silence field per packet."},
+                                                 "Recorded for diagnostics. Send only one silence field per packet."},
                           "silence_ms": {"type": "number", "minimum": 0,
-                                  "description": "Total silence in this audio packet (milliseconds). Optional. "
-                                                 "Uses the same thresholds as tail_silence."},
+                                  "description": "Alternative silence measurement in milliseconds for diagnostics."},
                           "trailing_silence_ms": {"type": "number", "minimum": 0,
                                   "description": "Legacy measurement field accepted in place of silence_ms."}}}},
                       **{media: {"schema": {"type": "string", "format": "binary"}}
                          for media in ("audio/pcm", "audio/wav", "application/octet-stream")}}}},
               responses={200: {"description": "Transcript to append now; may include a previous packet's deferred speaker text"},
                          409: {"description": "Outstanding audio request or explicitly ended meeting"},
-                         410: {"description": "Meeting expired after inactivity"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
         return await post(meeting_id, request, False)
@@ -1464,7 +1480,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
 
     @app.get("/v1/meetings/{meeting_id}/result", include_in_schema=False)
     async def result(meeting_id: str):
-        expire()
+        prune_closed_results()
         if meeting_id in terminal:
             return respond(terminal[meeting_id].outcome)
         meeting = active.get(meeting_id)

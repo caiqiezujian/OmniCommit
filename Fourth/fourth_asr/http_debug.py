@@ -206,6 +206,8 @@ def wait_review_fields(recovery, action, display_text):
               "状态": recovery["status"], "最终动作": action, "最终提交正文": display_text}
     if recovery.get("reason"):
         fields["原因"] = recovery["reason"]
+    if "recount_from_turn" in recovery:
+        fields["重新累计WAIT起始轮"] = recovery["recount_from_turn"]
     return fields
 
 
@@ -307,7 +309,7 @@ def response_fields(code, body):
 
 REJECTIONS = {
     "in_flight": "同一会议的上一请求仍在处理", "ended": "会议已结束",
-    "expired": "会议已空闲过期", "unknown_meeting": "找不到该会议", "invalid_meeting_id": "会议号无效",
+    "unknown_meeting": "找不到该会议", "invalid_meeting_id": "会议号无效",
     "meeting_capacity": "活跃会议数已达上限", "inference_capacity": "并发请求数已达上限",
     "upload_timeout": "接收音频包超时", "invalid_packet": "音频包无效", "request_setup_failed": "服务准备请求失败",
 }

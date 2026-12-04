@@ -67,6 +67,85 @@ DOUBLE = DIRECT + "我知道，我知道。"
 TRIPLE = DIRECT + "我知道，我知道，我知道。"
 
 
+def test_new_speaker_words_break_old_repeat_chain_even_when_review_returns_old_phrase():
+    marked = DIRECT + SPK_CHANGE + "是的。"
+    merged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, KNOWN, marked, WAIT, merged, KNOWN, KNOWN, WAIT], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
+        assert packet(client, 5) == "我知道。"
+        assert "repetition" not in last_turn(client)
+        assert packet(client, 6) == "我知道"
+        assert model.calls[-1] == ("", (1, 2, 3, 6), prompt(KNOWN, KNOWN, merged))
+        assert packet(client, 7) == "明天再说"
+        assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [5, 6, 7]
+        assert packet(client, 8) == ""
+    assert model.calls[-2:] == [(DIRECT, (7,), prompt()), ("", (7, 8), prompt(NOVEL))]
+
+
+@pytest.mark.parametrize("trigger", ["new_speaker", "pause", "end"])
+def test_early_speaker_release_does_not_restore_the_streak_broken_by_new_words(trigger):
+    opening = DIRECT + SPK_CHANGE + "我有个问题。"
+    next_speaker = DIRECT + SPK_CHANGE + "请说。"
+    merged = DIRECT + SPK_CHANGE + "我知道。"
+    replies = [KNOWN, KNOWN, opening, WAIT]
+    if trigger == "new_speaker":
+        replies.append(next_speaker)
+    model = RecordingBackend([*replies, merged, KNOWN, KNOWN], [NOVEL])
+    app = create_app(lambda: model, FourthStreamOptions(protocol="speaker"), speaker_delay_turns=3)
+    with TestClient(app) as client:
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
+        if trigger == "new_speaker":
+            assert packet(client, 5) == "我知道。"
+            assert client.post(MEETING + "/end").json() == {"src": "请说。"}
+        else:
+            response = client.post(MEETING + "/end", json={"post_msg_end_msg": trigger == "end"})
+            assert response.json() == {"src": "我知道。"}
+            if trigger == "pause":
+                assert packet(client, 5) == "我知道"
+                assert model.calls[-1] == ("", (1, 2, 3, 5), prompt(KNOWN, KNOWN, merged))
+                assert packet(client, 6) == "明天再说"
+                assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [4, 5, 6]
+
+
+@pytest.mark.parametrize("retry, src", [(KNOWN, ""), (NOVEL, "明天再说")])
+def test_same_words_at_speaker_change_still_trigger_third_round_retry(retry, src):
+    tagged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, KNOWN, tagged, WAIT], [retry])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 4)] == ["我知道", "我知道", src]
+        assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 2, 3]
+        assert packet(client, 4) == ""
+    committed = retry if src else WAIT
+    assert model.calls[-2:] == [(DIRECT, (3,), prompt()), ("", (3, 4), prompt(committed))]
+
+
+def test_speaker_review_counts_provisional_phrase_only_once():
+    tagged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, tagged, WAIT, tagged, KNOWN], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", "我知道。", "明天再说"]
+        assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 4, 5]
+    assert model.calls[-2] == ("", (1, 2, 5), prompt(KNOWN, tagged))
+
+
+@pytest.mark.parametrize("intervening, matches", [
+    (NOVEL, [4, 5, 6]),
+    (DIRECT + "。", [1, 4, 5]),
+])
+def test_only_new_words_in_a_delayed_span_interrupt_the_pre_switch_repeat_chain(intervening, matches):
+    tagged = DIRECT + SPK_CHANGE + "我知道。"
+    model = RecordingBackend([KNOWN, tagged, intervening, tagged, KNOWN, KNOWN], [NOVEL])
+    with client_for(model, protocol="speaker") as client:
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "", "", "我知道。"]
+        assert "repetition" not in last_turn(client)
+        if matches[-1] == 6:
+            assert packet(client, 5) == "我知道"
+            assert "repetition" not in last_turn(client)
+        assert packet(client, matches[-1]) == "明天再说"
+        assert [r["turn"] for r in last_turn(client)["repetition"]["matched_turns"]] == matches
+
+
 @pytest.mark.parametrize("protocol", ["explicit", "speaker"])
 @pytest.mark.parametrize("retry, committed, status", [
     (NOVEL, NOVEL, "accepted"),

@@ -1,5 +1,5 @@
 """HTTP delivery of one speaker's words, with an optional isolated audio review."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 import unicodedata
 from typing import Optional
@@ -7,6 +7,7 @@ from typing import Optional
 import numpy as np
 
 from .http_output_guard import repeated_tail
+from .http_repetition import phrase_key
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .runtime.audio_identity import snapshot_audio
 from .runtime.streaming import AudioTurn, GenerationTruncated, SAMPLE_RATE
@@ -18,8 +19,6 @@ class SpeakerGuardState:
     last_text_end: float
     inferred_commit: float
     repetition: tuple
-    waits: tuple
-    wait_locked: bool
 
 
 @dataclass(frozen=True, eq=False)
@@ -29,6 +28,17 @@ class SpeakerReviewSource:
     audio: np.ndarray
     start_seconds: float
     prior_state: Optional[SpeakerGuardState] = None
+    repetition_interrupted: bool = False
+
+    def observe_provisional(self, display_text):
+        """Remember a change of words even if a later merged decode revises them."""
+        if self.repetition_interrupted or not self.prior_state or not self.prior_state.repetition:
+            return self
+        phrase = phrase_key(display_text)
+        previous = self.prior_state.repetition[-1][1]
+        if phrase and phrase != phrase_key(previous):
+            return replace(self, repetition_interrupted=True)
+        return self
 
 
 def _anchor(text):
@@ -64,9 +74,11 @@ class MergedSpeakerReply:
     error: Optional[str]
     elapsed_ms: float
 
-    def select(self, before, after, repeat_limit):
+    def select(self, before, after, repeat_limit, *, pending_text):
         if self.error:
             return None, self.error
+        if self.reply == WAIT and any(ch.isalnum() for ch in pending_text):
+            return None, "换人合并为WAIT，保留已识别的逐轮正文"
         words, detail = _select_speaker(self.reply, before, after)
         if words and (words.strip() == "Thank you." or repeated_tail(words, repeat_limit, final=True)):
             return None, "复核正文触发输出保护"
@@ -135,6 +147,8 @@ class SpeakerDelivery:
         reply, error = None, None
         try:
             reply = session.review_speaker_audio(self.source.history, audio)
+            if session.speaker_review_repeats(self.source, reply):
+                error = "合并候选触发跨轮重复保护，保留逐轮正文"
         except GenerationTruncated as exc:
             reply, error = exc.candidate_text, "复核解码触顶"
         except Exception as exc:
@@ -155,7 +169,7 @@ class SpeakerDelivery:
         adopted = None
         elapsed = 0.
         if self.over_window:
-            detail = "合并音频超过配置窗口"
+            detail = "合并音频超过窗口或单段容量，沿用逐轮正文"
         elif not allow_review or self.gap or source is None:
             detail = "音频或前缀不完整"
         elif not self.more_audio:
@@ -168,7 +182,8 @@ class SpeakerDelivery:
                 if attempted is None or attempted.source is not source or len(attempted.audio) != size:
                     attempted = self.decode(session)
                 candidate, elapsed = attempted.reply, attempted.elapsed_ms
-                words, detail = attempted.select(self.before, after, session.repeat_early_stop_count)
+                words, detail = attempted.select(self.before, after, session.repeat_early_stop_count,
+                                                 pending_text=original)
                 if words is not None:
                     if session.adopt_speaker_review(source, attempted.audio, candidate, self.start_turn, self.end_turn):
                         self.text = words
