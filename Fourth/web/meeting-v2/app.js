@@ -112,7 +112,6 @@ function download(name, type, value) {
 $("saveText").onclick = () => {
   const text = transcript.map((item, i) => {
     if (typeof item === "string") return item;
-    if (item.label.hidden) return item.text;
     const newline = i && transcript[i - 1] !== "\n" ? "\n" : "";
     return newline + item.label.textContent + "　" + item.text;
   }).join("");
@@ -131,7 +130,7 @@ function showResult(result) {
     if (transcript.length) transcript.push("\n");
     transcript.push("[" + message + "]");
     currentParagraph = null;
-    if (speakers) speakers.previous = null;
+    if (speakers) speakers.breakParagraph();
     $("saveText").disabled = false;
   }
   // A release may occur on a WAIT or EOF. Raw DIRECT candidates can be held
@@ -150,7 +149,8 @@ function showResult(result) {
     for (const part of parts) {
       if (!part.text) continue;
       if (speakers) {
-        transcript.push(speakers.add(box, part));
+        const paragraph = speakers.add(box, part);
+        if (paragraph) transcript.push(paragraph);
         continue;
       }
       if (!currentParagraph || part.speaker_change) {
@@ -237,7 +237,7 @@ function showSpeakerUpdate(snapshot) {
     const notice = $("speakerNotice");
     notice.textContent = gap.reason === "model_unavailable"
       ? "MOSS 模型加载失败，正文仍在转录。可在服务的 /health 查看加载错误。"
-      : "部分音频未能生成说话人编号，对应正文保留为待定。";
+      : "部分音频缺少说话人识别结果，未能确认的发言段显示为待定。";
     notice.hidden = false;
   }
 }

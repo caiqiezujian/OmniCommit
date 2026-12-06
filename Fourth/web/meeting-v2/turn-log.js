@@ -51,6 +51,9 @@ function logHeading(row) {
     fields.push(audioLabel + '会话 ' + row.start_seconds.toFixed(3) + '–' + row.end_seconds.toFixed(3) + ' s');
   }
   if (row.event === 'end_of_audio') fields.push('音频结束');
+  if (row.speaker_merge) {
+    fields.push('换人合并解码 · 第 ' + row.speaker_merge.start_turn + '–' + row.speaker_merge.end_turn + ' 轮');
+  }
   if (row.recovery?.mode === 'inline') {
     const status = {accepted: '已提交', rejected: '未采纳', truncated: '达到输出上限', error: '解码异常'};
     fields.push(`单路恢复 · 第 ${row.recovery.start_turn}–${row.recovery.end_turn} 轮 · ${status[row.recovery.status] || row.recovery.status}`);
@@ -73,6 +76,17 @@ function logHeading(row) {
   if (row.evicted_this_turn) fields.push('本轮裁剪');
   if (Number.isFinite(row.generation_seconds)) fields.push('模型 ' + row.generation_seconds.toFixed(2) + ' s');
   return fields.join(' · ');
+}
+
+function logDelivery(row) {
+  if (row.src) return '上屏 · ' + row.src;
+  return '本轮未上屏';
+}
+
+function turnLogText(row) {
+  const raw = row.text ?? row.action ?? '';
+  if (typeof row.src !== 'string') return logHeading(row) + '  ' + raw;
+  return logHeading(row) + '  模型输出 · ' + raw + '  |  ' + logDelivery(row);
 }
 
 function turnAudioControls(review, sessionId, turn) {
@@ -108,7 +122,7 @@ function logEntry(row, review, sessionId) {
   heading.textContent = logHeading(row);
   const output = document.createElement('span');
   output.className = 'log-output';
-  if (row.type === 'result' && row.event === 'audio') {
+  if (row.type === 'result' && (row.event === 'audio' || typeof row.src === 'string')) {
     output.classList.add('log-commit');
     const label = document.createElement('span');
     label.className = 'log-output-label';
@@ -126,10 +140,10 @@ function logEntry(row, review, sessionId) {
         output.append(document.createTextNode(part.text));
       }
     }
-    if (hasDelivery && row.src !== (row.display_text || '')) {
+    if (hasDelivery) {
       const sent = document.createElement('span');
       sent.className = 'log-delivery';
-      sent.textContent = row.src ? '上屏 · ' + row.src : '本轮未上屏';
+      sent.textContent = row.src && row.src === row.display_text ? '本轮正文已上屏' : logDelivery(row);
       output.append(sent);
     }
   } else {
@@ -358,7 +372,7 @@ class MeetingTurnLog {
     if (this.loading) return;
     const rows = jsonl ? this.view.all : this.view.model;
     if (!rows.length) return;
-    const lines = rows.map(row => jsonl ? JSON.stringify(row) : logHeading(row) + '  ' + (row.text ?? row.action));
+    const lines = rows.map(row => jsonl ? JSON.stringify(row) : turnLogText(row));
     const session = this.sessions.get(this.selectedId);
     const date = session.startedAt.slice(0, 19).replace(/:/g, '-');
     const source = (session.sourceName || session.sourceKind).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_').slice(0, 64);

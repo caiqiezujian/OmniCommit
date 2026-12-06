@@ -89,25 +89,60 @@ function arrive(id, eventId, start, end, rows, kind = 'window') {
     segments:rows.map(([a,b,speaker_id]) => ({start_sample:a*16000, end_sample:b*16000, speaker_id}))}]};
   vm.runInContext('showSpeakerUpdate(snapshot)', ctx);
 }
-const labels = () => Array.from(vm.runInContext('transcript.map(p => p.label.hidden ? "" : p.label.textContent)', ctx));
+const labels = () => Array.from(vm.runInContext('transcript.filter(p => typeof p !== "string").map(p => p.label.textContent)', ctx));
 commit('', []);   // Held DIRECT must not leak its raw candidate.
 assert.deepEqual(labels(), []);
 commit('预算', [{text:'预算', start_seconds:0, end_seconds:1}]);
 commit('可以。', [{text:'可以。', start_seconds:1, end_seconds:2}]);
 commit('OK.', [{text:'OK.', start_seconds:2, end_seconds:3, speaker_change:true}], 'WAIT');
-assert.deepEqual(labels(), ['说话人待定','','说话人待定']);
+assert.deepEqual(labels(), ['说话人 1','说话人 2']);
 arrive('previous-meeting', 0, 0, 4, [[0,4,9]]);
-assert.deepEqual(labels(), ['说话人待定','','说话人待定']);
-arrive('meeting-new', 0, 0, 4, [[0,2,1],[2,4,2]]);
-assert.deepEqual(labels(), ['说话人 1','','说话人 2']);
+assert.deepEqual(labels(), ['说话人 1','说话人 2']);
+arrive('meeting-new', 0, 0, 4, [[0,2,7],[2,4,1]]);
+assert.deepEqual(labels(), ['说话人 1','说话人 2']);
 field('saveText').onclick();
 assert.equal(downloaded, '说话人 1　预算可以。\n说话人 2　OK.');
-commit('两人同轮', [{text:'两人同轮', start_seconds:1, end_seconds:3}]); // no majority vote
-commit('句中换人', [{text:'句中换人', start_seconds:2, end_seconds:3, ambiguous:true, speaker_change:true}]);
-commit('缺口', [{text:'缺口', start_seconds:4, end_seconds:7, speaker_change:true}]);
-arrive('meeting-new', 1, 4, 5, [], 'gap');
-arrive('meeting-new', 2, 5, 8, [[5,8,7]]);
-assert.deepEqual(labels().slice(-3), ['说话人待定','说话人待定','说话人待定']);
+commit('好。', [{text:'好。', start_seconds:3, end_seconds:4}]);
+commit('请继续。', [{text:'请继续。', start_seconds:4, end_seconds:5, ambiguous:true, speaker_change:true}]);
+commit('商品预算', [{text:'商品预算', start_seconds:5, end_seconds:7}]);
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定']);
+arrive('meeting-new', 1, 4, 5, [], 'gap');  // no effect on a paragraph's label
+arrive('meeting-new', 2, 5, 8, [[5,7,7],[7,8,1]]);
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1']);
+commit('确认了。', [{text:'确认了。', start_seconds:7, end_seconds:8}]); // tail contains the next voice
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1']);
+commit('三号', [{text:'三号', start_seconds:8, end_seconds:9, speaker_change:true}]);
+arrive('meeting-new', 3, 8, 9, [[8,9,6]]);
+commit('二号', [{text:'二号', start_seconds:9, end_seconds:10, speaker_change:true}]);
+arrive('meeting-new', 4, 9, 10, [[9,10,1]]);
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1','说话人 3','说话人 2']);
+field('saveText').onclick();
+assert.equal(downloaded, '说话人 1　预算可以。\n说话人 2　OK.好。\n说话人 1　请继续。商品预算确认了。\n说话人 3　三号\n说话人 2　二号');
+commit('还在说。', [{text:'还在说。', start_seconds:10, end_seconds:18}]);
+arrive('meeting-new', 5, 10, 18, [[10,18,null]]);
+assert.equal(labels().at(-1), '说话人 2');
+
+// An initial marker labels the first visible speaker. If MOSS misses the
+// first speaker entirely, its first enrolled voice may be the second person.
+vm.runInContext('speakers = new MeetingSpeakerTranscript("missed-first"); transcript = []', ctx);
+commit('  Wow,', [{text:'  ', start_seconds:0, end_seconds:1},
+                   {text:'Wow,', start_seconds:0, end_seconds:1, speaker_change:true}]);
+commit(' it is so crisp.', [{text:' it is so crisp.', start_seconds:1, end_seconds:2}]);
+commit('', []); // two provisional turns were held before the merged release
+commit('', []);
+commit('是啊，我刚试了。', [{text:'是啊，我刚试了。', start_seconds:2, end_seconds:5, speaker_change:true}]);
+commit('新品', [{text:'新品', start_seconds:5, end_seconds:6}]);
+commit('すごいですね。', [{text:'すごいですね。', start_seconds:6, end_seconds:7, speaker_change:true}]);
+commit('没错。', [{text:'没错。', start_seconds:7, end_seconds:8, speaker_change:true}]);
+arrive('missed-first', 0, 0, 8, [[0,2,null],[2,6,1],[6,7,2],[7,8,1]]);
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定','说话人 2']);
+arrive('missed-first', 0, 0, 8, [[0,8,1]]); // repeated snapshot
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定','说话人 2']);
+assert.deepEqual(words.children.slice(-4).map(p => p.textContent), [
+  '说话人 1  Wow, it is so crisp.', '说话人 2是啊，我刚试了。新品', '说话人待定すごいですね。', '说话人 2没错。',
+]);
+field('saveText').onclick();
+assert.ok(downloaded.startsWith('说话人 1　  Wow,'));
 
 // Out-of-band identity updates must never consume the pending audio reply.
 ctx.location = {protocol:'https:', host:'example.test'};

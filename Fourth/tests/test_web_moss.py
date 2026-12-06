@@ -6,10 +6,11 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fourth_asr.protocol import DIRECT, WAIT
+from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
 from fourth_asr.moss_runner import MossRunner
 from fourth_asr.runtime.streaming import ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
@@ -100,6 +101,26 @@ def test_live_moss_events_do_not_block_turns_and_eof_tail_can_be_read():
         assert snapshot["processed_samples"] == snapshot["received_samples"] == 9 * 16000
         assert snapshot["events"][-1]["start_sample"] == 8 * 16000
         assert client.get("/api/speakers/another-session").status_code == 404
+
+
+@pytest.mark.parametrize("with_journal", [False, True])
+def test_web_marks_only_the_merged_reply_and_delivers_one_speaker_change(with_journal, tmp_path):
+    merged = DIRECT + SPK_CHANGE + "是啊，我刚试了人像模式，"
+    backend = ReplayBackend([DIRECT + "Wow.", DIRECT + SPK_CHANGE + "是啊，", DIRECT + "我刚试了",
+                             merged, DIRECT + "氛围感很好。"])
+    app = create_app(lambda: backend, FourthStreamOptions(), debug_dir=tmp_path if with_journal else None)
+    with TestClient(app) as client, client.websocket_connect("/stream") as ws:
+        ws.send_json(dict(type="start", sample_rate=16000))
+        ws.receive_json()
+        rows = []
+        for _ in range(5):
+            ws.send_bytes(bytes(32000))
+            rows.append(ws.receive_json())
+    assert [row["src"] for row in rows] == ["Wow.", "", "", "是啊，我刚试了人像模式，", "氛围感很好。"]
+    assert [row["speaker_merge"] for row in rows if "speaker_merge" in row] == [
+        {"start_turn": 2, "end_turn": 4, "start_seconds": 1., "end_seconds": 4.}]
+    assert [part["speaker_change"] for row in rows for part in row["delivered_segments"]] == [False, True, False]
+    assert rows[3]["text"] == merged
 
 
 def test_web_uses_http_guards_and_retains_previous_history_on_repeated_tail():

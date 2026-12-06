@@ -80,3 +80,14 @@ test('one inline recovery row shows its source turns and result', () => {
   assert.match(details.textContent, /单路恢复 · 第 4–9 轮 · 已提交/);
   assert.match(details.textContent, /Nine\./);
 });
+
+test('the turn log distinguishes held candidates, a merged commit and a release on EOF', () => {
+  const opening = {type:'result', event:'audio', turn:6, action:'DIRECT',
+    text:'<|DIRECT|><|SPK_CHANGE|>是啊，', display_text:'是啊，', src:''};
+  const merged = {...opening, turn:8, text:'<|DIRECT|><|SPK_CHANGE|>是啊，我刚试了。',
+    display_text:'是啊，我刚试了。', src:'是啊，我刚试了。', speaker_merge:{start_turn:6, end_turn:8}};
+  const end = {...opening, event:'end_of_audio', action:'WAIT', text:'<|WAIT|>', display_text:'', src:'最后一句。'};
+  assert.match(context.turnLogText(opening), /<\|SPK_CHANGE\|>是啊，.*本轮未上屏$/);
+  assert.match(context.turnLogText(merged), /换人合并解码 · 第 6–8 轮.*上屏 · 是啊，我刚试了。$/);
+  assert.match(context.logEntry(end, null, 'meeting').textContent, /WAIT.*上屏 · 最后一句。/);
+});

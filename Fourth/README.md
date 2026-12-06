@@ -334,7 +334,9 @@ MOSS_CUDA_VISIBLE_DEVICES=1
 
 该 Python 环境需能导入官方 `moss_transcribe_diarize`、Transformers 和 PyTorch。官方以 Python 3.12 测试，项目依赖为 `transformers>=5.6.0,<6.0.0`。已有兼容环境可直接指向其解释器，Fourth 继续使用 Flex_web 中的 vLLM 0.11.1 与 Transformers 4.57.1。填写上述配置后从当前分支仓库根目录运行 `bash Fourth/start_server.sh`。权重留空时关闭编号。[官方 MOSS 安装说明](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize#quickstart) · [官方依赖](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize/blob/main/pyproject.toml)
 
-启用时，服务在后台加载 MOSS。每积累约 8 秒的新音频就提交一个编号窗口，会议结束时也处理尾段。网页先显示 Fourth 已经提交的文字，证据足够后再显示「说话人 1」「说话人 2」。很短的插话、重叠语音、窗口缺失或模型加载失败时，无法确认的发言保留为待定。会议编号属于当前场次；进程重启或新建会议后重新编号。跨窗口认回旧人的效果需要用本机真实录音核验。
+启用编号后，网页按 Fourth 最终交付的换人标记分段。首段显示「说话人 1」，第一次换人后的发言显示「说话人 2」。之后由 MOSS 的声音匹配判断是之前的哪位说话人，或是新出现的人。一段话只有一个编号。某一秒声音太短或 MOSS 尚未处理到时，正文继续接在同一段。身份待定的段落可以在后续声音提供证据时补上编号。每场会议独立编号。
+
+例如第 6 轮模型给出「换人＋是啊，」，第 7 轮给出「我刚试了」，第 8 轮合并识别出「换人＋是啊，我刚试了锐影红枫人像模式，」。等待轮数设为 2 时，网页将第 6、7 轮的候选暂存，第 8 轮把完整中文显示一次。这三轮对应同一次换人。逐轮 TXT 会同时列出模型输出和本轮上屏文字。MOSS 默认每积累约 8 秒处理一次，会议结束后还会处理最后一个短窗口。
 
 网页默认将会议日志写入 `Fourth/logs/web-debug/<会议号>/<时间_场次>/events.jsonl`，连接准备就绪时的 `meeting_id` 对应会议号。需要完整模型输入与计时时，设 `WEB_EVENT_LOG_MODE=detailed`。默认 `WEB_SAVE_WAIT_AUDIO=false`，服务器不会自动保存 WAV，浏览器仍可回听本轮。可用下列命令核对健康状态，证书路径和域名请替换为本机配置。
 

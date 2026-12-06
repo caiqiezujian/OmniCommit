@@ -25,6 +25,17 @@ class WebMeeting(Meeting):
             archive.note("网页会议开始", key, 模型=str(debug_model or type(backend).__name__),
                          轮长_s=options.chunk_seconds, 换人等待轮数=speaker_delay_turns if speaker_delay_enabled else 0)
 
+    def step(self, trace, audio, *, final_chunk=False, speaker_attempt=None):
+        result = super().step(trace, audio, final_chunk=final_chunk, speaker_attempt=speaker_attempt)
+        if speaker_attempt is not None:
+            # The displayed raw reply covers the entire reviewed clip, although
+            # the playable new audio for this turn is still just the last frame.
+            result["speaker_merge"] = dict(start_turn=self.pending_delivery[-1].start_turn,
+                                           end_turn=result["turn"],
+                                           start_seconds=speaker_attempt.source.start_seconds,
+                                           end_seconds=result["end_seconds"])
+        return result
+
     def web_step(self, audio=None, *, final_chunk=False, end_of_audio=False):
         trace = PacketRequest(self.meeting_id, "end" if end_of_audio else "chunks", None,
                               archive=self.archive, packet_number=self.session.turn_count + 1)
