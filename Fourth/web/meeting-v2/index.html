@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="omnicommit-ui" content="fourth-meeting-v2">
   <title>OmniCommit Fourth · 实时会议转录</title>
-  <link rel="stylesheet" href="/web/meeting-v2/style.css?v=turnaudio1">
+  <link rel="stylesheet" href="/web/meeting-v2/style.css?v=moss1">
   <script defer src="/web/meeting-v2/log-archive.js?v=speaker1"></script>
-  <script defer src="/web/meeting-v2/turn-log.js?v=turnaudio1"></script>
+  <script defer src="/web/meeting-v2/turn-log.js?v=moss1"></script>
   <script defer src="/web/meeting-v2/turn-audio.js?v=turnaudio1"></script>
-  <script type="module" src="/web/meeting-v2/app.js?v=turnaudio1"></script>
+  <script defer src="/web/meeting-v2/speaker-transcript.js?v=moss1"></script>
+  <script type="module" src="/web/meeting-v2/app.js?v=moss1"></script>
 </head>
 <body>
   <header><strong>OmniCommit Fourth</strong><span>多语种流式转录</span></header>
@@ -62,6 +63,7 @@
         </div>
         <p class="hint">连续提交的正文接在同一段，换人时另起一段。原始模型输出可在逐轮日志里查看。</p>
         <p id="gapNotice" class="error" role="status" hidden></p>
+        <p id="speakerNotice" class="hint" role="status" hidden></p>
         <div id="words" class="transcript" aria-label="已提交的转录正文" aria-live="polite"></div>
         <details id="logPanel" open>
           <summary id="logTitle">逐轮日志 · WAIT / DIRECT</summary>

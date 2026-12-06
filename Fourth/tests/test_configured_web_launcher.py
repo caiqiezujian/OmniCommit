@@ -61,6 +61,15 @@ def test_no_args_read_config_and_only_pass_silero_when_enabled(launch, gate):
     assert args[args.index("--https-host") + 1] == "10.185.1.71"
     assert "--recovery" in args and "--no-recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "5"
+    assert args[args.index("--recovery-mode") + 1] == "merged_audio"
+    assert args[args.index("--max-new-tokens") + 1] == "64"
+    assert args[args.index("--forced-max-new-tokens") + 1] == "64"
+    assert args[args.index("--repetition-turns") + 1] == "3"
+    assert args[args.index("--repeat-early-stop-count") + 1] == "10"
+    assert "--speaker-delay" in args and args[args.index("--speaker-delay-turns") + 1] == "2"
+    assert "--moss-model-dir" not in args
+    assert args[args.index("--debug-dir") + 1] == "logs/web-debug"
+    assert args[args.index("--event-log-mode") + 1] == "readable" and "--save-wait-audio" not in args
     if gate:
         assert args[args.index("--silero-vad-model") + 1] == model
         assert float(args[args.index("--silero-quiet-threshold") + 1]) == 0.10
@@ -93,3 +102,20 @@ def test_explicit_launch_bypasses_config_and_preserves_gpu(launch):
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == ["2", ["--model", "my model", "--host", "0.0.0.0",
                                             "--port", "8001"]]
+
+
+def test_moss_worker_gpu_and_interpreter_are_separate_from_fourth(launch):
+    recipe, run = launch
+    config = recipe / "web_config.sh"
+    data = config.read_bytes()
+    for key, value in ((b"MOSS_MODEL_DIR", b"/weights/current moss"), (b"MOSS_PYTHON", b"/venv moss/bin/python"),
+                       (b"MOSS_CUDA_VISIBLE_DEVICES", b"1")):
+        data = data.replace(key + b"=''", key + b"='" + value + b"'")
+    config.write_bytes(data.replace(b"MOSS_DEVICE=cpu", b"MOSS_DEVICE=cuda:0"))
+    proc = run()
+    assert proc.returncode == 0, proc.stderr
+    gpu, args = json.loads(proc.stdout)
+    assert gpu == "6"
+    for flag, value in (("--moss-model-dir", "/weights/current moss"), ("--moss-python", "/venv moss/bin/python"),
+                        ("--moss-device", "cuda:0"), ("--moss-cuda-visible-devices", "1")):
+        assert args[args.index(flag) + 1] == value

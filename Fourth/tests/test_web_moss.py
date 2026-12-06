@@ -1,0 +1,142 @@
+"""Exercise actual browser frames, asynchronous speaker events and final tail polling."""
+import sys
+import json
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fourth_asr.protocol import DIRECT, WAIT
+from fourth_asr.moss_runner import MossRunner
+from fourth_asr.runtime.streaming import ReplayBackend
+from fourth_asr.service_session import FourthStreamOptions
+from fourth_asr.service_web import create_app
+
+
+class SlowSpeaker:
+    def __init__(self):
+        self.release = threading.Event()
+        self.started = threading.Event()
+
+    def __call__(self, samples):
+        self.started.set()
+        if not self.release.wait(4):
+            raise TimeoutError("test MOSS worker was not released")
+        return [{"start": 0., "end": 8., "speaker": "S01"}]
+
+    def close(self):
+        self.release.set()
+
+
+def test_missing_checkpoint_is_reported_and_web_journals_only_actual_delivery(tmp_path):
+    options = FourthStreamOptions(protocol="explicit", enable_recovery=True, recovery_mode="merged_audio")
+    replies = [WAIT] * 5 + [DIRECT + "确认预算。", WAIT]
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path / "logs",
+                     moss_runner_factory=lambda: MossRunner(tmp_path / "missing"))
+    with TestClient(app) as client:
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            health = client.get("/health").json()
+            if health["moss_model"]["state"] == "failed":
+                break
+            time.sleep(.02)
+        assert health["ready"] and "directory does not exist" in health["moss_model"]["error"]
+        with client.websocket_connect("/stream") as ws:
+            ws.send_json(dict(type="start", sample_rate=16000))
+            meeting = ws.receive_json()["meeting_id"]
+            for expected in [""] * 4 + ["确认预算。"]:
+                ws.send_bytes(bytes(32000))
+                assert ws.receive_json()["src"] == expected
+            ws.send_json({"type": "end"})
+            result = ws.receive_json()
+            if result["type"] == "speaker_timeline":
+                result = ws.receive_json()
+            assert result["event"] == "end_of_audio"
+    path, = (tmp_path / "logs" / meeting).rglob("events.jsonl")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [r["src"] for r in rows if r["事件"] == "网页返回" and r["src"]] == ["确认预算。"]
+    assert not list(tmp_path.rglob("*.wav"))
+
+
+def test_live_moss_events_do_not_block_turns_and_eof_tail_can_be_read():
+    speaker = SlowSpeaker()
+    backend = ReplayBackend([DIRECT + "早上好。"] + [WAIT] * 9)
+    app = create_app(lambda: backend, FourthStreamOptions(), moss_runner_factory=lambda: speaker)
+    pcm = np.full(16000, 100, dtype="<i2").tobytes()
+    with TestClient(app) as client:
+        with client.websocket_connect("/stream") as ws:
+            ws.send_json(dict(type="start", sample_rate=16000))
+            ready = ws.receive_json()
+            key = ready["speaker_session_id"]
+            assert ready["speaker_timeline_enabled"] and key
+            for n in range(8):
+                ws.send_bytes(pcm)
+                row = ws.receive_json()
+                assert row["type"] == "result" and row["src"] == ("早上好。" if n == 0 else "")
+                assert "".join(p["text"] for p in row["delivered_segments"]) == row["src"]
+            assert speaker.started.wait(2)
+            path = "/api/speakers/" + key
+            assert client.get(path).json()["processed_samples"] == 0
+            speaker.release.set()
+            update = ws.receive_json()
+            assert update["type"] == "speaker_timeline" and update["session_id"] == key
+            assert update["events"][0]["segments"] == [
+                {"start_sample": 0, "end_sample": 128000, "speaker_id": 1}]
+            ws.send_bytes(pcm)
+            assert ws.receive_json()["type"] == "result"
+            ws.send_json({"type": "end"})
+            final = ws.receive_json()
+            if final["type"] == "speaker_timeline":
+                final = ws.receive_json()
+            assert final["event"] == "end_of_audio"
+        for _ in range(200):
+            snapshot = client.get(path).json()
+            if snapshot["status"] == "finished":
+                break
+            time.sleep(.01)
+        assert snapshot["processed_samples"] == snapshot["received_samples"] == 9 * 16000
+        assert snapshot["events"][-1]["start_sample"] == 8 * 16000
+        assert client.get("/api/speakers/another-session").status_code == 404
+
+
+def test_web_uses_http_guards_and_retains_previous_history_on_repeated_tail():
+    backend = ReplayBackend([DIRECT + "大家好。", DIRECT + "好的，" * 10, DIRECT + "Thank you.",
+                             DIRECT + "Thank you.", WAIT])
+    app = create_app(lambda: backend, FourthStreamOptions(protocol="explicit"))
+    with TestClient(app) as client, client.websocket_connect("/stream") as ws:
+        ws.send_json(dict(type="start", sample_rate=16000))
+        assert not ws.receive_json()["speaker_timeline_enabled"]
+        rows = []
+        for _ in range(4):
+            ws.send_bytes(bytes(32000))
+            rows.append(ws.receive_json())
+        assert [r["src"] for r in rows] == ["大家好。", "", "", "Thank you."]
+        assert rows[1]["output_guard"]["reason"] == "generation_loop"
+        assert rows[2]["output_guard"]["reason"] == "exact_thank_you"
+
+
+def test_recoverable_turn_error_leaves_websocket_open_at_the_next_second(monkeypatch):
+    from fourth_asr.web_meeting import WebMeeting
+
+    original = WebMeeting.process_turn
+    def fail_middle(meeting, pcm, trace, **options):
+        if meeting.session.turn_count == 1:
+            raise RuntimeError("test window failed")
+        return original(meeting, pcm, trace, **options)
+    monkeypatch.setattr(WebMeeting, "process_turn", fail_middle)
+    backend = ReplayBackend([DIRECT + "开始。", DIRECT + "继续。", WAIT])
+    with TestClient(create_app(lambda: backend, FourthStreamOptions())) as client:
+        with client.websocket_connect("/stream") as ws:
+            ws.send_json(dict(type="start", sample_rate=16000))
+            ws.receive_json()
+            for n, text in enumerate(("开始。", "", "继续。"), 1):
+                ws.send_bytes(bytes(32000))
+                row = ws.receive_json()
+                assert (row["turn"], row["src"], row["end_seconds"]) == (n, text, n)
+                if n == 2:
+                    assert row["truncation"]["reason"] == "turn_processing_error"
+            ws.send_json({"type": "end"})
+            assert ws.receive_json()["event"] == "end_of_audio"

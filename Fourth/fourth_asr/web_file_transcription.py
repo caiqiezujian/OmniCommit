@@ -7,7 +7,7 @@ import numpy as np
 import soundfile as sf
 
 from .runtime.media import MediaCursor, MediaStore
-from .service_session import FourthStreamSession
+from .web_meeting import WebMeeting
 
 
 def annotate_file_result(row, cursor, source_start, source_end):
@@ -34,18 +34,18 @@ def annotate_file_result(row, cursor, source_start, source_end):
 def decode_file_turn(session, cursor, raw, source_start, source_end, *, trace=None):
     """Decode a released file packet or EOF and retain exact source-frame times."""
     if raw is None:
-        result = session.step(end_of_audio=True)
+        result = session.web_step(end_of_audio=True)
     else:
         pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         if trace is not None:
             trace["peak_abs"] = max(trace.get("peak_abs", 0.), float(np.max(np.abs(pcm))))
-        result = session.step(pcm, final_chunk=cursor.finished)
+        result = session.web_step(pcm, final_chunk=cursor.finished)
     annotate_file_result(result, cursor, source_start, source_end)
     return result
 
 
 def iter_web_file_turns(path, backend, options, *, silence_detector=None, activity=None,
-                        ffmpeg="ffmpeg", trace=None):
+                        ffmpeg="ffmpeg", trace=None, engineering_options=None):
     """Yield the Web result for each audio packet and the final end-of-audio event.
 
     The caller supplies fresh per-file detector state. Releasing the full file
@@ -73,10 +73,10 @@ def iter_web_file_turns(path, backend, options, *, silence_detector=None, activi
         cursor = MediaCursor(store.claim(upload.media_id))
         if trace is not None:
             trace["stage"] = "start_session"
-        session = resources.enter_context(closing(FourthStreamSession(
-            backend, options, silence_detector=silence_detector, activity=activity)))
-
+        meeting = resources.enter_context(closing(WebMeeting(
+            backend, options, silence_detector=silence_detector, **(engineering_options or {}))))
         while True:
+            session = meeting.session
             source_start = cursor.position / upload.sample_rate
             end_of_audio = cursor.finished
             if trace is not None:
@@ -92,7 +92,7 @@ def iter_web_file_turns(path, backend, options, *, silence_detector=None, activi
             started = time.perf_counter()
             if trace is not None:
                 trace.update(stage="decode", source_end_seconds=cursor.position / upload.sample_rate)
-            result = decode_file_turn(session, cursor, raw, source_start, cursor.position / upload.sample_rate,
+            result = decode_file_turn(meeting, cursor, raw, source_start, cursor.position / upload.sample_rate,
                                       trace=trace)
             result.update(type="result", queue_wait_seconds=0., new_segments=[],
                           service_seconds=time.perf_counter() - started, file_complete=cursor.finished)

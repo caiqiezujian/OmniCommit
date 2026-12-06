@@ -10,6 +10,7 @@ import shutil
 import subprocess
 
 from .runtime.stream_cli import add_runtime_arguments, runtime_options
+from .live_settings import add_live_arguments, delivery_options, validate_live_arguments
 from .service_backend import build_backend, detect_model_protocol
 from .service_session import FourthStreamOptions
 from .service_web import add_web_arguments
@@ -22,6 +23,7 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
     parser = argparse.ArgumentParser(description="Start the Fourth streaming ASR Web service.")
     add_runtime_arguments(parser)
     add_web_arguments(parser)
+    add_live_arguments(parser)
     parser.add_argument("--silero-vad-model", type=Path, metavar="ONNX",
                         help="Gate sustained silence before decoding using a local streaming Silero ONNX on CPU")
     parser.add_argument("--silero-quiet-threshold", type=float, default=.10,
@@ -33,19 +35,15 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
                         help="Largest selectable window; vLLM reserves audio slots for at least 120 s by default")
     parser.add_argument("--protocol", choices=["auto", "speaker", "explicit", "plain"], default="auto",
                         help="Auto-detect the trained action format from the merged checkpoint")
-    parser.add_argument("--recovery", dest="enable_recovery", action=argparse.BooleanOptionalAction,
-                        default=FourthStreamOptions.enable_recovery,
-                        help="After consecutive WAITs, prefill DIRECT on the next audio turn's only decode")
-    parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
-                        help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
     # Accept older Web configurations that still specify speech-detector settings.
     parser.add_argument("--recovery-voiced-seconds", "--recovery-overlap-seconds", "--recovery-window-seconds",
                         type=float, dest="_legacy_recovery_seconds", help=argparse.SUPPRESS)
-    parser.set_defaults(backend="vllm", port=18891, number_format="normalized")
+    parser.set_defaults(backend="vllm", port=18891, number_format="normalized", max_new_tokens=64, max_batch_size=1)
     args = parser.parse_args(argv)
+    validate_live_arguments(parser, args)
     if path_base is not None:
         # start_server.sh runs from Fourth; a separate evaluation can run from any directory.
-        for name in ("model", "silero_vad_model", "replies"):
+        for name in ("model", "silero_vad_model", "replies", "moss_model_dir"):
             path = getattr(args, name)
             if path is not None and not path.is_absolute():
                 setattr(args, name, path_base / path)
@@ -119,6 +117,10 @@ class WebEvalSettings:
     @property
     def model_path(self):
         return self.args.model
+
+    @property
+    def engineering_options(self):
+        return delivery_options(self.args)
 
     def make_backend(self):
         # vLLM reads the visible devices while initializing its worker.

@@ -41,6 +41,7 @@ function gapMessage(row) {
 }
 
 function logHeading(row) {
+  if (row.type === 'speaker_timeline') return 'MOSS 说话人编号';
   if (row.type !== 'result') return row.type;
   const fields = ['第 ' + row.turn + ' 轮'];
   const audioLabel = row.event === 'audio' ? '本轮新增音频 · ' : '';
@@ -54,6 +55,13 @@ function logHeading(row) {
     const status = {accepted: '已提交', rejected: '未采纳', truncated: '达到输出上限', error: '解码异常'};
     fields.push(`单路恢复 · 第 ${row.recovery.start_turn}–${row.recovery.end_turn} 轮 · ${status[row.recovery.status] || row.recovery.status}`);
   }
+  if (row.recovery?.mode === 'wait_review') {
+    const verdict = {accepted:'采用正文', wait:'仍在等待', rejected:'保留原结果', error:'复核异常',
+      truncated:'达到输出上限', skipped_identical:'输入相同，跳过复核'};
+    fields.push('连续 WAIT 复核 · ' + (verdict[row.recovery.status] || row.recovery.status));
+  }
+  if (row.repetition) fields.push('跨轮重复处理');
+  if (row.output_guard) fields.push('本轮输出已拦截');
   const vad = row.silence_gate?.decision;
   if (vad === 'skip' || vad === 'end_quiet') fields.push('静音跳过解码');
   if (vad === 'tail') fields.push('停顿首轮，允许提交句尾');
@@ -104,7 +112,8 @@ function logEntry(row, review, sessionId) {
     output.classList.add('log-commit');
     const label = document.createElement('span');
     label.className = 'log-output-label';
-    label.textContent = '本轮提交文字 · ' + (row.action || '缺口');
+    const hasDelivery = typeof row.src === 'string';
+    label.textContent = (hasDelivery ? '模型本轮 · ' : '本轮提交文字 · ') + (row.action || '缺口');
     output.append(label);
     if (row.action === 'DIRECT') {
       for (const part of row.transcript_parts || [{text: row.display_text ?? row.text}]) {
@@ -116,6 +125,12 @@ function logEntry(row, review, sessionId) {
         }
         output.append(document.createTextNode(part.text));
       }
+    }
+    if (hasDelivery && row.src !== (row.display_text || '')) {
+      const sent = document.createElement('span');
+      sent.className = 'log-delivery';
+      sent.textContent = row.src ? '上屏 · ' + row.src : '本轮未上屏';
+      output.append(sent);
     }
   } else {
     output.textContent = row.text ?? row.error ?? row.op ?? row.action ?? '';

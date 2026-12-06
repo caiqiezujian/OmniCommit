@@ -167,6 +167,13 @@ class DebugArchive:
                        event=event, **fields)
             self._append("trace.jsonl", row, request_id)
 
+    def speaker_window(self, event):
+        spans = [{"起止_s": [s["start_sample"] / SAMPLE_RATE, s["end_sample"] / SAMPLE_RATE],
+                  "说话人": s["speaker_id"]} for s in event["segments"]]
+        self.note("MOSS说话人时间线", 区间_s=[event["start_sample"] / SAMPLE_RATE, event["end_sample"] / SAMPLE_RATE],
+                  发言段=spans, 类型=event["kind"], 原因=event.get("reason"), 编号场次=event["session_id"],
+                  事件序号=event["event_id"], 异常类型=event.get("error_type"))
+
 
 def window_change_fields(result):
     """Describe the committed change of window; a gap can remove the current turn as well."""

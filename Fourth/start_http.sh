@@ -10,6 +10,11 @@ if (( $# == 0 )); then
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
   source ./http_config.sh
   export CUDA_VISIBLE_DEVICES
+  if [[ -n ${MOSS_MODEL_DIR:-} ]]; then
+    HTTP_ARGS+=(--moss-model-dir "$MOSS_MODEL_DIR" --moss-device "${MOSS_DEVICE:-cpu}")
+    if [[ -n ${MOSS_PYTHON:-} ]]; then HTTP_ARGS+=(--moss-python "$MOSS_PYTHON"); fi
+    if [[ -n ${MOSS_CUDA_VISIBLE_DEVICES:-} ]]; then HTTP_ARGS+=(--moss-cuda-visible-devices "$MOSS_CUDA_VISIBLE_DEVICES"); fi
+  fi
   if [[ -v RECOVERY_MODE ]]; then
     HTTP_ARGS+=(--recovery-mode "$RECOVERY_MODE")
   fi

@@ -405,9 +405,9 @@ def test_web_retry_keeps_one_committed_transcript_after_gap_or_late_error(tmp_pa
         attempt = len(calls) + 1
         calls.append(attempt)
         def event(i, body, action, **extra):
-            return dict(turn=i, event="audio", end_seconds=i, action=action, display_text=body,
+            return dict(turn=i, event="audio", end_seconds=i, action=action, display_text=body, src=body,
                         text=DIRECT + body if action == "DIRECT" else WAIT,
-                        transcript_parts=[dict(text=body, speaker_change=False)] if body else [], **extra)
+                        delivered_segments=[dict(text=body, speaker_change=False)] if body else [], **extra)
         if attempt == 1:
             yield event(1, "Before", "DIRECT")
             yield event(2, "", None, truncation={"status": "gap", "source_start_seconds": 1, "source_end_seconds": 2})
@@ -419,7 +419,7 @@ def test_web_retry_keeps_one_committed_transcript_after_gap_or_late_error(tmp_pa
         yield event(3, "", "WAIT")
 
     monkeypatch.setattr(runner, "iter_web_file_turns", turns)
-    settings = SimpleNamespace(options=None, ffmpeg="ffmpeg", new_silence_detector=lambda: None)
+    settings = SimpleNamespace(options=None, ffmpeg="ffmpeg", engineering_options={}, new_silence_detector=lambda: None)
     decode = partial(runner.web_transcript, backend=object(), settings=settings)
     failures = runner.evaluate(tmp_path, FIELD, ["de"], lambda: nullcontext(decode), 1, {"mode": "web_file"})
     assert calls == [1, 2, 3]

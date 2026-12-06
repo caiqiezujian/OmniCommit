@@ -1,4 +1,4 @@
-"""One serialized model worker; bounded admission and per-session state."""
+"""Browser transport for the Fourth meeting engine and optional speaker timeline."""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 import json
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -17,12 +18,19 @@ from urllib.parse import urlparse
 import numpy as np
 
 from .runtime.media import MediaCursor, MediaStore
-from .service_session import FourthStreamSession
-from .web_file_transcription import decode_file_turn
+from .http_service import DEFAULT_REPEAT_EARLY_STOP_COUNT, DEFAULT_REPETITION_TURNS
+from .moss_shadow import MossShadow
+from .web_file_transcription import annotate_file_result
+from .web_meeting import WebMeeting
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
-               max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10):
+               max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10,
+               repetition_turns=DEFAULT_REPETITION_TURNS, repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
+               speaker_delay_enabled=True, speaker_delay_turns=2, moss_runner_factory=None,
+               debug_dir=None, debug_model=None, event_log_mode="readable", save_wait_audio=False):
     if auto_reference_factory is not None:
         raise ValueError("Fourth reports speaker changes without identity references")
     from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -33,14 +41,19 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     if max_window_seconds is not None and (not math.isfinite(max_window_seconds)
             or max_window_seconds < options.window_seconds):
         raise ValueError("max_window_seconds must cover the default window")
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omnicommit-model")
+    executor = ThreadPoolExecutor(max_workers=max_sessions, thread_name_prefix="omnicommit-model")
     active = set()
     backend = None
     vad_model = None
+    moss_shadow = None
+    moss_error = None
     recovery = options.protocol in ("explicit", "speaker") and options.enable_recovery
     protocol_settings = {"action_protocol": options.protocol, "gap_recovery": recovery,
                          "gap_asr": "omni" if recovery else "disabled",
                          "recovery_wait_turns": options.recovery_wait_turns,
+                         "recovery_mode": options.recovery_mode, "repetition_turns": repetition_turns,
+                         "repeat_early_stop_count": repeat_early_stop_count,
+                         "speaker_delay_enabled": speaker_delay_enabled, "speaker_delay_turns": speaker_delay_turns,
                          "silence_gate": "silero" if silero_vad_model is not None else "off"}
     if silero_vad_model is not None:
         protocol_settings["silero_quiet_threshold"] = silero_quiet_threshold
@@ -59,7 +72,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal backend, vad_model
+        nonlocal backend, vad_model, moss_shadow, moss_error
         async def expire_uploads():
             while True:
                 await asyncio.sleep(60)
@@ -71,6 +84,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 vad_model = await asyncio.get_running_loop().run_in_executor(
                     executor, partial(SileroVadModel, silero_vad_model, quiet_threshold=silero_quiet_threshold))
             backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
+            if moss_runner_factory is not None:
+                try:
+                    moss_shadow = MossShadow(moss_runner_factory(), max_sessions=max(4, max_sessions * 2))
+                except Exception as exc:
+                    moss_error = str(exc)
+                    logger.exception("Could not start optional Web speaker timeline")
             expiry_task = asyncio.create_task(expire_uploads())
             yield
         finally:
@@ -79,6 +98,10 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 await asyncio.gather(expiry_task, return_exceptions=True)
             # In-flight generation finishes before shutdown; no model racing.
             executor.shutdown(wait=True, cancel_futures=True)
+            if moss_shadow is not None:
+                await asyncio.to_thread(moss_shadow.close)
+            if hasattr(backend, "close"):
+                await asyncio.to_thread(backend.close)
             media_store.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -93,17 +116,28 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @app.get("/health")
     async def health():
-        return JSONResponse({"ready": backend is not None, "protocol": "fourth", "active_sessions": len(active),
+        return JSONResponse({"ready": backend is not None and getattr(backend, "ready", True),
+                "protocol": "fourth", "active_sessions": len(active),
                 "max_sessions": max_sessions, "chunk_seconds": options.chunk_seconds,
                 "context_policy": options.context_policy,
                 "backend": type(backend).__name__ if backend else None,
+                "scheduling_mode": getattr(backend, "scheduling_mode", "synchronous"),
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "native_prefix_caching": getattr(backend, "enable_prefix_caching", False),
                 "native_mm_processor_cache": getattr(backend, "mm_processor_cache_gb", 0) > 0,
                 "manual_kv_reuse": False, "file_input": bool(shutil.which("ffmpeg")),
                 "automatic_reference": "disabled",
+                "moss_speaker_timeline_enabled": moss_shadow is not None,
+                "moss_model": moss_shadow.model_status() if moss_shadow else
+                              ({"state": "failed", "error": moss_error} if moss_error else {"state": "disabled"}),
                 **window_settings(options), **protocol_settings}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/speakers/{session_id}")
+    async def speaker_timeline(session_id: str):
+        snapshot = moss_shadow.snapshot(session_id) if moss_shadow else None
+        return JSONResponse(snapshot if snapshot else {"detail": "Speaker timeline unavailable"},
+                            status_code=200 if snapshot else 404, headers={"Cache-Control": "no-store"})
 
     async def upload_media(request):
         origin = request.headers.get("origin")
@@ -143,14 +177,58 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             await websocket.close(code=1008, reason="Cross-origin connection denied")
             return
         await websocket.accept()
+        meeting = None
         session = None
-        receive_task = None
         cursor = None
         upload = None
         source_heard = None
         attempted_source_end = None
         task = None
         admitted = False
+        speaker_session = None
+        publisher = None
+        send_lock = asyncio.Lock()
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+
+        async def send(payload):
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        async def publish_timeline():
+            next_id = 0
+            try:
+                while True:
+                    await changed.wait()
+                    changed.clear()
+                    snapshot = moss_shadow.snapshot(speaker_session)
+                    if snapshot is None:
+                        return
+                    events = [e for e in snapshot["events"] if e["event_id"] >= next_id]
+                    if events:
+                        await send(dict(type="speaker_timeline", session_id=speaker_session,
+                                        sample_rate=snapshot["sample_rate"], events=events))
+                        next_id = snapshot["next_event"]
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                return
+
+        def finish_speaker_audio():
+            if speaker_session is not None:
+                try:
+                    moss_shadow.finish(speaker_session)
+                except Exception:
+                    logger.exception("Could not finalize optional Web speaker timeline")
+
+        def observe_audio(pcm):
+            nonlocal speaker_session
+            if speaker_session is None:
+                return
+            try:
+                moss_shadow.feed(speaker_session, pcm)
+            except Exception:
+                logger.exception("Stopping optional Web speaker timeline after an audio gap")
+                finish_speaker_audio()
+                speaker_session = None
 
         try:
             init = await asyncio.wait_for(websocket.receive_json(), timeout=10)
@@ -181,11 +259,27 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 cursor = MediaCursor(upload, start_seconds=init.get("file_start_seconds", 0),
                                      end_seconds=init.get("file_end_seconds"))
                 source_heard = cursor.start_seconds
-            session = FourthStreamSession(backend, selected,
-                                          silence_detector=vad_model.new_stream() if vad_model else None)
-            active.add(session)
+            meeting = WebMeeting(backend, selected, repetition_turns=repetition_turns,
+                                 debug_dir=debug_dir, debug_model=debug_model, event_log_mode=event_log_mode,
+                                 save_wait_audio=save_wait_audio,
+                                 repeat_early_stop_count=repeat_early_stop_count,
+                                 speaker_delay_enabled=speaker_delay_enabled, speaker_delay_turns=speaker_delay_turns,
+                                 silence_detector=vad_model.new_stream() if vad_model else None)
+            session = meeting.session
+            active.add(meeting.meeting_id)
             admitted = True
-            await websocket.send_json({"type": "ready", "protocol": "fourth",
+            if moss_shadow is not None:
+                try:
+                    archive = meeting.archive
+                    def speaker_event(event):
+                        loop.call_soon_threadsafe(changed.set)
+                        if archive is not None:
+                            archive.speaker_window(event)
+                    speaker_session = moss_shadow.start_session(speaker_event)
+                except Exception:
+                    logger.exception("Could not start optional speaker numbering for this Web session")
+            await send({"type": "ready", "protocol": "fourth", "meeting_id": meeting.meeting_id,
+                "speaker_timeline_enabled": speaker_session is not None, "speaker_session_id": speaker_session,
                 "chunk_seconds": options.chunk_seconds,
                 **({"file_start_seconds": cursor.start_seconds, "file_end_seconds": cursor.end_seconds}
                    if cursor is not None else {}),
@@ -196,14 +290,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 "automatic_reference": "disabled",
                 "auto_reference": "disabled",
                 **settings, **protocol_settings})
+            if speaker_session is not None:
+                publisher = asyncio.create_task(publish_timeline())
             while True:
-                # A user may pause file playback for longer than two minutes.
-                # Live capture keeps an inactivity limit; files wait for an
-                # explicit resume/end or a transport disconnect.
-                receive = websocket.receive()
-                receive_task = asyncio.ensure_future(receive if cursor is not None else asyncio.wait_for(receive, 120))
-                packet = await receive_task
-                receive_task = None
+                # A paused meeting keeps its speaker IDs and model history until
+                # the user ends it or the transport disconnects.
+                packet = await websocket.receive()
                 if packet.get("type") == "websocket.disconnect":
                     break
                 raw = None  # Set only when file_next actually releases new samples.
@@ -214,7 +306,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                     if not binary or len(binary) % 2 or len(binary) > round(options.chunk_seconds * 16000) * 2:
                         raise ValueError("Invalid PCM16 chunk byte length")
                     pcm = np.frombuffer(binary, dtype="<i2").astype(np.float32) / 32768.0
-                    call = lambda: session.step(pcm)
+                    observe_audio(pcm)
+                    call = lambda: meeting.web_step(pcm)
                 else:
                     event = json.loads(packet.get("text", ""))
                     if "chunk_ms" in event:
@@ -227,12 +320,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         if cursor is not None and not cursor.finished:
                             raise ValueError("Drain the played file audio before ending")
                         if cursor is not None and session.turn_count == 0:
-                            await websocket.send_json({"type": "file_end_empty", "heard_seconds": 0,
-                                                       "source_heard_seconds": source_heard})
+                            await send({"type": "file_end_empty", "heard_seconds": 0,
+                                        "source_heard_seconds": source_heard})
                             break
                         attempted_source_end = source_heard
-                        if cursor is None:
-                            call = lambda: session.step(end_of_audio=True)
+                        call = lambda: meeting.web_step(end_of_audio=True)
+                        finish_speaker_audio()
                     elif event.get("type") == "file_next":
                         if cursor is None:
                             raise ValueError("file_next requires an uploaded file session")
@@ -244,9 +337,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         raw = await asyncio.shield(task)
                         task = None
                         if raw is None:
-                            await websocket.send_json({"type": "file_done" if cursor.finished else "file_wait"})
+                            await send({"type": "file_done" if cursor.finished else "file_wait"})
                             continue
                         attempted_source_end = cursor.position / upload.sample_rate
+                        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                        observe_audio(pcm)
+                        call = lambda: meeting.web_step(pcm, final_chunk=cursor.finished)
                     elif event.get("type") == "control":
                         try:
                             op = event.get("op")
@@ -255,14 +351,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                             session.verify_commit(event["through_seconds"], verified=event.get("verified", False))
                             snapshot = {"segments": [], "speakers": [], "aliases": {}, "reference_evidence": {}}
                         except Exception as exc:
-                            await websocket.send_json({"type": "control_error", "error": str(exc)})
+                            await send({"type": "control_error", "error": str(exc)})
                         else:
-                            await websocket.send_json({"type": "control_ack", "op": event["op"], "snapshot": snapshot})
+                            await send({"type": "control_ack", "op": event["op"], "snapshot": snapshot})
                         continue
                     else:
                         raise ValueError("Unknown message type")
-                if cursor is not None:
-                    call = lambda: decode_file_turn(session, cursor, raw, source_heard, attempted_source_end)
                 submitted = time.perf_counter()
                 def run():
                     begin = time.perf_counter()
@@ -273,7 +367,9 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 # Cancellation must not free a session while its worker runs.
                 result = await asyncio.shield(task)
                 task = None
+                session = meeting.session
                 if cursor is not None:
+                    annotate_file_result(result, cursor, source_heard, attempted_source_end)
                     source_heard = attempted_source_end
                     attempted_source_end = None
                 result["new_segments"] = []
@@ -283,7 +379,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                     if include_turn_audio and raw is not None:
                         # MediaCursor's exact 16 kHz PCM16, before the model pads a short final turn.
                         result["audio_pcm16_b64"] = base64.b64encode(raw).decode("ascii")
-                await websocket.send_json(dict(result, type="result"))
+                await send(dict(result, type="result"))
                 if result["event"] == "end_of_audio":
                     break
         except WebSocketDisconnect:
@@ -297,24 +393,25 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                     failure["source_heard_seconds"] = source_heard
                     if attempted_source_end is not None:
                         failure.update(source_start_seconds=source_heard, source_end_seconds=attempted_source_end)
-                await websocket.send_json(failure)
+                await send(failure)
             except Exception:
                 pass
         finally:
-            if receive_task is not None:
-                receive_task.cancel()
-                await asyncio.gather(receive_task, return_exceptions=True)
+            if publisher is not None:
+                publisher.cancel()
+                await asyncio.gather(publisher, return_exceptions=True)
+            finish_speaker_audio()
             if task is not None:
                 try:
                     await asyncio.shield(task)
                 except Exception:
                     pass
-            if session:
-                session.close()
+            if meeting:
+                meeting.close()
             if upload is not None:
                 media_store.discard(upload.media_id)
             if admitted:
-                active.discard(session)
+                active.discard(meeting.meeting_id)
             try:
                 await websocket.close()
             except Exception:

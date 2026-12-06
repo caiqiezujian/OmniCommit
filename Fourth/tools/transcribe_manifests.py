@@ -416,6 +416,7 @@ def web_transcript(path, *, backend, settings, trace):
     trace.update(gated_turns=0, primary_text_turns=0, recovery_attempts=0, recovery_accepted=0,
                  gap_turns=0, gaps=[])
     with closing(iter_web_file_turns(path, backend, settings.options, ffmpeg=settings.ffmpeg, trace=trace,
+                                     engineering_options=settings.engineering_options,
                                      silence_detector=settings.new_silence_detector())) as turns:
         while True:
             try:
@@ -445,7 +446,7 @@ def web_transcript(path, *, backend, settings, trace):
             trace["recovery_attempts"] += int(bool(recovery))
             trace["recovery_accepted"] += int(recovery.get("status") == "accepted")
             trace["primary_text_turns"] += int(event["action"] == "DIRECT" and recovery.get("status") != "accepted")
-            trace["emitted_chars"] += len(event["display_text"])
+            trace["emitted_chars"] += len(event["src"])
             trace["last_replies"].append(dict(turn=event["turn"], event=event["event"], end_seconds=event["end_seconds"],
                                               action=event["action"], primary=primary[:200] if primary else None,
                                               silence_gate=gate, recovery=recovery.get("status")))
@@ -456,12 +457,11 @@ def web_transcript(path, *, backend, settings, trace):
                 trace["gaps"].append(dict(turn=event["turn"], start_seconds=gap["source_start_seconds"],
                                           end_seconds=gap["source_end_seconds"]))
                 paragraph_break = True
-            if event["action"] == "DIRECT":
-                for part in event["transcript_parts"]:
-                    if pieces and (paragraph_break or part["speaker_change"]):
-                        pieces.append("\n")
-                    pieces.append(part["text"])
-                    paragraph_break = False
+            for part in event["delivered_segments"]:
+                if pieces and (paragraph_break or part["speaker_change"]):
+                    pieces.append("\n")
+                pieces.append(part["text"])
+                paragraph_break = False
     return "".join(pieces)
 
 

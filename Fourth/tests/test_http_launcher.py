@@ -153,6 +153,7 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert args[args.index("--model") + 1].endswith("sft-checkpoint-2721")
     assert args[args.index("--port") + 1] == "18892"
     assert args[args.index("--chunk-ms") + 1] == "1000"
+    assert "--moss-model-dir" not in args
     assert "--recovery" in args and "--no-recovery" not in args
     assert args[args.index("--recovery-wait-turns") + 1] == "5"
     assert args[args.index("--recovery-mode") + 1] == "merged_audio"
@@ -194,6 +195,22 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     assert args[args.index("--max-new-tokens") + 1] == "100"
     assert args[args.index("--forced-max-new-tokens") + 1] == "40"
     assert args[args.index("--repeat-early-stop-count") + 1] == "0"
+
+
+def test_moss_config_passes_separate_worker_environment(shell_launcher):
+    fourth, recipe, run = shell_launcher
+    config = (fourth / "http_config.sh").read_bytes()
+    config = config.replace(b"MOSS_MODEL_DIR=''", b"MOSS_MODEL_DIR='/models/MOSS test'")
+    config = config.replace(b"MOSS_PYTHON=''", b"MOSS_PYTHON='/envs/moss/bin/python'")
+    config = config.replace(b"MOSS_DEVICE=cpu", b"MOSS_DEVICE=cuda:0")
+    config = config.replace(b"MOSS_CUDA_VISIBLE_DEVICES=''", b"MOSS_CUDA_VISIBLE_DEVICES=1")
+    (recipe / "http_config.sh").write_bytes(config)
+    _, gpu, args = json.loads(run("--foreground"))
+    assert gpu == "6"
+    assert args[args.index("--moss-model-dir") + 1] == "/models/MOSS test"
+    assert args[args.index("--moss-python") + 1] == "/envs/moss/bin/python"
+    assert args[args.index("--moss-device") + 1] == "cuda:0"
+    assert args[args.index("--moss-cuda-visible-devices") + 1] == "1"
 
 
 def test_editing_http_config_preserves_arguments_containing_spaces(shell_launcher):

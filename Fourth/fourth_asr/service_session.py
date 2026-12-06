@@ -67,6 +67,9 @@ class FourthStreamSession(StreamSession):
         return {"action": "DIRECT" if text else "WAIT", "segments": [],
                 "text": reply, "display_text": text.replace(SPK_CHANGE, ""), "transcript_parts": parts}
 
+    def _quiet_decision(self):
+        return "tail" if self.allow_silence_tail else "skip"
+
     def _decode_audio_turn(self, history, pcm, source_samples, final_chunk):
         if self.silence_detector is None:
             return self._decode_live_audio(history, pcm, source_samples)
@@ -81,7 +84,7 @@ class FourthStreamSession(StreamSession):
         else:
             decision = observation.kind
             if decision == "quiet":
-                decision = "tail" if self.allow_silence_tail else "skip"
+                decision = self._quiet_decision()
             gate = {"decision": decision, "peak_probability": observation.peak_probability}
         gate["seconds"] = time.perf_counter() - started
         if gate["decision"] == "skip":

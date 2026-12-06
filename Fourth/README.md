@@ -317,9 +317,32 @@ RECOVERY_ENABLED=true
 RECOVERY_WAIT_TURNS=5
 ~~~
 
-模型连续 5 轮返回 `WAIT` 后，下一音频轮直接预填 `DIRECT`，将待提交音频和本轮音频一起解码一次。计数只看模型动作，静音时模型实际返回的 `WAIT` 也计入。将轮数改为其他正整数可调整门槛，改为 `RECOVERY_ENABLED=false` 可关闭恢复，编辑后重启网页服务。显式启动命令使用对应的 `--recovery`、`--no-recovery` 和 `--recovery-wait-turns` 参数。
+例如第 4～8 轮都返回 `WAIT`，第 8 轮就复核这 5 轮音频，由模型自由选择 `DIRECT` 或 `WAIT`。默认 `RECOVERY_MODE=merged_audio`，采用复核正文后，下一轮从合并音频和最终回复继续解码。若复核明确给出 `WAIT`，等下次正常出字后再启用复核。换人暂存期间暂停累计自然 WAIT。
 
-例如第 4～8 轮都在等待，第 9 轮补出正文。逐轮日志中第 4～8 轮仍各自显示 `WAIT`，正文只出现在第 9 轮。恢复成功后，第 10 轮沿用第 9 轮实际使用的音频和文字排列，包括第 4～9 轮音频以及第 9 轮正文。展开第 9 轮原始记录可查看 `recovery.status`，成功时为 `accepted`。网页 `/health` 中的 `gap_recovery` 报告是否启用恢复，`silence_gate` 单独报告解码前的静音过滤状态，取值为 `off` 或 `silero`。
+网页与 HTTP 共用正式会议的提交规则。配置默认在新人开口后暂存两轮，到期合并解码；连续三轮提交相同内容时复核；单轮短语连续重复十次时提前停止；普通和强制解码上限均为 64 token。逐轮诊断可以显示候选正文，转录面板只采用最终交付。 `WEB_MAX_SESSIONS=1` 可改为 2 或更大；`WEB_BATCH_SIZE` 控制 vLLM 同时处理的序列数。[WEB 配置](web_config.sh) · [工程场景手册](HTTP_ENGINEERING_SCENARIOS.md)
+
+#### 用已有 MOSS 模型显示会议内说话人编号
+
+在网页自己的 `Fourth/web_config.sh` 中填写 MOSS 的本地权重和解释器。下面以 Fourth 在 GPU 6、MOSS 使用容器中另一张卡 1 为例。MOSS 子进程只看见卡 1，因此进程内的设备写作 `cuda:0`。路径替换为部署机器上的实际值。
+
+~~~bash
+MOSS_MODEL_DIR='/data/models/MOSS-Transcribe-Diarize'
+MOSS_PYTHON='/data/venvs/moss/bin/python'
+MOSS_DEVICE=cuda:0
+MOSS_CUDA_VISIBLE_DEVICES=1
+~~~
+
+该 Python 环境需能导入官方 `moss_transcribe_diarize`、Transformers 和 PyTorch。官方以 Python 3.12 测试，项目依赖为 `transformers>=5.6.0,<6.0.0`。已有兼容环境可直接指向其解释器，Fourth 继续使用 Flex_web 中的 vLLM 0.11.1 与 Transformers 4.57.1。填写上述配置后从当前分支仓库根目录运行 `bash Fourth/start_server.sh`。权重留空时关闭编号。[官方 MOSS 安装说明](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize#quickstart) · [官方依赖](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize/blob/main/pyproject.toml)
+
+启用时，服务在后台加载 MOSS。每积累约 8 秒的新音频就提交一个编号窗口，会议结束时也处理尾段。网页先显示 Fourth 已经提交的文字，证据足够后再显示「说话人 1」「说话人 2」。很短的插话、重叠语音、窗口缺失或模型加载失败时，无法确认的发言保留为待定。会议编号属于当前场次；进程重启或新建会议后重新编号。跨窗口认回旧人的效果需要用本机真实录音核验。
+
+网页默认将会议日志写入 `Fourth/logs/web-debug/<会议号>/<时间_场次>/events.jsonl`，连接准备就绪时的 `meeting_id` 对应会议号。需要完整模型输入与计时时，设 `WEB_EVENT_LOG_MODE=detailed`。默认 `WEB_SAVE_WAIT_AUDIO=false`，服务器不会自动保存 WAV，浏览器仍可回听本轮。可用下列命令核对健康状态，证书路径和域名请替换为本机配置。
+
+~~~bash
+curl --cacert /data06/yb/Code/OmniCommit/certs/root-ca.crt https://10.185.1.71:18895/health
+~~~
+
+`moss_model.state` 可取 `disabled`、`loading`、`ready`、`failed`。`ready` 表示本地权重已加载，并已在所选设备用一秒合成音频成功生成一个 token。响应同时列出子进程的 Python、Transformers、PyTorch 版本和设备。失败时查看 `moss_model.error` 和服务进程日志，例如模型目录不可读、MOSS 环境缺包或指定 CUDA 卡不可用。Fourth 的字幕可以继续交付。
 
 #### 逐轮回听和下载
 
@@ -358,7 +381,7 @@ python3 ASR-GSPO/repair_tokenizer.py "$MODEL" --apply
 
 网页中选择「电脑声音」并点击「开始转录」，在浏览器弹窗选中正在播放的标签页或系统支持的屏幕来源，勾选共享音频。声音来自访问网页的电脑，通过同一端口的 WSS 发送。网页也支持麦克风、音视频文件、文件起止时间和会议上下文窗口设置。[Chrome 共享音频说明](https://developer.chrome.com/docs/web-platform/screen-sharing-controls#the_systemaudio_option)
 
-新协议在健康检查中显示 `action_protocol=speaker`。网页按换人标记分段显示，同一人后续提交继续接在已有正文后。标记表示发言人变化，无法判断这一位是否曾经发过言。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
+健康检查中的 `action_protocol=speaker` 表示 Fourth 使用换人标记划分发言。会内编号另由已启用的 MOSS 提供。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
 
 提供给其他程序的 HTTP 接口仍返回 `{"src":"本包新增正文"}`。服务命令、日志和调用方式见 [HTTP API](HTTP_API.md)。
 

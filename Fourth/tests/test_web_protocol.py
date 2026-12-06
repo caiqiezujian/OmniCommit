@@ -1,5 +1,6 @@
 """Verify server startup negotiation and the exact wire transcript on recovery."""
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import runpy
 import sys
@@ -35,12 +36,11 @@ def test_cli_selects_checkpoint_protocol_before_model_load(tmp_path, monkeypatch
         main(["--model", str(tmp_path), "--protocol", other])
 
 
-def test_websocket_five_waits_trigger_one_forced_output_on_next_audio():
+def test_websocket_reviews_the_fifth_wait_and_releases_its_words_on_that_turn():
     from fastapi.testclient import TestClient
 
     packet = bytes(12800 * 2)
-    # One backend reply per packet, including the forced DIRECT, plus text-only EOS.
-    backend = ReplayBackend([DIRECT + "你好。"] + [WAIT] * 5 + [DIRECT + " Guten Morgen.", WAIT])
+    backend = ReplayBackend([DIRECT + "你好。"] + [WAIT] * 5 + [DIRECT + " Guten Morgen.", WAIT, WAIT])
     app = create_app(lambda: backend, FourthStreamOptions(protocol="explicit", chunk_seconds=.8, enable_recovery=True))
     with TestClient(app) as client:
         health = client.get("/health").json()
@@ -52,11 +52,13 @@ def test_websocket_five_waits_trigger_one_forced_output_on_next_audio():
             for _ in range(7):
                 ws.send_bytes(packet)
                 events.append(ws.receive_json())
-            assert all("recovery" not in e for e in events[:-1])
-            recovered = events[-1]
+            assert all("recovery" not in e for e in events[:5])
+            recovered = events[5]
             assert "primary_text" not in recovered and recovered["text"] == DIRECT + " Guten Morgen."
             assert recovered["recovery"]["status"] == "accepted"
-            assert "".join(e["display_text"] for e in events) == "你好。 Guten Morgen."
+            assert recovered["recovery"]["start_turn"] == 2 and recovered["recovery"]["end_turn"] == 6
+            assert events[-1]["src"] == ""
+            assert "".join(e["src"] for e in events) == "你好。 Guten Morgen."
             ws.send_json({"type": "end"})
             final = ws.receive_json()
             assert final["text"] == WAIT and final["display_text"] == "" and "recovery" not in final
@@ -84,11 +86,18 @@ def test_websocket_speaker_crossings_across_wait_and_within_one_reply():
 def test_vllm_reserves_slots_for_page_choices(monkeypatch):
     main = runpy.run_path(str(FOURTH / "tools/serve_web.py"))["main"]
     monkeypatch.setitem(main.__globals__, "detect_model_protocol", lambda model: "plain")
-    monkeypatch.setattr("fourth_asr.runtime.vllm_backend.VLLMBackend", lambda model, **kw: kw)
+    monkeypatch.setattr("fourth_asr.runtime.vllm_backend.VLLMBackend", lambda model, **kw: SimpleNamespace(
+        max_audio_turns=kw["max_audio_turns"], llm=SimpleNamespace(shutdown=lambda: None)))
     calls = []
     def serve(parser, args, backend_factory, options, app_factory):
-        calls.append((options.window_seconds, options.discard_seconds, args.max_window_seconds,
-                      backend_factory()["max_audio_turns"]))
+        backend = backend_factory()
+        try:
+            assert backend.scheduling_mode == "async_llm"
+            assert backend.repeat_early_stop_count == 10
+            calls.append((options.window_seconds, options.discard_seconds, args.max_window_seconds,
+                          backend.max_audio_turns))
+        finally:
+            backend.close()
     monkeypatch.setitem(main.__globals__, "serve_web", serve)
     main(["--model", "checkpoint"])
     main(["--model", "checkpoint", "--window-seconds", "75", "--discard-seconds", "45",

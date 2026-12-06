@@ -7,6 +7,14 @@ CUDA_VISIBLE_DEVICES=6
 # 已合并的 Fourth 模型目录，须包含权重、分词器和协议清单 omnicommit_tokens.json。
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
+# MOSS 说话人时间线实验。填写本地完整 MOSS-Transcribe-Diarize 权重目录即开启，留空关闭。
+MOSS_MODEL_DIR=''
+# 安装了官方 moss_transcribe_diarize 和对应 Transformers 的独立 Python，留空使用启动服务的 Python。
+MOSS_PYTHON=''
+# CPU 可先验证流程。使用另一张卡时，例如 MOSS_DEVICE=cuda:0，MOSS_CUDA_VISIBLE_DEVICES=1。
+MOSS_DEVICE=cpu
+MOSS_CUDA_VISIBLE_DEVICES=''
+
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
 # 第 5 次连续自然 WAIT 当轮复核最近 5 轮，让模型自行决定 WAIT 或 DIRECT。

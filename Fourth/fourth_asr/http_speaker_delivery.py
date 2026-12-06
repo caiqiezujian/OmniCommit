@@ -100,6 +100,10 @@ class SpeakerDelivery:
     gap: bool = False
     max_samples: Optional[int] = None
     over_window: bool = False
+    # Source bounds for client-side speaker attribution, even after review PCM is freed.
+    text_start: float = 0.0
+    text_end: float = 0.0
+    mixed: bool = False
 
     def __post_init__(self):
         if self.source is not None:
@@ -187,6 +191,9 @@ class SpeakerDelivery:
                 if words is not None:
                     if session.adopt_speaker_review(source, attempted.audio, candidate, self.start_turn, self.end_turn):
                         self.text = words
+                        self.text_start = min(self.text_start, source.start_seconds)
+                        self.text_end = self.end_sample / SAMPLE_RATE
+                        self.mixed |= bool(self.before or after)
                         outcome = "采用复核正文"
                         adopted = attempted
                     else:

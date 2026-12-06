@@ -33,6 +33,32 @@
 
 `GET /health` 返回生效的 `max_new_tokens`、`forced_max_new_tokens` 和 `repeat_early_stop_count`。跨轮重复另由下面的 `REPETITION_TURNS` 控制。
 
+### 可选的 MOSS 说话人时间线
+
+要用已有的本地 MOSS-Transcribe-Diarize 权重试跑，可以编辑 `Fourth/http_config.sh`。以下路径为示例：
+
+```bash
+MOSS_MODEL_DIR='/data/models/MOSS-Transcribe-Diarize'
+MOSS_PYTHON='/data/venvs/moss/bin/python'
+MOSS_DEVICE=cpu
+MOSS_CUDA_VISIBLE_DEVICES=''
+```
+
+用 `bash Fourth/start_http.sh` 启动。模型目录留空即关闭。MOSS 独立 Python 环境须能导入其官方推理包 `moss_transcribe_diarize`、兼容的 Transformers 和 PyTorch。已按官方 quickstart 配置过的环境可以直接复用；新环境可按官方仓库的环境安装步骤操作。如果分配给 MOSS 的是容器内另一张 GPU，例如编号 1，则设置 `MOSS_CUDA_VISIBLE_DEVICES=1` 和 `MOSS_DEVICE=cuda:0`，后者使用子进程自己的卡号。[MOSS 官方推理环境](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize#quickstart)
+
+配置 MOSS 后，服务启动时会在独立进程加载本地权重。后台每积累 8 秒已接收的 16 kHz 单声道音频就处理一个窗口，暂停或正式结束时也处理剩余音频。模型在一次推理中给出时间和局部标签。为尝试在长会议里认回老说话人，服务将本场已登记的短参考音频与下一窗口一起推理，通过参考音频所在位置映射回本场编号。此法属于实验性匹配，短声、模型报告的重叠及无法确定的映射可返回 `speaker_id: null`。当前最多保留 8 位说话人的参考音频，超过时仍处理新音频。
+
+可用下列命令查看实际状态。端口及会议号替换为部署值：
+
+```bash
+curl -s http://127.0.0.1:18892/health
+curl -s http://127.0.0.1:18892/v1/meetings/12345/speakers
+```
+
+- `/health` 的 `moss_model.state` 为 `loading` 时正在读权重，`ready` 表示处理器、模型和配置的设备都已加载，`failed` 时可查看 `error`。修复模型路径或环境后重启即可。每个音频窗口的推理结果见时间线。Fourth 的转录可以在编号模型加载或故障时继续运行。
+- `/speakers` 按场次返回 `session_id` 和一组窗口事件。每段含 `start_sample`、`end_sample`、`speaker_id`，样本位置除以 `sample_rate` 即录音秒数。空窗口表示本窗没有识别出发言段。`kind: gap` 表示该时间范围缺少 MOSS 结果，原因见 `reason`。开启会议日志时也可在 `events.jsonl` 搜索「MOSS说话人时间线」。这里给出的是音频发言区间；Fourth 的晚发正文可能来自更早的音频，不能直接把当前包的编号贴给当包 `src`。
+- `received_samples` 是已收到的样本数，`processed_samples` 是已经产生结果或记录缺口的位置。`status: finishing` 表示会议已结束、剩余编号仍在后台计算。`status: finished` 表示已处理完。轮询返回最近的事件（最多 256 个），可按 `session_id` 和 `event_id` 去重；客户端如需整场历史应持续读取或使用会议日志。进程重启会开始新的编号场次。
+
 ### 提交前处理重复正文
 
 带 `DIRECT` 的 HTTP 协议在回包前按**有正文的轮次**检查重复。可在 `Fourth/http_config.sh` 设置 `REPETITION_TURNS=3`，显式启动时用 `--repetition-turns 3`。阈值最小为 2，修改配置后需重启服务。每轮按客户端可见正文比较，句首或句中的换人标记都不重置计数。整轮正文只包含同一句时计一轮，中间的 `WAIT` 跳过。即使不同说话人确实连续说了同一句，也会触发这项检查。出现“我知道，但是预算变了”这样的新正文时，服务正常提交。

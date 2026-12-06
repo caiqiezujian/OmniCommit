@@ -103,6 +103,7 @@ class HttpVLLMWorker:
             self.max_audio_seconds = getattr(backend, "max_audio_seconds", None)
             self.allowed_tokens = getattr(backend, "allowed_tokens", None)
             self.enable_prefix_caching = getattr(backend, "enable_prefix_caching", False)
+            self.mm_processor_cache_gb = getattr(backend, "mm_processor_cache_gb", 0)
             started.set_result(None)
             await self._stop.wait()
         finally:

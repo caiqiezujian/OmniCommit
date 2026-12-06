@@ -4,6 +4,11 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if (( $# == 0 )); then
   source ./web_config.sh
   export CUDA_VISIBLE_DEVICES
+  if [[ -n ${MOSS_MODEL_DIR:-} ]]; then
+    WEB_ARGS+=(--moss-model-dir "$MOSS_MODEL_DIR" --moss-device "${MOSS_DEVICE:-cpu}")
+    if [[ -n ${MOSS_PYTHON:-} ]]; then WEB_ARGS+=(--moss-python "$MOSS_PYTHON"); fi
+    if [[ -n ${MOSS_CUDA_VISIBLE_DEVICES:-} ]]; then WEB_ARGS+=(--moss-cuda-visible-devices "$MOSS_CUDA_VISIBLE_DEVICES"); fi
+  fi
   if [[ -n "$SILERO_VAD_MODEL" ]]; then
     if [[ ! -f "$SILERO_VAD_MODEL" || ! -r "$SILERO_VAD_MODEL" ]]; then
       echo "Silero model is missing or unreadable: $SILERO_VAD_MODEL. Set its container path in Fourth/web_config.sh, or set SILERO_VAD_MODEL='' to run without the silence filter." >&2

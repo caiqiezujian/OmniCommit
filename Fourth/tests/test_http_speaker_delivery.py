@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.http_service import create_app
+from fourth_asr.http_service import HTTPStreamSession, Meeting, PacketRequest
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
 from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
@@ -18,6 +19,26 @@ from fourth_asr.service_session import FourthStreamOptions
 STEP = 8000
 BASE = "/v1/meetings/"
 pytestmark = pytest.mark.usefixtures("unavailable_speaker_review")
+
+
+@pytest.mark.parametrize("delay", [False, True])
+def test_delivered_text_keeps_its_audio_range_across_wait_switch_and_flush(delay):
+    import numpy as np
+    stream = FourthStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
+    session = HTTPStreamSession(ReplayBackend([WAIT, DIRECT + "我来说。" + SPK_CHANGE + " Yes.", WAIT]), stream)
+    meeting = Meeting("case", session, 0, speaker_delay_enabled=delay)
+    transcript = []
+    trace = PacketRequest("case", "chunks", None)
+    try:
+        for length, ending in [(STEP, False), (STEP, False), (STEP, False), (0, True)]:
+            status, body = meeting.process(np.zeros(length, dtype=np.float32), ending, trace)
+            assert status == 200
+            assert "".join(p["text"] for p in meeting.delivered_segments) == body["text"]
+            transcript.extend(meeting.delivered_segments)
+    finally:
+        session.close()
+    assert [(p["text"], p["speaker_change"]) for p in transcript] == [("我来说。", False), (" Yes.", True)]
+    assert all((p["start_seconds"], p["end_seconds"], p["ambiguous"]) == (0., 1., True) for p in transcript)
 
 
 def client_for(replies, debug_dir=None, backend_class=ReplayBackend, **options):
