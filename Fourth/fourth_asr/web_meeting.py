@@ -2,7 +2,7 @@
 import time
 from uuid import uuid4
 
-from .http_debug import DebugArchive
+from .web_moss_log import WebDebugArchive
 from .http_service import (DEFAULT_REPEAT_EARLY_STOP_COUNT, DEFAULT_REPETITION_TURNS,
                            HTTPStreamSession, Meeting, PacketRequest)
 
@@ -17,7 +17,7 @@ class WebMeeting(Meeting):
                                     repetition_turns=repetition_turns,
                                     repeat_early_stop_count=repeat_early_stop_count)
         key = uuid4().hex
-        archive = DebugArchive(debug_dir, key, key, detailed=event_log_mode == "detailed") if debug_dir else None
+        archive = WebDebugArchive(debug_dir, key, key, detailed=event_log_mode == "detailed") if debug_dir else None
         super().__init__(key, session, time.monotonic(), archive=archive, save_wait_audio=save_wait_audio,
                          save_review_audio=save_wait_audio,
                          speaker_delay_enabled=speaker_delay_enabled, speaker_delay_turns=speaker_delay_turns)

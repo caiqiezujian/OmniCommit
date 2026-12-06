@@ -1,41 +1,14 @@
-// Count only single-speaker audio when assigning a number to Omni's words.
-// Two active channels in the same interval can genuinely be talking together.
-function singleSpeakerIntervals(segments) {
-  const edges = [];
-  for (const {start_sample, end_sample, speaker_id} of segments) {
-    if (end_sample > start_sample) {
-      edges.push([start_sample, speaker_id, 1], [end_sample, speaker_id, -1]);
-    }
-  }
-  edges.sort((a, b) => a[0] - b[0]);
-  const intervals = [], active = new Map();
-  let previous;
-  for (const [at, id, delta] of edges) {
-    if (at > previous && active.size === 1) {
-      intervals.push({start_sample: previous, end_sample: at, speaker_id: active.keys().next().value});
-    }
-    const count = (active.get(id) || 0) + delta;
-    if (count) active.set(id, count);
-    else active.delete(id);
-    previous = at;
-  }
-  return intervals;
-}
-
-// Only a delivered Omni change starts a paragraph. Voice evidence uses the
-// source audio clock even when the text is held, merged or released on WAIT.
+// Each ASR delivery carries a meeting-local segment key. Only a MOSS decision
+// for that exact key can label its paragraphs, including after the text arrived.
 class MeetingSpeakerTranscript {
-  constructor(sessionId, provider = "moss") {
+  constructor(sessionId, record = () => {}) {
     this.id = sessionId;
-    this.provider = provider;
-    this.events = [];
-    this.pending = [];
-    this.watermark = 0;
-    this.lastEvent = -1;
+    this.record = record;
     this.rate = 16000;
-    this.turns = [];
-    this.extraNumbers = new Map();
+    this.lastEvent = -1;
+    this.segments = new Map();
     this.paragraph = null;
+    this.paragraphCount = 0;
     this.leadingSpaces = "";
   }
 
@@ -43,139 +16,87 @@ class MeetingSpeakerTranscript {
     this.paragraph = null;
   }
 
-  add(box, part) {
-    let turn = this.turns.at(-1);
-    // A leading change can have a whitespace-only opening field in the
-    // unbuffered protocol. Keep its spacing with the first actual words.
-    if (!turn && !part.text.trim()) {
-      this.leadingSpaces += part.text;
-      return null;
-    }
-    if (!turn || part.speaker_change === true) {
-      const firstId = this.provider === "moss" && this.turns.length < 2 ? this.turns.length + 1 : null;
-      turn = {labels: [], number: firstId, galleryId: null, votes: new Map(), observed: 0, voiced: 0};
-      this.turns.push(turn);
-      this.paragraph = null;
-    }
-    let added = null;
-    if (!this.paragraph) {
-      const node = document.createElement("div");
-      node.className = "segment";
-      const label = document.createElement("span");
-      label.className = "speaker-label";
-      label.textContent = this.labelFor(turn.number);
-      turn.labels.push(label);
-      node.append(label);
-      box.append(node);
-      added = this.paragraph = {node, label, text: ""};
-    }
-    const text = this.leadingSpaces + part.text;
-    this.leadingSpaces = "";
-    this.paragraph.node.append(document.createTextNode(text));
-    this.paragraph.text += text;
-
-    if (part.text.trim() && !part.ambiguous && Number.isFinite(part.start_seconds) && Number.isFinite(part.end_seconds)) {
-      const begin = Math.round(part.start_seconds * this.rate), end = Math.round(part.end_seconds * this.rate);
-      if (begin >= 0 && end > begin) {
-        const range = {turn, begin, end};
-        if (this.consume(range)) this.pending.push(range);
-      }
-    }
-    return added;
+  segment(id) {
+    if (!this.segments.has(id)) this.segments.set(id, {number: null, paragraphs: [], probe: null});
+    return this.segments.get(id);
   }
 
   labelFor(number) {
     return number === null ? "说话人待定" : "说话人 " + number;
   }
 
+  confirm(segment, number, reason) {
+    if (!Number.isInteger(number) || number < 1 || segment.number === number) return;
+    const previous = segment.number;
+    segment.number = number;
+    for (const p of segment.paragraphs) {
+      p.label.textContent = this.labelFor(number);
+      p.label.title = reason;
+      this.record({事件: "网页更新编号", 段落: p.index, 起始交付轮: p.firstTurn, 最近交付轮: p.lastTurn,
+        说话段: p.segmentId, 之前编号: previous, 显示编号: number, 当前段落正文: p.text,
+        原因: reason, 判断事件号: segment.probe?.event_id, 换人起始轮: segment.probe?.source_turn});
+    }
+  }
+
+  add(box, part, turn) {
+    if (!this.paragraph && !part.text.trim()) {
+      this.leadingSpaces += part.text;
+      return null;
+    }
+    const id = Number.isInteger(part.speaker_segment_id) && part.speaker_segment_id > 0
+      ? part.speaker_segment_id : null;
+    // Parts without a key (e.g. identification offline) still have ASR text.
+    // Never borrow an identity based on an overlapping audio range.
+    const segment = id === null ? null : this.segment(id);
+    if (segment && part.speaker_status === "confirmed" && !segment.probe?.speaker_number) {
+      this.confirm(segment, part.speaker_number, "服务在交付正文时已确认编号");
+    }
+    let added = null;
+    if (!this.paragraph || this.paragraph.segmentId !== id || (id === null && part.speaker_change)) {
+      const node = document.createElement("div");
+      node.className = "segment";
+      const label = document.createElement("span");
+      label.className = "speaker-label";
+      label.textContent = this.labelFor(segment?.number ?? null);
+      label.title = segment?.probe?.reason ?? (segment?.number ? "MOSS 已确认" :
+        id ? "正在等待本段的声学判断" : "本段未关联声学取样");
+      node.append(label);
+      box.append(node);
+      added = this.paragraph = {node, label, text: "", segmentId: id, index: ++this.paragraphCount, firstTurn: turn};
+      if (segment) segment.paragraphs.push(added);
+    }
+    const text = this.leadingSpaces + part.text;
+    this.leadingSpaces = "";
+    this.paragraph.node.append(document.createTextNode(text));
+    this.paragraph.text += text;
+    this.paragraph.lastTurn = turn;
+    this.record({事件: added ? "网页另起一段" : "网页追加正文", 轮: turn, 段落: this.paragraph.index,
+      说话段: id, 显示编号: segment?.number ?? null, 显示标签: this.paragraph.label.textContent,
+      新增显示正文: text, 换人: part.speaker_change === true, 音频范围混合: part.ambiguous === true,
+      交付音频_s: Number.isFinite(part.start_seconds) && Number.isFinite(part.end_seconds)
+        ? [part.start_seconds, part.end_seconds] : null,
+      交付来源轮: part.source_turn, 交付来源段序号: part.source_index,
+      判断事件号: segment?.probe?.event_id, 原因: segment?.probe?.reason ??
+        (segment?.number ? "服务在交付正文时已确认编号" : id ? "等待本说话段的 MOSS 判断" : "本段未关联声学取样")});
+    return added;
+  }
+
   update(snapshot) {
-    if (snapshot.session_id !== this.id || snapshot.sample_rate !== this.rate) return;
+    if (snapshot.session_id !== this.id || snapshot.sample_rate !== this.rate) return [];
+    const fresh = [];
     for (const ev of snapshot.events || []) {
-      if (ev.event_id <= this.lastEvent) continue;
-      this.events.push(this.provider === "nemotron" && ev.kind === "window"
-        ? {...ev, segments: singleSpeakerIntervals(ev.segments)} : ev);
-      this.watermark = ev.end_sample;
+      if (!Number.isInteger(ev.event_id) || ev.event_id <= this.lastEvent) continue;
+      fresh.push(ev);
       this.lastEvent = ev.event_id;
-    }
-    this.pending = this.pending.filter(range => this.consume(range));
-  }
-
-  consume(range) {
-    // A 3-second merged release can already have enough labeled speech in
-    // its first second. Advance the cursor so a later snapshot adds it once.
-    if (this.provider === "moss" && range.end > this.watermark) return true;
-    const end = Math.min(range.end, this.watermark);
-    if (end > range.begin) {
-      if (this.observe({turn: range.turn, begin: range.begin, end})) {
-        if (this.provider === "nemotron") this.setNumber(range.turn, range.turn.galleryId);
-        else this.assignNumbers();
+      if (ev.kind !== "probe" || !Number.isInteger(ev.speaker_segment_id) || ev.speaker_segment_id < 1) continue;
+      const segment = this.segment(ev.speaker_segment_id);
+      if (ev.speaker_status === "confirmed" || segment.number === null) {
+        segment.probe = ev;
+        for (const p of segment.paragraphs) p.label.title = ev.reason || p.label.title;
       }
-      range.begin = end;
+      if (ev.speaker_status === "confirmed") this.confirm(segment, ev.speaker_number,
+        ev.reason || "MOSS 对本说话段的音频完成判断");
     }
-    return range.begin < range.end;
-  }
-
-  observe({turn, begin, end}) {
-    let low = 0, high = this.events.length;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (this.events[mid].end_sample <= begin) low = mid + 1;
-      else high = mid;
-    }
-    let hasOtherVoice = false;
-    for (let i = low; i < this.events.length && this.events[i].start_sample < end; i++) {
-      const ev = this.events[i];
-      if (ev.kind !== "window") continue;
-      turn.observed += Math.min(ev.end_sample, end) - Math.max(ev.start_sample, begin);
-      for (const seg of ev.segments) {
-        const overlap = Math.min(end, seg.end_sample) - Math.max(begin, seg.start_sample);
-        if (overlap <= 0) continue;
-        turn.voiced += overlap;
-        if (Number.isInteger(seg.speaker_id) && seg.speaker_id > 0) {
-          if (seg.speaker_id !== turn.galleryId) hasOtherVoice = true;
-          turn.votes.set(seg.speaker_id, (turn.votes.get(seg.speaker_id) || 0) + overlap);
-        }
-      }
-    }
-    // Silence, missed MOSS windows and unassigned speech cannot revoke an ID.
-    if (!hasOtherVoice) return false;
-    // A brief neighbouring speaker at a chunk boundary cannot outweigh a
-    // sustained match. Unknown voiced intervals count against a match.
-    let best = null;
-    const minEvidence = this.provider === "nemotron" ? 0.4 * this.rate : Math.min(this.rate, turn.observed / 2);
-    for (const [id, duration] of turn.votes) {
-      if (duration >= minEvidence && duration * 3 >= turn.voiced * 2) {
-        best = id;
-        break;
-      }
-    }
-    if (best === turn.galleryId || (best === null && this.provider === "nemotron")) return false;
-    turn.galleryId = best;
-    return true;
-  }
-
-  assignNumbers() {
-    const mapping = new Map();
-    const first = this.turns[0].galleryId, second = this.turns[1]?.galleryId;
-    // A missing reference could be the apparent newcomer. Map what we can
-    // recognize, and reserve new numbers until both initial voices are known.
-    if (first != null && first !== second) mapping.set(first, 1);
-    if (second != null && second !== first) mapping.set(second, 2);
-    const canEnroll = mapping.size === 2;
-    for (let i = 2; i < this.turns.length; i++) {
-      const turn = this.turns[i];
-      const id = turn.galleryId;
-      if (id !== null && canEnroll && !mapping.has(id) && !this.extraNumbers.has(id)) {
-        this.extraNumbers.set(id, 3 + this.extraNumbers.size);
-      }
-      const number = mapping.get(id) ?? (canEnroll ? this.extraNumbers.get(id) : null) ?? null;
-      this.setNumber(turn, number);
-    }
-  }
-
-  setNumber(turn, number) {
-    if (number === turn.number) return;
-    turn.number = number;
-    for (const label of turn.labels) label.textContent = this.labelFor(number);
+    return fresh;
   }
 }

@@ -104,6 +104,7 @@ class SpeakerDelivery:
     text_start: float = 0.0
     text_end: float = 0.0
     mixed: bool = False
+    source_index: int = 0
 
     def __post_init__(self):
         if self.source is not None:

@@ -175,6 +175,12 @@ class MossShadow:
                              session.session_id, window.start)
             return dict(event, reason="inference_error", error_type=type(exc).__name__)
 
+    def _public_event(self, event):
+        return event
+
+    def _notifications(self, session, event):
+        return (event,)
+
     def _work(self):
         try:
             prepare = getattr(self.runner, "prepare", None)
@@ -203,19 +209,21 @@ class MossShadow:
                     return
                 event.update(session_id=key, event_id=session.next_event)
                 session.next_event += 1
-                session.events.append(event)
+                session.events.append(self._public_event(event))
                 session.processed = window.end
                 session.busy = False
                 callback = session.callback
+                notifications = self._notifications(session, event) if callback else ()
                 if session.status == "finishing" and not session.jobs:
                     self._retire(session)
                 else:
                     self._schedule(session)
             if callback is not None:
-                try:
-                    callback(deepcopy(event))
-                except Exception:
-                    logger.exception("Failed to journal MOSS event for session %s", key)
+                for item in notifications:
+                    try:
+                        callback(deepcopy(item))
+                    except Exception:
+                        logger.exception("Failed to journal MOSS event for session %s", key)
 
     def close(self):
         with self._condition:

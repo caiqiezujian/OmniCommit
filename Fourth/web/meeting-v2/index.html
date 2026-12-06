@@ -7,10 +7,10 @@
   <title>OmniCommit Fourth · 实时会议转录</title>
   <link rel="stylesheet" href="/web/meeting-v2/style.css?v=moss1">
   <script defer src="/web/meeting-v2/log-archive.js?v=speaker1"></script>
-  <script defer src="/web/meeting-v2/turn-log.js?v=speaker3"></script>
+  <script defer src="/web/meeting-v2/turn-log.js?v=moss-probe1"></script>
   <script defer src="/web/meeting-v2/turn-audio.js?v=turnaudio1"></script>
-  <script defer src="/web/meeting-v2/speaker-transcript.js?v=speaker3"></script>
-  <script type="module" src="/web/meeting-v2/app.js?v=speaker3"></script>
+  <script defer src="/web/meeting-v2/speaker-transcript.js?v=moss-probe1"></script>
+  <script type="module" src="/web/meeting-v2/app.js?v=moss-probe1"></script>
 </head>
 <body>
   <header><strong>OmniCommit Fourth</strong><span>多语种流式转录</span></header>
@@ -59,7 +59,7 @@
         <h2 id="transcriptTitle">实时转录</h2>
         <div class="buttons">
           <button id="saveText" disabled>导出 TXT</button>
-          <button id="saveLog" disabled>导出 JSONL</button>
+          <button id="saveLog" disabled>导出本场完整 JSONL</button>
         </div>
         <p class="hint">连续提交的正文接在同一段，换人时另起一段。原始模型输出可在逐轮日志里查看。</p>
         <p id="gapNotice" class="error" role="status" hidden></p>

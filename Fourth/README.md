@@ -321,31 +321,6 @@ RECOVERY_WAIT_TURNS=5
 
 网页与 HTTP 共用正式会议的提交规则。配置默认在新人开口后暂存两轮，到期合并解码；连续三轮提交相同内容时复核；单轮短语连续重复十次时提前停止；普通和强制解码上限均为 64 token。逐轮诊断可以显示候选正文，转录面板只采用最终交付。 `WEB_MAX_SESSIONS=1` 可改为 2 或更大；`WEB_BATCH_SIZE` 控制 vLLM 同时处理的序列数。[WEB 配置](web_config.sh) · [工程场景手册](HTTP_ENGINEERING_SCENARIOS.md)
 
-#### 网页实时说话人编号（NVIDIA）
-
-在 `Fourth/web_config.sh` 的 `NEMOTRON_MODEL_DIR=''` 填入本地 **nvidia/Nemotron-3-Diarization** 的 Transformers 模型目录，里面应有模型配置、处理器配置和 safetensors 权重。该项留空时沿用已有的 MOSS 设置。两者都为空时网页只做转录。[官方权重](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/main)
-
-在运行网页的 Flex_web 容器里一次性准备独立解释器。用容器内能导入 CUDA PyTorch 的 Python 创建环境，复用容器里的 PyTorch。下列路径对应配置默认值。
-
-~~~bash
-python3 -m venv --system-site-packages /data/yb/venvs/nemotron-diarize
-/data/yb/venvs/nemotron-diarize/bin/python -m pip install 'transformers==5.26.0'
-/data/yb/venvs/nemotron-diarize/bin/python -c 'import torch; from transformers import Nemotron3DiarizationProcessor, Nemotron3DiarizationForAudioFrameClassification; print(torch.__version__, torch.cuda.is_available())'
-~~~
-
-示例配置如下。使用现成的兼容环境时，直接把 `NEMOTRON_PYTHON` 改成那个环境的解释器。子进程默认与 Omni 共用当前可见 GPU。要用另一张卡，将 `NEMOTRON_CUDA_VISIBLE_DEVICES` 填成容器里的卡号，子进程内仍用 `cuda:0`。
-
-~~~bash
-NEMOTRON_MODEL_DIR='/data/models/Nemotron-3-Diarization'
-NEMOTRON_PYTHON='/data/yb/venvs/nemotron-diarize/bin/python'
-NEMOTRON_DEVICE=cuda:0
-NEMOTRON_CUDA_VISIBLE_DEVICES=''
-~~~
-
-从仓库根目录运行 `bash Fourth/start_server.sh`。访问网页服务的 `/health`，看到 `speaker_provider` 为 `nemotron` 且 `speaker_model.state` 为 `ready`，表示权重和流式推理已试跑成功。加载失败时可以从 `speaker_model.error` 查看原因。
-
-麦克风、电脑声音和文件播放共用同一流程。每秒新音频同时送给 Omni 和说话人模型，Omni 输出 `WAIT` 时也继续判断声音。模型以 0.64 秒缓冲档跟踪本场最多 8 人，网页按发言对应的音频时段取编号。比如第 14 轮出现换人、第 16 轮释放合并正文，若在这段音频内已认出 3 号，第 16 轮便直接显示「说话人 3」。两人抢话时，网页用能够区分的单人声音判断，证据暂时不足就先显示正文，证据到达后更新编号。[官方流式推理说明](https://huggingface.co/nvidia/Nemotron-3-Diarization#transformers-usage)
-
 #### 用已有 MOSS 模型显示会议内说话人编号
 
 在网页自己的 `Fourth/web_config.sh` 中填写 MOSS 的本地权重和解释器。下面以 Fourth 在 GPU 6、MOSS 使用容器中另一张卡 1 为例。MOSS 子进程只看见卡 1，因此进程内的设备写作 `cuda:0`。路径替换为部署机器上的实际值。
@@ -355,15 +330,22 @@ MOSS_MODEL_DIR='/data/models/MOSS-Transcribe-Diarize'
 MOSS_PYTHON='/data/venvs/moss/bin/python'
 MOSS_DEVICE=cuda:0
 MOSS_CUDA_VISIBLE_DEVICES=1
+MOSS_PROBE_SECONDS=2
 ~~~
 
 该 Python 环境需能导入官方 `moss_transcribe_diarize`、Transformers 和 PyTorch。官方以 Python 3.12 测试，项目依赖为 `transformers>=5.6.0,<6.0.0`。已有兼容环境可直接指向其解释器，Fourth 继续使用 Flex_web 中的 vLLM 0.11.1 与 Transformers 4.57.1。填写上述配置后从当前分支仓库根目录运行 `bash Fourth/start_server.sh`。权重留空时关闭编号。[官方 MOSS 安装说明](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize#quickstart) · [官方依赖](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize/blob/main/pyproject.toml)
 
-启用编号后，网页按 Fourth 最终交付的换人标记分段。首段显示「说话人 1」，第一次换人后的发言显示「说话人 2」。之后由 MOSS 的声音匹配判断是之前的哪位说话人，或是新出现的人。一段话只有一个编号。某一秒声音太短或 MOSS 尚未处理到时，正文继续接在同一段。身份待定的段落可以在后续声音提供证据时补上编号。每场会议独立编号。
+同卡部署时保留 `MOSS_DEVICE=cuda:0` 和 `MOSS_CUDA_VISIBLE_DEVICES=''`，子进程会继承 Fourth 可见的 GPU。网页配置的 `WEB_GPU_MEMORY_UTILIZATION=0.80` 是 vLLM 的预算比例。改用另一张卡时，填 MOSS 子进程应当看见的物理卡号。
 
-例如第 6 轮模型给出「换人＋是啊，」，第 7 轮给出「我刚试了」，第 8 轮合并识别出「换人＋是啊，我刚试了锐影红枫人像模式，」。等待轮数设为 2 时，网页将第 6、7 轮的候选暂存，第 8 轮把完整中文显示一次。这三轮对应同一次换人。逐轮 TXT 会同时列出模型输出和本轮上屏文字。MOSS 默认每积累约 8 秒处理一次，会议结束后还会处理最后一个短窗口。
+**第二次换人时如何判断。** 假设第一个人说英语，第二个人说中文，两人已各自留下清楚的声音参考。Fourth 再次给出换人标记时，服务会收集当前发言的音频，默认目标 2 秒。后台依次拼接 1 号参考、0.5 秒静音、2 号参考、0.5 秒静音、当前音频，把这一个波形交给 MOSS。一次推理中，三段声音分别得到 `S4 / S7 / S4` 就标 1 号。得到 `S4 / S7 / S9`，两份参考均能唯一对上且当前有至少 1.5 秒连续单人语音，才新登记 3 号。各次推理的局部标签可能不同。每场会议按自己的参考音频独立编号，最多 8 人。
 
-网页默认将会议日志写入 `Fourth/logs/web-debug/<会议号>/<时间_场次>/events.jsonl`，连接准备就绪时的 `meeting_id` 对应会议号。需要完整模型输入与计时时，设 `WEB_EVENT_LOG_MODE=detailed`。默认 `WEB_SAVE_WAIT_AUDIO=false`，服务器不会自动保存 WAV，浏览器仍可回听本轮。可用下列命令核对健康状态，证书路径和域名请替换为本机配置。
+开场用至少 0.6 秒清晰连续的单人语音建立 1 号参考。若第一人只说了一个极短的词就换人，保留 1 号的位置，第二段有清晰声音时可按首次换人的顺序登记 2 号。日志会标明这次依据。以后还能匹配回 2 号，如果另一个声音可能是开场的 1 号也可能是新人，显示「说话人待定」。
+
+`MOSS_PROBE_SECONDS` 可设 1～3 秒，指收集音频的目标时长。MOSS 在后台与 Fourth 转录并行工作，实际显示时间还包括模型排队、推理以及 Fourth 暂存文字的时间。例如第 6 轮换人、第 7 轮继续、第 8 轮合并交付时，三轮沿用同一个发言段。编号晚到，网页会给原段落补编号。遇到混说或声音太短，默认先补听到约 3 秒；同一轮中途换人时，优先用后面单独的一段复查。仍无法判定且同一人继续说话，服务可在至少 4 秒新音频后遇到新正文时用最近的音频再试。已确认的发言段一直沿用该编号。单靠 Fourth 没有检出的换人无法启动一次新的换人判别。
+
+**复现网页编号问题。** 网页配置默认开启 `WEB_EVENT_LOG_MODE=detailed`。在 `Fourth/logs/web-debug/<会议号>/<时间_场次>/web-debug.jsonl` 看三类记录。「网页开始」记录采集来源和模型状态。「转录返回」记录原文件和会议的时间、Fourth 候选、实际交付正文、所属发言段及取样进度。「说话人编号」记录本次和各参考的音频区间、MOSS 的原始输出及局部标签、匹配依据、排队和推理耗时。选播文件时，编号日志的会议秒数从选播起点计，原文件位置可在「转录返回」中对应。原有的 `events.jsonl` 和 `trace.jsonl` 仍记录会议事件与模型细节。
+
+如果实际页面与服务结果不同，展开「逐轮日志」，点击 **导出本场完整 JSONL**。其中的 `web_display` 记录浏览器实际新增的正文、显示的编号和之后补编号的时刻。排查时提供这两份 JSONL、会议号和出问题的秒数即可。默认 `WEB_SAVE_WAIT_AUDIO=false`，浏览器仍可手动回听。可用下列命令核对健康状态，证书路径和域名请替换为本机配置。
 
 ~~~bash
 curl --cacert /data06/yb/Code/OmniCommit/certs/root-ca.crt https://10.185.1.71:18895/health
@@ -408,7 +390,7 @@ python3 ASR-GSPO/repair_tokenizer.py "$MODEL" --apply
 
 网页中选择「电脑声音」并点击「开始转录」，在浏览器弹窗选中正在播放的标签页或系统支持的屏幕来源，勾选共享音频。声音来自访问网页的电脑，通过同一端口的 WSS 发送。网页也支持麦克风、音视频文件、文件起止时间和会议上下文窗口设置。[Chrome 共享音频说明](https://developer.chrome.com/docs/web-platform/screen-sharing-controls#the_systemaudio_option)
 
-健康检查中的 `action_protocol=speaker` 表示 Fourth 使用换人标记划分发言。网页会内编号由配置的 NVIDIA 或 MOSS 模型提供。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
+健康检查中的 `action_protocol=speaker` 表示 Fourth 使用换人标记划分发言。会内编号另由已启用的 MOSS 提供。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
 
 提供给其他程序的 HTTP 接口仍返回 `{"src":"本包新增正文"}`。服务命令、日志和调用方式见 [HTTP API](HTTP_API.md)。
 

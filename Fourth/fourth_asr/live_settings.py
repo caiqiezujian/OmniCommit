@@ -82,10 +82,11 @@ def delivery_options(args):
                 speaker_delay_turns=args.speaker_delay_turns, repeat_early_stop_count=args.repeat_early_stop_count)
 
 
-def live_app_options(args):
+def live_app_options(args, *, moss_raw_diagnostics=False):
     moss_factory = None
     if args.moss_model_dir is not None:
         from .moss_runner import MossRunner
         moss_factory = partial(MossRunner, args.moss_model_dir.expanduser().resolve(), python=args.moss_python,
-                               device=args.moss_device, cuda_visible_devices=args.moss_cuda_visible_devices)
+                               device=args.moss_device, cuda_visible_devices=args.moss_cuda_visible_devices,
+                               include_raw=moss_raw_diagnostics)
     return dict(moss_runner_factory=moss_factory, **delivery_options(args))

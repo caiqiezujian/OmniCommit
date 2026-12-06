@@ -68,9 +68,10 @@ def test_no_args_read_config_and_only_pass_silero_when_enabled(launch, gate):
     assert args[args.index("--repeat-early-stop-count") + 1] == "10"
     assert "--speaker-delay" in args and args[args.index("--speaker-delay-turns") + 1] == "2"
     assert "--moss-model-dir" not in args
-    assert "--nemotron-model-dir" not in args
     assert args[args.index("--debug-dir") + 1] == "logs/web-debug"
-    assert args[args.index("--event-log-mode") + 1] == "readable" and "--save-wait-audio" not in args
+    assert args[args.index("--event-log-mode") + 1] == "detailed" and "--save-wait-audio" not in args
+    assert args[args.index("--moss-probe-seconds") + 1] == "2"
+    assert float(args[args.index("--gpu-memory-utilization") + 1]) == .80
     if gate:
         assert args[args.index("--silero-vad-model") + 1] == model
         assert float(args[args.index("--silero-quiet-threshold") + 1]) == 0.10
@@ -112,7 +113,7 @@ def test_moss_worker_gpu_and_interpreter_are_separate_from_fourth(launch):
     for key, value in ((b"MOSS_MODEL_DIR", b"/weights/current moss"), (b"MOSS_PYTHON", b"/venv moss/bin/python"),
                        (b"MOSS_CUDA_VISIBLE_DEVICES", b"1")):
         data = data.replace(key + b"=''", key + b"='" + value + b"'")
-    config.write_bytes(data.replace(b"MOSS_DEVICE=cpu", b"MOSS_DEVICE=cuda:0"))
+    config.write_bytes(data)
     proc = run()
     assert proc.returncode == 0, proc.stderr
     gpu, args = json.loads(proc.stdout)
@@ -120,19 +121,3 @@ def test_moss_worker_gpu_and_interpreter_are_separate_from_fourth(launch):
     for flag, value in (("--moss-model-dir", "/weights/current moss"), ("--moss-python", "/venv moss/bin/python"),
                         ("--moss-device", "cuda:0"), ("--moss-cuda-visible-devices", "1")):
         assert args[args.index(flag) + 1] == value
-
-
-def test_nemotron_model_selects_one_worker_and_preserves_asr_gpu(launch):
-    recipe, run = launch
-    config = recipe / "web_config.sh"
-    config.write_bytes(config.read_bytes()
-                       .replace(b"NEMOTRON_MODEL_DIR=''", b"NEMOTRON_MODEL_DIR='/weights/NVIDIA speakers'")
-                       .replace(b"NEMOTRON_CUDA_VISIBLE_DEVICES=''", b"NEMOTRON_CUDA_VISIBLE_DEVICES=2")
-                       .replace(b"MOSS_MODEL_DIR=''", b"MOSS_MODEL_DIR='/weights/old moss'"))
-    proc = run()
-    assert proc.returncode == 0, proc.stderr
-    gpu, args = json.loads(proc.stdout)
-    assert gpu == "6" and "--moss-model-dir" not in args
-    for key, expected in (("model-dir", "/weights/NVIDIA speakers"), ("device", "cuda:0"),
-                          ("python", "/data/yb/venvs/nemotron-diarize/bin/python"), ("cuda-visible-devices", "2")):
-        assert args[args.index("--nemotron-" + key) + 1] == expected

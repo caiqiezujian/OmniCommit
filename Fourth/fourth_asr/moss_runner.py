@@ -1,4 +1,4 @@
-"""Persistent local MOSS worker. Only PCM and window-local speaker intervals cross the pipe."""
+"""Persistent local MOSS worker with optional raw model replies for the Web journal."""
 import json
 import math
 import os
@@ -17,11 +17,12 @@ SAMPLE_RATE = 16000
 
 class MossRunner:
     def __init__(self, model_path, python=sys.executable, *, device="cpu",
-                 cuda_visible_devices=None, timeout_seconds=300):
+                 cuda_visible_devices=None, timeout_seconds=300, include_raw=False):
         self.model_path = Path(model_path).expanduser().resolve()
         self.python = python
         self.device = device
         self.cuda_visible_devices = cuda_visible_devices
+        self.include_raw = include_raw
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("MOSS timeout must be positive and finite")
         self.timeout_seconds = timeout_seconds
@@ -42,8 +43,11 @@ class MossRunner:
                 env["HF_HUB_OFFLINE"] = "1"
                 if self.cuda_visible_devices is not None:
                     env["CUDA_VISIBLE_DEVICES"] = str(self.cuda_visible_devices)
+                command = [self.python, "-u", str(WORKER), str(self.model_path), self.device]
+                if self.include_raw:
+                    command.append("--include-raw")
                 self._process = subprocess.Popen(
-                    [self.python, "-u", str(WORKER), str(self.model_path), self.device],
+                    command,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -97,10 +101,13 @@ class MossRunner:
         return self._request(b"")["runtime"]
 
     def __call__(self, pcm):
+        return self.with_diagnostics(pcm)["segments"]
+
+    def with_diagnostics(self, pcm):
         samples = np.ascontiguousarray(pcm, dtype="<f4")
         if samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
             raise ValueError("MOSS expects finite, mono 16 kHz PCM")
-        return self._request(memoryview(samples).cast("B"))["segments"]
+        return self._request(memoryview(samples).cast("B"))
 
     def close(self):
         with self._lifecycle:

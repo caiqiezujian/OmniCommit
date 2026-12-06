@@ -6,6 +6,8 @@ let health, running, mediaURL;
 let transcript = [];
 let currentParagraph = null;
 let speakers = null;
+let webMeetingId = null;
+let plainParagraphIndex = 0;
 let gapCount = 0;
 const turnAudio = new MeetingTurnAudio();
 const reviewPlayer = $("turnReviewPlayer");
@@ -117,7 +119,14 @@ $("saveText").onclick = () => {
   }).join("");
   download("fourth.txt", "text/plain;charset=utf-8", text);
 };
-$("saveLog").onclick = () => download("fourth.jsonl", "application/x-ndjson", turnLog.current.model.map(e => JSON.stringify(e) + "\n").join(""));
+$("saveLog").onclick = () => download("fourth-" + (webMeetingId || "meeting") + ".jsonl", "application/x-ndjson",
+  turnLog.current.all.map(e => JSON.stringify(e) + "\n").join(""));
+
+function recordDisplay(fields) {
+  if (webMeetingId && turnLog.currentId) {
+    turnLog.append({type: "web_display", meeting_id: webMeetingId, 时间: new Date().toISOString(), ...fields});
+  }
+}
 
 function showResult(result) {
   if (result.type !== "result") return;
@@ -149,19 +158,23 @@ function showResult(result) {
     for (const part of parts) {
       if (!part.text) continue;
       if (speakers) {
-        const paragraph = speakers.add(box, part);
+        const paragraph = speakers.add(box, part, result.turn);
         if (paragraph) transcript.push(paragraph);
         continue;
       }
-      if (!currentParagraph || part.speaker_change) {
+      const newParagraph = !currentParagraph || part.speaker_change;
+      if (newParagraph) {
         if (transcript.length) transcript.push("\n");
         currentParagraph = document.createElement("div");
         currentParagraph.className = part.speaker_change ? "segment speaker-change" : "segment";
         if (part.speaker_change) currentParagraph.setAttribute("aria-label", "换人");
         box.append(currentParagraph);
+        plainParagraphIndex++;
       }
       currentParagraph.append(document.createTextNode(part.text));
       transcript.push(part.text);
+      recordDisplay({事件: newParagraph ? "网页另起一段" : "网页追加正文", 轮: result.turn,
+        段落: plainParagraphIndex, 显示编号: null, 新增显示正文: part.text, 换人: part.speaker_change === true});
     }
     if (follow) box.scrollTop = box.scrollHeight;
     $("saveText").disabled = false;
@@ -197,7 +210,7 @@ class Channel {
       const pending = this.pending;
       try {
         const row = JSON.parse(event.data);
-        // Background speaker updates can arrive during a request or between two.
+        // Background MOSS updates can arrive during a request or between two.
         if (row.type === "speaker_timeline") {
           try { onEvent(row, null); }
           catch (error) { console.warn("Could not apply speaker timeline", error); }
@@ -226,19 +239,19 @@ class Channel {
 
 function showSpeakerUpdate(snapshot) {
   if (!speakers || snapshot.session_id !== speakers.id) return;
-  const previous = speakers.lastEvent;
-  speakers.update(snapshot);
-  const updates = (snapshot.events || []).filter(ev => ev.event_id > previous && ev.event_id <= speakers.lastEvent);
+  if (speakers.logId && speakers.logId !== turnLog.currentId) return;
+  const updates = speakers.update(snapshot);
   if (speakers.logId && speakers.logId === turnLog.currentId && updates.length) {
-    turnLog.append({type: "speaker_timeline", speaker_provider: speakers.provider, session_id: speakers.id,
+    turnLog.append({type: "speaker_timeline", meeting_id: webMeetingId, session_id: speakers.id,
       sample_rate: speakers.rate, events: updates});
   }
-  const gap = updates.find(event => event.kind === "gap");
+  const gap = updates.find(event => event.kind === "gap" ||
+    ["MOSS模型未就绪", "MOSS推理失败", "说话人识别队列已满"].includes(event.reason));
   if (gap) {
     const notice = $("speakerNotice");
-    notice.textContent = gap.reason === "model_unavailable"
-      ? "说话人模型暂不可用，正文仍在转录。可在服务的 /health 查看错误。"
-      : "部分音频缺少说话人识别结果，未能确认的发言段显示为待定。";
+    notice.textContent = gap.reason === "MOSS模型未就绪"
+      ? "MOSS 模型未就绪，正文仍在转录。可在服务的 /health 查看加载状态。"
+      : "部分发言段缺少说话人编号。" + (gap.reason || "可在完整日志中查看原因。");
     notice.hidden = false;
   }
 }
@@ -262,6 +275,7 @@ async function finishSpeakerUpdates(session) {
       if (++failures >= 3) {
         $("speakerNotice").textContent = "未能获取最终说话人编号，已转录的正文仍可导出。";
         $("speakerNotice").hidden = false;
+        recordDisplay({事件: "网页获取最终编号失败", 说话人编号场次: session.id, 已尝试次数: failures});
         return;
       }
     }
@@ -523,12 +537,13 @@ $("start").onclick = async () => {
       }
       if (row.type === "ready" && row.protocol === "fourth") {
         turnLog.start(state.kind, state.kind === "file" ? $("file").files[0].name : "");
+        webMeetingId = row.meeting_id || null;
         turnAudio.start(turnLog.currentId);
         logStarted = true;
       }
       if (logStarted) {
         keepTurnAudio(turnLog.currentId, row, liveAudio);
-        turnLog.append(row);
+        turnLog.append(webMeetingId ? {...row, meeting_id: webMeetingId} : row);
       }
     });
     await channel.open;
@@ -552,10 +567,11 @@ $("start").onclick = async () => {
     }
     transcript = [];
     currentParagraph = null;
+    plainParagraphIndex = 0;
     speakers = ready.speaker_timeline_enabled && ready.speaker_session_id
-      ? new MeetingSpeakerTranscript(ready.speaker_session_id, ready.speaker_provider) : null;
+      ? new MeetingSpeakerTranscript(ready.speaker_session_id, recordDisplay) : null;
     if (speakers) speakers.logId = turnLog.currentId;
-    const noSpeakerSession = (health.speaker_timeline_enabled || health.moss_speaker_timeline_enabled) && !speakers;
+    const noSpeakerSession = health.moss_speaker_timeline_enabled && !speakers;
     $("speakerNotice").textContent = noSpeakerSession ? "本场未获得说话人编号，正文仍可正常转录。" : "";
     $("speakerNotice").hidden = !noSpeakerSession;
     gapCount = 0;
@@ -604,9 +620,8 @@ fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
   }
   health = info;
   const protocol = info.action_protocol === "speaker" ? "说话人切换" : info.action_protocol === "explicit" ? "显式动作" : "纯正文";
-  const speakerHealth = (info.speaker_model || info.moss_model)?.state === "failed" ? "说话人编号暂不可用" :
-    info.speaker_provider === "nemotron" && info.speaker_timeline_enabled ? "实时说话人编号已开启（NVIDIA）" :
-    info.moss_speaker_timeline_enabled ? "会议说话人编号已开启（MOSS）" : protocol;
+  const speakerHealth = info.moss_model?.state === "failed" ? "说话人编号暂不可用" :
+    info.moss_speaker_timeline_enabled ? "会议说话人编号已开启" : protocol;
   $("health").textContent = [info.backend, speakerHealth,
     info.silence_gate === "silero" ? "静音过滤已开启（Silero）" : "静音过滤已关闭",
     info.gap_recovery ? `连续 WAIT 恢复已开启（${info.recovery_wait_turns} 轮）` : "连续 WAIT 恢复已关闭",

@@ -26,7 +26,7 @@ class SlowSpeaker:
         self.started.set()
         if not self.release.wait(4):
             raise TimeoutError("test MOSS worker was not released")
-        return [{"start": 0., "end": 8., "speaker": "S01"}]
+        return [{"start": 0., "end": len(samples) / 16000, "speaker": "S01"}]
 
     def close(self):
         self.release.set()
@@ -62,7 +62,7 @@ def test_missing_checkpoint_is_reported_and_web_journals_only_actual_delivery(tm
     assert not list(tmp_path.rglob("*.wav"))
 
 
-def test_live_moss_events_do_not_block_turns_and_eof_tail_can_be_read():
+def test_live_moss_events_do_not_block_turns_or_repeat_after_confirmation():
     speaker = SlowSpeaker()
     backend = ReplayBackend([DIRECT + "早上好。"] + [WAIT] * 9)
     app = create_app(lambda: backend, FourthStreamOptions(), moss_runner_factory=lambda: speaker)
@@ -85,7 +85,8 @@ def test_live_moss_events_do_not_block_turns_and_eof_tail_can_be_read():
             update = ws.receive_json()
             assert update["type"] == "speaker_timeline" and update["session_id"] == key
             assert update["events"][0]["segments"] == [
-                {"start_sample": 0, "end_sample": 128000, "speaker_id": 1}]
+                {"start_sample": 0, "end_sample": 32000, "speaker_id": 1}]
+            assert update["events"][0]["speaker_segment_id"] == 1
             ws.send_bytes(pcm)
             assert ws.receive_json()["type"] == "result"
             ws.send_json({"type": "end"})
@@ -98,9 +99,62 @@ def test_live_moss_events_do_not_block_turns_and_eof_tail_can_be_read():
             if snapshot["status"] == "finished":
                 break
             time.sleep(.01)
-        assert snapshot["processed_samples"] == snapshot["received_samples"] == 9 * 16000
-        assert snapshot["events"][-1]["start_sample"] == 8 * 16000
+        assert snapshot["received_samples"] == 9 * 16000
+        assert snapshot["processed_samples"] == 2 * 16000
+        assert len(snapshot["events"]) == 1
         assert client.get("/api/speakers/another-session").status_code == 404
+
+
+@pytest.mark.parametrize("third_voice,expected", [(100, 1), (300, 3)])
+def test_second_switch_matches_audio_and_journals_exact_web_delivery(tmp_path, third_voice, expected):
+    class AcousticLabels:
+        calls = 0
+
+        def __call__(self, pcm):
+            # Use fresh labels in each inference, even for returning voices.
+            self.calls += 1
+            cuts = [0, *(np.flatnonzero(np.diff(pcm)) + 1), len(pcm)]
+            return [{"speaker": f"{self.calls}-{int(pcm[a] * 32768)}", "start": a / 16000,
+                     "end": b / 16000} for a, b in zip(cuts, cuts[1:]) if pcm[a]]
+
+        def close(self):
+            pass
+
+    replies = [DIRECT + "Hello.", WAIT, DIRECT + SPK_CHANGE + "是啊，", DIRECT + "我刚试了。",
+               DIRECT + SPK_CHANGE + "是啊，我刚试了。", DIRECT + SPK_CHANGE + "はい。", WAIT,
+               DIRECT + SPK_CHANGE + "はい、そうです。", WAIT]
+    voices = [100, 100, 200, 200, 200, third_voice, third_voice, third_voice]
+    app = create_app(lambda: ReplayBackend(replies), FourthStreamOptions(),
+                     moss_runner_factory=AcousticLabels, debug_dir=tmp_path, event_log_mode="detailed")
+    results = []
+    with TestClient(app) as client, client.websocket_connect("/stream") as ws:
+        ws.send_json(dict(type="start", sample_rate=16000))
+        ready = ws.receive_json()
+        path = "/api/speakers/" + ready["speaker_session_id"]
+        for turn, voice in enumerate(voices, 1):
+            ws.send_bytes(np.full(16000, voice, dtype="<i2").tobytes())
+            row = ws.receive_json()
+            while row["type"] == "speaker_timeline":
+                row = ws.receive_json()
+            results.append(row)
+            if turn in (2, 4, 7):
+                count = (2, 4, 7).index(turn) + 1
+                until = time.monotonic() + 3
+                while time.monotonic() < until and len(client.get(path).json()["events"]) < count:
+                    time.sleep(.01)
+        events = client.get(path).json()["events"]
+        assert [e["speaker_number"] for e in events] == [1, 2, expected]
+        assert all("diagnostics" not in e for e in events)
+        assert [r["src"] for r in results] == ["Hello.", "", "", "", "是啊，我刚试了。", "", "", "はい、そうです。"]
+        third, = results[-1]["delivered_segments"]
+        assert (third["speaker_number"], third["source_turn"]) == (expected, 6)
+    file, = (tmp_path / ready["meeting_id"]).rglob("web-debug.jsonl")
+    log = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines()]
+    probe = next(r for r in log if r["事件"] == "说话人编号" and r["换人起始轮"] == 6)
+    assert [s["会议编号"] for s in probe["依据"]["参考音频"]] == [1, 2]
+    assert probe["用来判断的会议音频_s"] == [5, 7] and probe["说话人"] == expected
+    assert next(r["本轮发给网页的正文"] for r in log if r.get("轮") == 8) == "はい、そうです。"
+    assert not list(tmp_path.rglob("*.wav"))
 
 
 @pytest.mark.parametrize("with_journal", [False, True])

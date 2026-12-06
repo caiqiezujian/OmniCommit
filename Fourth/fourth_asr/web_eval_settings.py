@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 
 from .runtime.stream_cli import add_runtime_arguments, runtime_options
 from .live_settings import add_live_arguments, delivery_options, validate_live_arguments
@@ -25,10 +24,8 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
     add_runtime_arguments(parser)
     add_web_arguments(parser)
     add_live_arguments(parser)
-    parser.add_argument("--nemotron-model-dir", type=Path, help="Local Transformers Nemotron-3-Diarization directory")
-    parser.add_argument("--nemotron-python", default=sys.executable, help="Python for the isolated NVIDIA speaker worker")
-    parser.add_argument("--nemotron-device", default="cuda:0", help="Torch device in the speaker worker")
-    parser.add_argument("--nemotron-cuda-visible-devices", help="CUDA_VISIBLE_DEVICES for the speaker worker")
+    parser.add_argument("--moss-probe-seconds", type=float, default=2.,
+                        help="Target seconds of new audio per Web speaker probe (1 to 3)")
     parser.add_argument("--silero-vad-model", type=Path, metavar="ONNX",
                         help="Gate sustained silence before decoding using a local streaming Silero ONNX on CPU")
     parser.add_argument("--silero-quiet-threshold", type=float, default=.10,
@@ -46,9 +43,11 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
     parser.set_defaults(backend="vllm", port=18891, number_format="normalized", max_new_tokens=64, max_batch_size=1)
     args = parser.parse_args(argv)
     validate_live_arguments(parser, args)
+    if not 1 <= args.moss_probe_seconds <= 3:
+        parser.error("--moss-probe-seconds must be between 1 and 3")
     if path_base is not None:
         # start_server.sh runs from Fourth; a separate evaluation can run from any directory.
-        for name in ("model", "silero_vad_model", "replies", "moss_model_dir", "nemotron_model_dir"):
+        for name in ("model", "silero_vad_model", "replies", "moss_model_dir"):
             path = getattr(args, name)
             if path is not None and not path.is_absolute():
                 setattr(args, name, path_base / path)

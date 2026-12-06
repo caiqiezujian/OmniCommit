@@ -1021,7 +1021,7 @@ class Meeting:
             review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
             queue.append(SpeakerDelivery(trace.packet_number, number, leading_space + words,
                                          due_turn=number + self.speaker_delay_turns, source=source,
-                                         text_start=start, text_end=end, mixed=mixed,
+                                         text_start=start, text_end=end, mixed=mixed, source_index=index + 1,
                                          before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
             before.append(words)
             leading_space = ""
@@ -1042,7 +1042,8 @@ class Meeting:
                 for index, text in enumerate(parts):
                     if text:
                         self.delivered_segments.append(dict(text=text, start_seconds=start, end_seconds=end,
-                                                            ambiguous=mixed, speaker_change=index > 0))
+                                                            ambiguous=mixed, speaker_change=index > 0,
+                                                            source_turn=turn["turn"], source_index=index))
             return "".join(turn["display_text"] for turn in turns)
 
         queue = self.pending_delivery
@@ -1060,7 +1061,8 @@ class Meeting:
         else:
             released = []
         self.delivered_segments = [dict(text=s.text, start_seconds=s.text_start, end_seconds=s.text_end,
-                                        ambiguous=s.mixed, speaker_change=s.due_turn is not None)
+                                        ambiguous=s.mixed, speaker_change=s.due_turn is not None,
+                                        source_turn=s.start_turn, source_index=s.source_index)
                                    for s in released if s.text]
         outgoing = "".join(s.text for s in released)
 

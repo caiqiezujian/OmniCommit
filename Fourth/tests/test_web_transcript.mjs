@@ -77,98 +77,59 @@ field('saveText').onclick();
 assert.ok(downloaded.endsWith('Next. Okay\n好。\n Weiter.'));
 assert.ok(!downloaded.includes('<|'));
 
-vm.runInContext('speakers = new MeetingSpeakerTranscript("meeting-new"); transcript = []', ctx);
-function commit(src, segments, action = 'DIRECT') {
-  ctx.result = {type:'result', action, src, delivered_segments:segments, display_text:'未提交候选',
-                end_seconds:8, generation_seconds:0};
+// The audio matcher owns speaker identity. The same merged range can include two
+// speakers and results may precede the text, arrive late, or be replayed at EOF.
+vm.runInContext(`turnLog.currentId = "browser-local"; webMeetingId = "meeting-new";
+  turnLog.current = {all: []}; turnLog.append = row => turnLog.current.all.push(row);
+  speakers = new MeetingSpeakerTranscript("probe-session", recordDisplay);
+  speakers.logId = turnLog.currentId; transcript = []`, ctx);
+let turn = 0;
+function commit(src, parts, action = 'DIRECT') {
+  ctx.result = {type:'result', turn:++turn, action, src, delivered_segments:parts, display_text:'未提交候选',
+                end_seconds:turn, generation_seconds:0};
   vm.runInContext('showResult(result)', ctx);
 }
-function arrive(id, eventId, start, end, rows, kind = 'window') {
-  ctx.snapshot = {session_id:id, sample_rate:16000, events:[{event_id:eventId, kind,
-    start_sample:start*16000, end_sample:end*16000,
-    segments:rows.map(([a,b,speaker_id]) => ({start_sample:a*16000, end_sample:b*16000, speaker_id}))}]};
+function part(text, id, start, end, extra = {}) {
+  return {text, speaker_segment_id:id, speaker_status:'pending', start_seconds:start, end_seconds:end, ...extra};
+}
+function arrive(eventId, id, speaker, start, end, reason, session = 'probe-session') {
+  ctx.snapshot = {session_id:session, sample_rate:16000, events:[{event_id:eventId, kind:'probe', source_turn:id,
+    start_sample:start*16000, end_sample:end*16000, speaker_segment_id:id,
+    speaker_number:speaker, speaker_status:speaker ? 'confirmed' : 'pending', reason}]};
   vm.runInContext('showSpeakerUpdate(snapshot)', ctx);
 }
 const labels = () => Array.from(vm.runInContext('transcript.filter(p => typeof p !== "string").map(p => p.label.textContent)', ctx));
-commit('', []);   // Held DIRECT must not leak its raw candidate.
+commit('', []);  // A provisional DIRECT must never appear before delivery.
 assert.deepEqual(labels(), []);
-commit('预算', [{text:'预算', start_seconds:0, end_seconds:1}]);
-commit('可以。', [{text:'可以。', start_seconds:1, end_seconds:2}]);
-commit('OK.', [{text:'OK.', start_seconds:2, end_seconds:3, speaker_change:true}], 'WAIT');
-assert.deepEqual(labels(), ['说话人 1','说话人 2']);
-arrive('previous-meeting', 0, 0, 4, [[0,4,9]]);
-assert.deepEqual(labels(), ['说话人 1','说话人 2']);
-arrive('meeting-new', 0, 0, 4, [[0,2,7],[2,4,1]]);
-assert.deepEqual(labels(), ['说话人 1','说话人 2']);
-field('saveText').onclick();
-assert.equal(downloaded, '说话人 1　预算可以。\n说话人 2　OK.');
-commit('好。', [{text:'好。', start_seconds:3, end_seconds:4}]);
-commit('请继续。', [{text:'请继续。', start_seconds:4, end_seconds:5, ambiguous:true, speaker_change:true}]);
-commit('商品预算', [{text:'商品预算', start_seconds:5, end_seconds:7}]);
+commit('  Wow,', [part('  ', 1, 0, 1), part('Wow,', 1, 0, 1, {speaker_change:true})]);
+commit(' so crisp.', [part(' so crisp.', 1, 1, 2)]);
+assert.deepEqual(labels(), ['说话人待定']);
+arrive(0, 1, 1, 0, 2, '登记第一个声音');
+commit('', []); // the new speaker is held by the ASR merge
+arrive(1, 2, 2, 2, 4, '已核对参考，登记第二位');
+commit('是啊，我刚试了。', [part('是啊，我刚试了。', 2, 2, 5, {speaker_change:true})], 'WAIT');
+commit('新品', [part('新品', 2, 5, 6)]);
+commit('。すごいですね。', [part('。', 2, 6, 7, {ambiguous:true}),
+                         part('すごいですね。', 3, 6, 7, {ambiguous:true, speaker_change:true})]);
 assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定']);
-arrive('meeting-new', 1, 4, 5, [], 'gap');  // no effect on a paragraph's label
-arrive('meeting-new', 2, 5, 8, [[5,7,7],[7,8,1]]);
-assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1']);
-commit('确认了。', [{text:'确认了。', start_seconds:7, end_seconds:8}]); // tail contains the next voice
-assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1']);
-commit('三号', [{text:'三号', start_seconds:8, end_seconds:9, speaker_change:true}]);
-arrive('meeting-new', 3, 8, 9, [[8,9,6]]);
-commit('二号', [{text:'二号', start_seconds:9, end_seconds:10, speaker_change:true}]);
-arrive('meeting-new', 4, 9, 10, [[9,10,1]]);
-assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 1','说话人 3','说话人 2']);
+arrive(2, 3, null, 6, 7, '不足1.5秒');
+arrive(3, 3, 99, 7, 9, '旧场结果', 'previous-meeting');
+assert.equal(labels().at(-1), '说话人待定');
+arrive(3, 3, 3, 7, 9, '目标局部标签首次出现');
+commit('没错。', [part('没错。', 4, 9, 10, {speaker_change:true, speaker_number:2, speaker_status:'confirmed'})]);
+commit('继续。', [part('继续。', 4, 10, 11)]);
+arrive(3, 3, 99, 6, 9, '重复推送');  // final HTTP snapshot replays earlier WS events
+assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人 3','说话人 2']);
 field('saveText').onclick();
-assert.equal(downloaded, '说话人 1　预算可以。\n说话人 2　OK.好。\n说话人 1　请继续。商品预算确认了。\n说话人 3　三号\n说话人 2　二号');
-commit('还在说。', [{text:'还在说。', start_seconds:10, end_seconds:18}]);
-arrive('meeting-new', 5, 10, 18, [[10,18,null]]);
-assert.equal(labels().at(-1), '说话人 2');
-
-// An initial marker labels the first visible speaker. If MOSS misses the
-// first speaker entirely, its first enrolled voice may be the second person.
-vm.runInContext('speakers = new MeetingSpeakerTranscript("missed-first"); transcript = []', ctx);
-commit('  Wow,', [{text:'  ', start_seconds:0, end_seconds:1},
-                   {text:'Wow,', start_seconds:0, end_seconds:1, speaker_change:true}]);
-commit(' it is so crisp.', [{text:' it is so crisp.', start_seconds:1, end_seconds:2}]);
-commit('', []); // two provisional turns were held before the merged release
-commit('', []);
-commit('是啊，我刚试了。', [{text:'是啊，我刚试了。', start_seconds:2, end_seconds:5, speaker_change:true}]);
-commit('新品', [{text:'新品', start_seconds:5, end_seconds:6}]);
-commit('すごいですね。', [{text:'すごいですね。', start_seconds:6, end_seconds:7, speaker_change:true}]);
-commit('没错。', [{text:'没错。', start_seconds:7, end_seconds:8, speaker_change:true}]);
-arrive('missed-first', 0, 0, 8, [[0,2,null],[2,6,1],[6,7,2],[7,8,1]]);
-assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定','说话人 2']);
-arrive('missed-first', 0, 0, 8, [[0,8,1]]); // repeated snapshot
-assert.deepEqual(labels(), ['说话人 1','说话人 2','说话人待定','说话人 2']);
-assert.deepEqual(words.children.slice(-4).map(p => p.textContent), [
-  '说话人 1  Wow, it is so crisp.', '说话人 2是啊，我刚试了。新品', '说话人待定すごいですね。', '说话人 2没错。',
-]);
-field('saveText').onclick();
-assert.ok(downloaded.startsWith('说话人 1　  Wow,'));
-
-// Streaming IDs are final meeting-local numbers. Missing an opening sample
-// must not hide a later ID, and a repeated Omni marker is only diagnostic
-// until the merged text is actually delivered.
-vm.runInContext('speakers = new MeetingSpeakerTranscript("stream", "nemotron"); transcript = []', ctx);
-commit('Wow.', [{text:'Wow.', start_seconds:0, end_seconds:1}]);
-commit('是啊。', [{text:'是啊。', start_seconds:1, end_seconds:2, speaker_change:true}]);
-assert.deepEqual(labels(), ['说话人待定', '说话人待定']);
-arrive('stream', 0, 0, 1, [], 'gap');
-arrive('stream', 1, 1, 2, [[1,2,2]]);
-assert.deepEqual(labels(), ['说话人待定', '说话人 2']);
-commit('', []);
-commit('', [], 'WAIT');
-arrive('stream', 2, 2, 2.5, [[2,2.5,2],[2,2.5,3]]);
-commit('すごいですね。', [{text:'すごいですね。', start_seconds:2, end_seconds:5, speaker_change:true}]);
-assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人待定']); // overlap alone cannot settle ownership
-arrive('stream', 3, 2.5, 3, [[2.5,3,3]]);
-assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人 3']); // no wait for the full merged window
-arrive('stream', 4, 3, 5, [[3,5,3]]);
-arrive('stream', 5, 5, 6, [[5,6,1]]);
-commit('Back.', [{text:'Back.', start_seconds:5, end_seconds:6, speaker_change:true}]);
-commit('再来。', [{text:'再来。', start_seconds:6, end_seconds:7, speaker_change:true}]);
-arrive('stream', 6, 6, 7, [[6,7,2]]);
-assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人 3','说话人 1','说话人 2']);
-field('saveText').onclick();
-assert.equal(downloaded, '说话人待定　Wow.\n说话人 2　是啊。\n说话人 3　すごいですね。\n说话人 1　Back.\n说话人 2　再来。');
+assert.equal(downloaded, '说话人 1　  Wow, so crisp.\n说话人 2　是啊，我刚试了。新品。\n说话人 3　すごいですね。\n说话人 2　没错。继续。');
+field('saveLog').onclick();
+const debug = downloaded.trim().split('\n').map(line => JSON.parse(line));
+assert.ok(debug.length > 5 && debug.every(r => r.meeting_id === 'meeting-new'));
+assert.deepEqual(debug.filter(r => r.事件 === '网页更新编号').map(r => [r.说话段,r.之前编号,r.显示编号,r.当前段落正文]),
+  [[1,null,1,'  Wow, so crisp.'],[3,null,3,'すごいですね。']]);
+assert.ok(debug.some(r => r.事件 === '网页另起一段' && r.说话段 === 3 && r.轮 === 7));
+assert.ok(debug.some(r => r.type === 'speaker_timeline' && r.events[0].reason === '不足1.5秒'));
+assert.ok(!debug.some(r => r.显示编号 === 99 || r.新增显示正文 === '未提交候选'));
 
 // Out-of-band identity updates must never consume the pending audio reply.
 ctx.location = {protocol:'https:', host:'example.test'};

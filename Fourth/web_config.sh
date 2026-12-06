@@ -3,22 +3,17 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
-# 实时说话人编号。下载 nvidia/Nemotron-3-Diarization 的完整 Transformers 目录后在这里填写。
-# 填写后网页优先使用 NVIDIA，每场独立跟踪最多 8 人。0.64 秒是模型缓冲时间。
-NEMOTRON_MODEL_DIR=''
-# 按 Fourth/README.md 一次性创建独立环境后，通常只需填上面的模型目录。
-NEMOTRON_PYTHON='/data/yb/venvs/nemotron-diarize/bin/python'
-# cuda:0 指子进程可见的第一张卡。留空卡号继承上面 Omni 的卡，也可以指定另一张卡。
-NEMOTRON_DEVICE=cuda:0
-NEMOTRON_CUDA_VISIBLE_DEVICES=''
-
-# 兼容已有 MOSS 配置。仅在 NVIDIA 模型目录为空时使用；两个目录都留空则关闭编号。
+# 填写完整的 MOSS-Transcribe-Diarize 本地模型目录即可启用会议内编号，留空关闭。
 MOSS_MODEL_DIR=''
+# 每次编号优先收集的当前音频秒数，支持 1～3。模型排队、计算时间另计。
+MOSS_PROBE_SECONDS=2
 # 安装了官方 moss_transcribe_diarize 包和兼容 Transformers 的 Python 解释器。
 MOSS_PYTHON=''
-# 默认在 CPU 上运行。分配独立 GPU 时，例如填 cuda:0 和容器中的空闲卡号 1。
-MOSS_DEVICE=cpu
+# 默认与 Fourth 同卡。子进程内 cuda:0 是第一张可见的卡；另卡部署可在下一行填写卡号。
+MOSS_DEVICE=cuda:0
 MOSS_CUDA_VISIBLE_DEVICES=''
+# Fourth 的 vLLM 显存预算比例，同卡部署时给 MOSS 留出空间。
+WEB_GPU_MEMORY_UTILIZATION=0.80
 
 # 连续自然 WAIT 达到阈值时，在当轮复核这些音频，模型也可以继续给 WAIT。
 RECOVERY_ENABLED=true
@@ -39,7 +34,7 @@ WEB_BATCH_SIZE="$WEB_MAX_SESSIONS"
 
 # 日志按会话保存，目录留空关闭落盘。detailed 模式额外写模型输入输出和解码时序。
 WEB_DEBUG_DIR='logs/web-debug'
-WEB_EVENT_LOG_MODE=readable
+WEB_EVENT_LOG_MODE=detailed  # web-debug.jsonl 串联逐轮转录、编号依据和服务交付
 # true 开启连续 WAIT 触发的音频留档。false 时网页服务仅写日志，不自动写 WAV。
 WEB_SAVE_WAIT_AUDIO=false
 
@@ -49,7 +44,9 @@ SILERO_VAD_MODEL=''
 SILERO_QUIET_THRESHOLD=0.10
 
 WEB_ARGS=(
+  --moss-probe-seconds "$MOSS_PROBE_SECONDS"
   --backend vllm
+  --gpu-memory-utilization "$WEB_GPU_MEMORY_UTILIZATION"
   --protocol speaker
   --chunk-ms 1000
   --window-seconds 60

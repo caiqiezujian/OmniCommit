@@ -4,11 +4,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if (( $# == 0 )); then
   source ./web_config.sh
   export CUDA_VISIBLE_DEVICES
-  if [[ -n ${NEMOTRON_MODEL_DIR:-} ]]; then
-    WEB_ARGS+=(--nemotron-model-dir "$NEMOTRON_MODEL_DIR" --nemotron-device "${NEMOTRON_DEVICE:-cuda:0}")
-    if [[ -n ${NEMOTRON_PYTHON:-} ]]; then WEB_ARGS+=(--nemotron-python "$NEMOTRON_PYTHON"); fi
-    if [[ -n ${NEMOTRON_CUDA_VISIBLE_DEVICES:-} ]]; then WEB_ARGS+=(--nemotron-cuda-visible-devices "$NEMOTRON_CUDA_VISIBLE_DEVICES"); fi
-  elif [[ -n ${MOSS_MODEL_DIR:-} ]]; then
+  if [[ -n ${MOSS_MODEL_DIR:-} ]]; then
     WEB_ARGS+=(--moss-model-dir "$MOSS_MODEL_DIR" --moss-device "${MOSS_DEVICE:-cpu}")
     if [[ -n ${MOSS_PYTHON:-} ]]; then WEB_ARGS+=(--moss-python "$MOSS_PYTHON"); fi
     if [[ -n ${MOSS_CUDA_VISIBLE_DEVICES:-} ]]; then WEB_ARGS+=(--moss-cuda-visible-devices "$MOSS_CUDA_VISIBLE_DEVICES"); fi

@@ -55,21 +55,25 @@ def load_model(model_path, device_name):
             )}, generation_config=config)
         return output[0][prompt_len:]
 
-    def infer(samples):
+    def infer(samples, *, include_raw=False):
         generated = generate(samples, generation)
-        if len(generated) >= generation.max_new_tokens:
-            raise ValueError("MOSS reached its output token limit")
         text = processor.tokenizer.decode(generated, skip_special_tokens=True).strip()
-        segments = []
-        for item in parse_transcript(text):
-            if not math.isfinite(item.start) or not math.isfinite(item.end) or item.end <= item.start:
-                raise ValueError("MOSS produced an invalid segment timestamp")
-            # The gallery needs the original boundaries to detect unsafe matches.
-            # Keep unattributed regions too, since they may overlap a reference.
-            segments.append({"start": item.start, "end": item.end, "speaker": item.speaker})
-        if text and not segments:
-            raise ValueError("MOSS produced output without parseable timed segments")
-        return segments
+        try:
+            if len(generated) >= generation.max_new_tokens:
+                raise ValueError("MOSS reached its output token limit")
+            segments = []
+            for item in parse_transcript(text):
+                if not math.isfinite(item.start) or not math.isfinite(item.end) or item.end <= item.start:
+                    raise ValueError("MOSS produced an invalid segment timestamp")
+                # Preserve original boundaries, including unattributed/overlapping speech.
+                segments.append({"start": item.start, "end": item.end, "speaker": item.speaker})
+            if text and not segments:
+                raise ValueError("MOSS produced output without parseable timed segments")
+        except (ValueError, TypeError) as exc:
+            if include_raw:
+                return {"segments": [], "raw_text": text, "parse_error": str(exc)}
+            raise
+        return {"segments": segments, "raw_text": text} if include_raw else segments
 
     # Load success alone does not verify the audio processor and CUDA kernels.
     # Run one token on synthetic PCM before telling the server that MOSS is ready.
@@ -80,7 +84,7 @@ def load_model(model_path, device_name):
     return infer
 
 
-def main(model_path, device):
+def main(model_path, device, mode=None):
     # Third-party model code can print to stdout, including from native code.
     # Reserve a private copy of the protocol fd and redirect ordinary stdout.
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", newline="\n") as replies:
@@ -107,7 +111,10 @@ def main(model_path, device):
                         ) from exc
                 if size:
                     samples = np.frombuffer(raw, dtype="<f4").copy()
-                    response = {"segments": infer(samples)}
+                    if mode == "--include-raw":
+                        response = infer(samples, include_raw=True)
+                    else:
+                        response = {"segments": infer(samples)}
                 else:
                     from importlib.metadata import version
                     response = {"runtime": {"python": sys.version.split()[0], "device": device,

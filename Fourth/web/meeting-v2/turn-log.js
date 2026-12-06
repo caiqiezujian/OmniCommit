@@ -41,7 +41,8 @@ function gapMessage(row) {
 }
 
 function logHeading(row) {
-  if (row.type === 'speaker_timeline') return row.speaker_provider === 'nemotron' ? 'NVIDIA 说话人编号' : 'MOSS 说话人编号';
+  if (row.type === 'web_display') return row.事件 + (row.段落 ? ' · 段落 ' + row.段落 : '');
+  if (row.type === 'speaker_timeline') return 'MOSS 判断 · ' + (row.events?.length || 0) + ' 条记录';
   if (row.type !== 'result') return row.type;
   const fields = ['第 ' + row.turn + ' 轮'];
   const audioLabel = row.event === 'audio' ? '本轮新增音频 · ' : '';
@@ -146,6 +147,13 @@ function logEntry(row, review, sessionId) {
       sent.textContent = row.src && row.src === row.display_text ? '本轮正文已上屏' : logDelivery(row);
       output.append(sent);
     }
+  } else if (row.type === 'web_display') {
+    output.textContent = [row.显示标签 ?? (row.显示编号 ? '说话人 ' + row.显示编号 : ''), row.新增显示正文 ?? row.当前段落正文 ?? ''].filter(Boolean).join('　');
+  } else if (row.type === 'speaker_timeline') {
+    output.textContent = (row.events || []).map(ev => {
+      const label = ev.speaker_number ? '说话人 ' + ev.speaker_number : '待定';
+      return '说话段 ' + (ev.speaker_segment_id ?? '—') + ' · ' + label + (ev.reason ? ' · ' + ev.reason : '');
+    }).join(' / ');
   } else {
     output.textContent = row.text ?? row.error ?? row.op ?? row.action ?? '';
   }

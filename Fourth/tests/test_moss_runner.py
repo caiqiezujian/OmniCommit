@@ -137,9 +137,17 @@ def test_official_processor_and_parser_contract_for_in_memory_audio(monkeypatch,
     assert processor.tokenizer.decode.call_args.args[0].tolist() == [2, 3]
     upstream.parse_transcript.assert_called_once_with("output with timestamps")
     assert transformers.AutoModelForCausalLM.from_pretrained.call_args.kwargs["local_files_only"]
+    calls = model.generate.call_count
+    diagnostic = infer(pcm, include_raw=True)
+    assert diagnostic["raw_text"] == "output with timestamps"
+    assert diagnostic["segments"][0] == {"start": 0., "end": .75, "speaker": "S01"}
+    assert model.generate.call_count == calls + 1
     upstream.parse_transcript.return_value = []
     with pytest.raises(ValueError, match="without parseable timed segments"):
         infer(pcm)
+    diagnostic = infer(pcm, include_raw=True)
+    assert diagnostic["raw_text"] == "output with timestamps" and not diagnostic["segments"]
+    assert "without parseable timed segments" in diagnostic["parse_error"]
     processor.tokenizer.decode.return_value = ""
     assert infer(pcm) == []
 

@@ -79,3 +79,93 @@ def test_duplicate_reports_are_collapsed_and_two_clear_voices_can_enroll_in_one_
     gallery = MossSpeakerGallery()
     assert gallery.identify(audio(.2, 4), reply((0, 2, "A"), (0, 2, "A"), (2, 4, "B"))) == [
         dict(start=0., end=2., speaker_id=1), dict(start=2., end=4., speaker_id=2)]
+
+
+@pytest.mark.parametrize(("target_label", "expected_id"), [("B", 1), ("C", 3)])
+def test_web_second_switch_compares_actual_replayed_references(target_label, expected_id):
+    gallery = MossSpeakerGallery()
+    first = gallery.identify_turn(audio(.1), reply((0, 2, "C")), start_sample=16000)
+    assert (first["decision"], first["speaker_id"]) == ("new", 1)
+    second = gallery.identify_turn(audio(.2), reply((0, 2, "B"), (2.5, 4.5, "A")), start_sample=64000)
+    assert second["speaker_id"] == 2
+
+    class Inference:
+        def with_diagnostics(self, joined):
+            np.testing.assert_array_equal(joined, np.concatenate([
+                audio(.1), audio(0, .5), audio(.2), audio(0, .5), audio(.3)]))
+            rows = reply((0, 2, "B"), (2.5, 4.5, "A"), (5, 7, target_label))(joined)
+            return {"segments": rows, "raw_text": "raw model reply"}
+
+    outcome = gallery.identify_turn(audio(.3), Inference(), start_sample=160000)
+    assert outcome["speaker_id"] == expected_id
+    assert outcome["decision"] == ("known" if expected_id == 1 else "new")
+    assert outcome["segments"] == [dict(start_sample=160000, end_sample=192000, speaker_id=expected_id)]
+    audit = outcome["diagnostics"]
+    assert audit["MOSS原始输出"] == "raw model reply"
+    assert [(ref["会议编号"], ref["原音频_s"], ref["拼接输入_s"], ref["命中局部标签"], ref["结果"])
+            for ref in audit["参考音频"]] == [(1, [1, 3], [0, 2], ["B"], "已匹配"),
+                                         (2, [4, 6], [2.5, 4.5], ["A"], "已匹配")]
+    assert audit["本轮原音频_s"] == [10, 12]
+    assert audit["本轮拼接输入_s"] == [5, 7]
+
+
+def test_web_incomplete_reference_or_overlap_does_not_consume_an_id():
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1), reply((0, 2, "A")), start_sample=0)
+    for rows in [((2.5, 4.5, "B"),), ((0, 2, "A"), (2.5, 4.5, "B"), (2.5, 4.5, "C"))]:
+        outcome = gallery.identify_turn(audio(.2), reply(*rows), start_sample=48000)
+        assert outcome["decision"] == "pending" and not outcome["segments"]
+        assert outcome["reason"]
+    assert gallery.identify_turn(audio(.2), reply((0, 2, "A"), (2.5, 4.5, "B")),
+                                 start_sample=96000)["speaker_id"] == 2
+
+
+def test_web_mid_turn_boundary_requires_evidence_and_uses_only_clean_tail():
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1), reply((0, 2, "A")), start_sample=0)
+    short = gallery.identify_turn(audio(.2, 1), reply((0, 2, "A"), (2.5, 3.5, "A")),
+                                  start_sample=64000, target="tail")
+    assert short["decision"] == "pending"  # Can't time a boundary from a single MOSS label.
+    result = gallery.identify_turn(audio(.2, 3), reply((0, 2, "A"), (2.5, 3.75, "A"), (3.75, 5.5, "B")),
+                                   start_sample=64000, target="tail")
+    assert result["speaker_id"] == 2 and result["diagnostics"]["新增参考原音频_s"] == [5.25, 7]
+    assert result["segments"] == [dict(start_sample=84000, end_sample=112000, speaker_id=2)]
+    # A known returning voice can be recognized from a shorter sample.
+    known = gallery.identify_turn(audio(.1, 1), reply((0, 2, "X"), (2.5, 4.25, "Y"), (4.75, 5.5, "X")),
+                                  start_sample=112000)
+    assert known["speaker_id"] == 1
+
+
+def test_short_clean_opening_can_anchor_one_and_must_be_heard_on_reference_replay():
+    gallery = MossSpeakerGallery()
+    first = gallery.identify_turn(audio(.1, .8), reply((0, .8, "A")), start_sample=0, segment_number=1)
+    assert first["speaker_id"] == 1
+    # 0.53 out of 0.8 s exceeds 65%, but doesn't supply the needed 0.6 s.
+    weak = gallery.identify_turn(audio(.2), reply((0, .53, "X"), (1.3, 3.3, "Y")),
+                                 start_sample=16000, segment_number=2)
+    assert weak["speaker_id"] is None and weak["diagnostics"]["参考音频"][0]["结果"] == "参考覆盖不足"
+    second = gallery.identify_turn(audio(.2), reply((0, .7, "X"), (1.3, 3.3, "Y")),
+                                   start_sample=16000, segment_number=2)
+    assert (second["decision"], second["speaker_id"]) == ("new", 2)
+
+
+def test_unusable_opening_reserves_one_and_known_second_remains_identifiable():
+    gallery = MossSpeakerGallery()
+    first = gallery.identify_turn(audio(.1, .3), reply((0, .3, "A")), start_sample=0, segment_number=1)
+    assert first["speaker_id"] is None
+    # First probe of the second speaker is short. Retry still uses Omni's
+    # SECOND segment index, so the first acoustic reference can safely be #2.
+    short = gallery.identify_turn(audio(.2), reply((.1, 1.3, "A")), start_sample=16000, segment_number=2)
+    assert short["speaker_id"] is None
+    second = gallery.identify_turn(audio(.2, 3), reply((.1, 2.1, "A")), start_sample=16000, segment_number=2)
+    assert (second["decision"], second["speaker_id"]) == ("opening_order", 2)
+    third = gallery.identify_turn(audio(.3), reply((0, 2, "X"), (2.5, 4.5, "Y")),
+                                  start_sample=64000, segment_number=3)
+    assert third["speaker_id"] is None and "1号或新人" in third["reason"]
+    returning = gallery.identify_turn(audio(.2), reply((0, 2, "Z"), (2.5, 4.5, "Z")),
+                                      start_sample=96000, segment_number=4)
+    assert (returning["decision"], returning["speaker_id"]) == ("known", 2)
+    assert returning["diagnostics"]["参考音频"][0]["会议编号"] == 2
+    skipped = MossSpeakerGallery().identify_turn(audio(.3), reply((0, 2, "Y")), start_sample=32000,
+                                                 segment_number=3)
+    assert skipped["speaker_id"] is None
