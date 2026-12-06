@@ -321,6 +321,31 @@ RECOVERY_WAIT_TURNS=5
 
 网页与 HTTP 共用正式会议的提交规则。配置默认在新人开口后暂存两轮，到期合并解码；连续三轮提交相同内容时复核；单轮短语连续重复十次时提前停止；普通和强制解码上限均为 64 token。逐轮诊断可以显示候选正文，转录面板只采用最终交付。 `WEB_MAX_SESSIONS=1` 可改为 2 或更大；`WEB_BATCH_SIZE` 控制 vLLM 同时处理的序列数。[WEB 配置](web_config.sh) · [工程场景手册](HTTP_ENGINEERING_SCENARIOS.md)
 
+#### 网页实时说话人编号（NVIDIA）
+
+在 `Fourth/web_config.sh` 的 `NEMOTRON_MODEL_DIR=''` 填入本地 **nvidia/Nemotron-3-Diarization** 的 Transformers 模型目录，里面应有模型配置、处理器配置和 safetensors 权重。该项留空时沿用已有的 MOSS 设置。两者都为空时网页只做转录。[官方权重](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/main)
+
+在运行网页的 Flex_web 容器里一次性准备独立解释器。用容器内能导入 CUDA PyTorch 的 Python 创建环境，复用容器里的 PyTorch。下列路径对应配置默认值。
+
+~~~bash
+python3 -m venv --system-site-packages /data/yb/venvs/nemotron-diarize
+/data/yb/venvs/nemotron-diarize/bin/python -m pip install 'transformers==5.26.0'
+/data/yb/venvs/nemotron-diarize/bin/python -c 'import torch; from transformers import Nemotron3DiarizationProcessor, Nemotron3DiarizationForAudioFrameClassification; print(torch.__version__, torch.cuda.is_available())'
+~~~
+
+示例配置如下。使用现成的兼容环境时，直接把 `NEMOTRON_PYTHON` 改成那个环境的解释器。子进程默认与 Omni 共用当前可见 GPU。要用另一张卡，将 `NEMOTRON_CUDA_VISIBLE_DEVICES` 填成容器里的卡号，子进程内仍用 `cuda:0`。
+
+~~~bash
+NEMOTRON_MODEL_DIR='/data/models/Nemotron-3-Diarization'
+NEMOTRON_PYTHON='/data/yb/venvs/nemotron-diarize/bin/python'
+NEMOTRON_DEVICE=cuda:0
+NEMOTRON_CUDA_VISIBLE_DEVICES=''
+~~~
+
+从仓库根目录运行 `bash Fourth/start_server.sh`。访问网页服务的 `/health`，看到 `speaker_provider` 为 `nemotron` 且 `speaker_model.state` 为 `ready`，表示权重和流式推理已试跑成功。加载失败时可以从 `speaker_model.error` 查看原因。
+
+麦克风、电脑声音和文件播放共用同一流程。每秒新音频同时送给 Omni 和说话人模型，Omni 输出 `WAIT` 时也继续判断声音。模型以 0.64 秒缓冲档跟踪本场最多 8 人，网页按发言对应的音频时段取编号。比如第 14 轮出现换人、第 16 轮释放合并正文，若在这段音频内已认出 3 号，第 16 轮便直接显示「说话人 3」。两人抢话时，网页用能够区分的单人声音判断，证据暂时不足就先显示正文，证据到达后更新编号。[官方流式推理说明](https://huggingface.co/nvidia/Nemotron-3-Diarization#transformers-usage)
+
 #### 用已有 MOSS 模型显示会议内说话人编号
 
 在网页自己的 `Fourth/web_config.sh` 中填写 MOSS 的本地权重和解释器。下面以 Fourth 在 GPU 6、MOSS 使用容器中另一张卡 1 为例。MOSS 子进程只看见卡 1，因此进程内的设备写作 `cuda:0`。路径替换为部署机器上的实际值。
@@ -383,7 +408,7 @@ python3 ASR-GSPO/repair_tokenizer.py "$MODEL" --apply
 
 网页中选择「电脑声音」并点击「开始转录」，在浏览器弹窗选中正在播放的标签页或系统支持的屏幕来源，勾选共享音频。声音来自访问网页的电脑，通过同一端口的 WSS 发送。网页也支持麦克风、音视频文件、文件起止时间和会议上下文窗口设置。[Chrome 共享音频说明](https://developer.chrome.com/docs/web-platform/screen-sharing-controls#the_systemaudio_option)
 
-健康检查中的 `action_protocol=speaker` 表示 Fourth 使用换人标记划分发言。会内编号另由已启用的 MOSS 提供。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
+健康检查中的 `action_protocol=speaker` 表示 Fourth 使用换人标记划分发言。网页会内编号由配置的 NVIDIA 或 MOSS 模型提供。通过 `--window-seconds`、`--discard-seconds` 配置滚动上下文。推荐和训练使用相同步长。
 
 提供给其他程序的 HTTP 接口仍返回 `{"src":"本包新增正文"}`。服务命令、日志和调用方式见 [HTTP API](HTTP_API.md)。
 

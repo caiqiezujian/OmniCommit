@@ -3,7 +3,16 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
-# 填写完整的 MOSS-Transcribe-Diarize 本地模型目录即可启用会议内编号，留空关闭。
+# 实时说话人编号。下载 nvidia/Nemotron-3-Diarization 的完整 Transformers 目录后在这里填写。
+# 填写后网页优先使用 NVIDIA，每场独立跟踪最多 8 人。0.64 秒是模型缓冲时间。
+NEMOTRON_MODEL_DIR=''
+# 按 Fourth/README.md 一次性创建独立环境后，通常只需填上面的模型目录。
+NEMOTRON_PYTHON='/data/yb/venvs/nemotron-diarize/bin/python'
+# cuda:0 指子进程可见的第一张卡。留空卡号继承上面 Omni 的卡，也可以指定另一张卡。
+NEMOTRON_DEVICE=cuda:0
+NEMOTRON_CUDA_VISIBLE_DEVICES=''
+
+# 兼容已有 MOSS 配置。仅在 NVIDIA 模型目录为空时使用；两个目录都留空则关闭编号。
 MOSS_MODEL_DIR=''
 # 安装了官方 moss_transcribe_diarize 包和兼容 Transformers 的 Python 解释器。
 MOSS_PYTHON=''

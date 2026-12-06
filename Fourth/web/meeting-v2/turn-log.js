@@ -41,7 +41,7 @@ function gapMessage(row) {
 }
 
 function logHeading(row) {
-  if (row.type === 'speaker_timeline') return 'MOSS 说话人编号';
+  if (row.type === 'speaker_timeline') return row.speaker_provider === 'nemotron' ? 'NVIDIA 说话人编号' : 'MOSS 说话人编号';
   if (row.type !== 'result') return row.type;
   const fields = ['第 ' + row.turn + ' 轮'];
   const audioLabel = row.event === 'audio' ? '本轮新增音频 · ' : '';

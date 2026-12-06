@@ -197,7 +197,7 @@ class Channel {
       const pending = this.pending;
       try {
         const row = JSON.parse(event.data);
-        // Background MOSS updates can arrive during a request or between two.
+        // Background speaker updates can arrive during a request or between two.
         if (row.type === "speaker_timeline") {
           try { onEvent(row, null); }
           catch (error) { console.warn("Could not apply speaker timeline", error); }
@@ -230,13 +230,14 @@ function showSpeakerUpdate(snapshot) {
   speakers.update(snapshot);
   const updates = (snapshot.events || []).filter(ev => ev.event_id > previous && ev.event_id <= speakers.lastEvent);
   if (speakers.logId && speakers.logId === turnLog.currentId && updates.length) {
-    turnLog.append({type: "speaker_timeline", session_id: speakers.id, sample_rate: speakers.rate, events: updates});
+    turnLog.append({type: "speaker_timeline", speaker_provider: speakers.provider, session_id: speakers.id,
+      sample_rate: speakers.rate, events: updates});
   }
   const gap = updates.find(event => event.kind === "gap");
   if (gap) {
     const notice = $("speakerNotice");
     notice.textContent = gap.reason === "model_unavailable"
-      ? "MOSS 模型加载失败，正文仍在转录。可在服务的 /health 查看加载错误。"
+      ? "说话人模型暂不可用，正文仍在转录。可在服务的 /health 查看错误。"
       : "部分音频缺少说话人识别结果，未能确认的发言段显示为待定。";
     notice.hidden = false;
   }
@@ -552,9 +553,9 @@ $("start").onclick = async () => {
     transcript = [];
     currentParagraph = null;
     speakers = ready.speaker_timeline_enabled && ready.speaker_session_id
-      ? new MeetingSpeakerTranscript(ready.speaker_session_id) : null;
+      ? new MeetingSpeakerTranscript(ready.speaker_session_id, ready.speaker_provider) : null;
     if (speakers) speakers.logId = turnLog.currentId;
-    const noSpeakerSession = health.moss_speaker_timeline_enabled && !speakers;
+    const noSpeakerSession = (health.speaker_timeline_enabled || health.moss_speaker_timeline_enabled) && !speakers;
     $("speakerNotice").textContent = noSpeakerSession ? "本场未获得说话人编号，正文仍可正常转录。" : "";
     $("speakerNotice").hidden = !noSpeakerSession;
     gapCount = 0;
@@ -603,8 +604,9 @@ fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
   }
   health = info;
   const protocol = info.action_protocol === "speaker" ? "说话人切换" : info.action_protocol === "explicit" ? "显式动作" : "纯正文";
-  const speakerHealth = info.moss_model?.state === "failed" ? "说话人编号暂不可用" :
-    info.moss_speaker_timeline_enabled ? "会议说话人编号已开启" : protocol;
+  const speakerHealth = (info.speaker_model || info.moss_model)?.state === "failed" ? "说话人编号暂不可用" :
+    info.speaker_provider === "nemotron" && info.speaker_timeline_enabled ? "实时说话人编号已开启（NVIDIA）" :
+    info.moss_speaker_timeline_enabled ? "会议说话人编号已开启（MOSS）" : protocol;
   $("health").textContent = [info.backend, speakerHealth,
     info.silence_gate === "silero" ? "静音过滤已开启（Silero）" : "静音过滤已关闭",
     info.gap_recovery ? `连续 WAIT 恢复已开启（${info.recovery_wait_turns} 轮）` : "连续 WAIT 恢复已关闭",

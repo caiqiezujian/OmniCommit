@@ -144,6 +144,32 @@ assert.deepEqual(words.children.slice(-4).map(p => p.textContent), [
 field('saveText').onclick();
 assert.ok(downloaded.startsWith('说话人 1　  Wow,'));
 
+// Streaming IDs are final meeting-local numbers. Missing an opening sample
+// must not hide a later ID, and a repeated Omni marker is only diagnostic
+// until the merged text is actually delivered.
+vm.runInContext('speakers = new MeetingSpeakerTranscript("stream", "nemotron"); transcript = []', ctx);
+commit('Wow.', [{text:'Wow.', start_seconds:0, end_seconds:1}]);
+commit('是啊。', [{text:'是啊。', start_seconds:1, end_seconds:2, speaker_change:true}]);
+assert.deepEqual(labels(), ['说话人待定', '说话人待定']);
+arrive('stream', 0, 0, 1, [], 'gap');
+arrive('stream', 1, 1, 2, [[1,2,2]]);
+assert.deepEqual(labels(), ['说话人待定', '说话人 2']);
+commit('', []);
+commit('', [], 'WAIT');
+arrive('stream', 2, 2, 2.5, [[2,2.5,2],[2,2.5,3]]);
+commit('すごいですね。', [{text:'すごいですね。', start_seconds:2, end_seconds:5, speaker_change:true}]);
+assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人待定']); // overlap alone cannot settle ownership
+arrive('stream', 3, 2.5, 3, [[2.5,3,3]]);
+assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人 3']); // no wait for the full merged window
+arrive('stream', 4, 3, 5, [[3,5,3]]);
+arrive('stream', 5, 5, 6, [[5,6,1]]);
+commit('Back.', [{text:'Back.', start_seconds:5, end_seconds:6, speaker_change:true}]);
+commit('再来。', [{text:'再来。', start_seconds:6, end_seconds:7, speaker_change:true}]);
+arrive('stream', 6, 6, 7, [[6,7,2]]);
+assert.deepEqual(labels(), ['说话人待定', '说话人 2','说话人 3','说话人 1','说话人 2']);
+field('saveText').onclick();
+assert.equal(downloaded, '说话人待定　Wow.\n说话人 2　是啊。\n说话人 3　すごいですね。\n说话人 1　Back.\n说话人 2　再来。');
+
 // Out-of-band identity updates must never consume the pending audio reply.
 ctx.location = {protocol:'https:', host:'example.test'};
 ctx.WebSocket = class {

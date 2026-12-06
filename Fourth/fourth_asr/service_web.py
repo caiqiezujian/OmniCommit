@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
                max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10,
                repetition_turns=DEFAULT_REPETITION_TURNS, repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT,
-               speaker_delay_enabled=True, speaker_delay_turns=2, moss_runner_factory=None,
+               speaker_delay_enabled=True, speaker_delay_turns=2, moss_runner_factory=None, nemotron_runner_factory=None,
                debug_dir=None, debug_model=None, event_log_mode="readable", save_wait_audio=False):
     if auto_reference_factory is not None:
         raise ValueError("Fourth reports speaker changes without identity references")
@@ -45,8 +45,9 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     active = set()
     backend = None
     vad_model = None
-    moss_shadow = None
-    moss_error = None
+    speaker_timeline = None
+    speaker_error = None
+    speaker_provider = "nemotron" if nemotron_runner_factory else ("moss" if moss_runner_factory else None)
     recovery = options.protocol in ("explicit", "speaker") and options.enable_recovery
     protocol_settings = {"action_protocol": options.protocol, "gap_recovery": recovery,
                          "gap_asr": "omni" if recovery else "disabled",
@@ -72,7 +73,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal backend, vad_model, moss_shadow, moss_error
+        nonlocal backend, vad_model, speaker_timeline, speaker_error
         async def expire_uploads():
             while True:
                 await asyncio.sleep(60)
@@ -84,11 +85,15 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 vad_model = await asyncio.get_running_loop().run_in_executor(
                     executor, partial(SileroVadModel, silero_vad_model, quiet_threshold=silero_quiet_threshold))
             backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
-            if moss_runner_factory is not None:
+            if speaker_provider:
                 try:
-                    moss_shadow = MossShadow(moss_runner_factory(), max_sessions=max(4, max_sessions * 2))
+                    if speaker_provider == "nemotron":
+                        from .nemotron_shadow import NemotronShadow
+                        speaker_timeline = NemotronShadow(nemotron_runner_factory(), max_sessions=max(4, max_sessions * 2))
+                    else:
+                        speaker_timeline = MossShadow(moss_runner_factory(), max_sessions=max(4, max_sessions * 2))
                 except Exception as exc:
-                    moss_error = str(exc)
+                    speaker_error = str(exc)
                     logger.exception("Could not start optional Web speaker timeline")
             expiry_task = asyncio.create_task(expire_uploads())
             yield
@@ -98,8 +103,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 await asyncio.gather(expiry_task, return_exceptions=True)
             # In-flight generation finishes before shutdown; no model racing.
             executor.shutdown(wait=True, cancel_futures=True)
-            if moss_shadow is not None:
-                await asyncio.to_thread(moss_shadow.close)
+            if speaker_timeline is not None:
+                await asyncio.to_thread(speaker_timeline.close)
             if hasattr(backend, "close"):
                 await asyncio.to_thread(backend.close)
             media_store.close()
@@ -116,6 +121,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @app.get("/health")
     async def health():
+        if speaker_timeline is not None:
+            speaker_status = speaker_timeline.model_status()
+        elif speaker_error:
+            speaker_status = {"state": "failed", "error": speaker_error}
+        else:
+            speaker_status = {"state": "disabled"}
         return JSONResponse({"ready": backend is not None and getattr(backend, "ready", True),
                 "protocol": "fourth", "active_sessions": len(active),
                 "max_sessions": max_sessions, "chunk_seconds": options.chunk_seconds,
@@ -128,14 +139,15 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 "native_mm_processor_cache": getattr(backend, "mm_processor_cache_gb", 0) > 0,
                 "manual_kv_reuse": False, "file_input": bool(shutil.which("ffmpeg")),
                 "automatic_reference": "disabled",
-                "moss_speaker_timeline_enabled": moss_shadow is not None,
-                "moss_model": moss_shadow.model_status() if moss_shadow else
-                              ({"state": "failed", "error": moss_error} if moss_error else {"state": "disabled"}),
+                "speaker_provider": speaker_provider, "speaker_timeline_enabled": speaker_status["state"] in ("loading", "ready"),
+                "speaker_model": speaker_status,
+                "moss_speaker_timeline_enabled": speaker_provider == "moss" and speaker_timeline is not None,
+                "moss_model": speaker_status if speaker_provider == "moss" else {"state": "disabled"},
                 **window_settings(options), **protocol_settings}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/speakers/{session_id}")
-    async def speaker_timeline(session_id: str):
-        snapshot = moss_shadow.snapshot(session_id) if moss_shadow else None
+    async def get_speaker_timeline(session_id: str):
+        snapshot = speaker_timeline.snapshot(session_id) if speaker_timeline else None
         return JSONResponse(snapshot if snapshot else {"detail": "Speaker timeline unavailable"},
                             status_code=200 if snapshot else 404, headers={"Cache-Control": "no-store"})
 
@@ -201,13 +213,16 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 while True:
                     await changed.wait()
                     changed.clear()
-                    snapshot = moss_shadow.snapshot(speaker_session)
+                    if speaker_provider == "nemotron":
+                        snapshot = speaker_timeline.snapshot(speaker_session, since_event=next_id)
+                    else:
+                        snapshot = speaker_timeline.snapshot(speaker_session)
                     if snapshot is None:
                         return
                     events = [e for e in snapshot["events"] if e["event_id"] >= next_id]
                     if events:
                         await send(dict(type="speaker_timeline", session_id=speaker_session,
-                                        sample_rate=snapshot["sample_rate"], events=events))
+                                        speaker_provider=speaker_provider, sample_rate=snapshot["sample_rate"], events=events))
                         next_id = snapshot["next_event"]
             except (WebSocketDisconnect, RuntimeError, OSError):
                 return
@@ -215,7 +230,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         def finish_speaker_audio():
             if speaker_session is not None:
                 try:
-                    moss_shadow.finish(speaker_session)
+                    speaker_timeline.finish(speaker_session)
                 except Exception:
                     logger.exception("Could not finalize optional Web speaker timeline")
 
@@ -224,7 +239,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             if speaker_session is None:
                 return
             try:
-                moss_shadow.feed(speaker_session, pcm)
+                speaker_timeline.feed(speaker_session, pcm)
             except Exception:
                 logger.exception("Stopping optional Web speaker timeline after an audio gap")
                 finish_speaker_audio()
@@ -268,17 +283,18 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             session = meeting.session
             active.add(meeting.meeting_id)
             admitted = True
-            if moss_shadow is not None:
+            if speaker_timeline is not None:
                 try:
                     archive = meeting.archive
                     def speaker_event(event):
                         loop.call_soon_threadsafe(changed.set)
                         if archive is not None:
-                            archive.speaker_window(event)
-                    speaker_session = moss_shadow.start_session(speaker_event)
+                            archive.speaker_window(event, provider=speaker_provider)
+                    speaker_session = speaker_timeline.start_session(speaker_event)
                 except Exception:
                     logger.exception("Could not start optional speaker numbering for this Web session")
             await send({"type": "ready", "protocol": "fourth", "meeting_id": meeting.meeting_id,
+                "speaker_provider": speaker_provider,
                 "speaker_timeline_enabled": speaker_session is not None, "speaker_session_id": speaker_session,
                 "chunk_seconds": options.chunk_seconds,
                 **({"file_start_seconds": cursor.start_seconds, "file_end_seconds": cursor.end_seconds}

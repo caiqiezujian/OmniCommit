@@ -1,8 +1,33 @@
-// A speaking turn starts only at a delivered Omni change. MOSS windows supply
-// evidence about the identity of that whole turn on the session's audio clock.
+// Count only single-speaker audio when assigning a number to Omni's words.
+// Two active channels in the same interval can genuinely be talking together.
+function singleSpeakerIntervals(segments) {
+  const edges = [];
+  for (const {start_sample, end_sample, speaker_id} of segments) {
+    if (end_sample > start_sample) {
+      edges.push([start_sample, speaker_id, 1], [end_sample, speaker_id, -1]);
+    }
+  }
+  edges.sort((a, b) => a[0] - b[0]);
+  const intervals = [], active = new Map();
+  let previous;
+  for (const [at, id, delta] of edges) {
+    if (at > previous && active.size === 1) {
+      intervals.push({start_sample: previous, end_sample: at, speaker_id: active.keys().next().value});
+    }
+    const count = (active.get(id) || 0) + delta;
+    if (count) active.set(id, count);
+    else active.delete(id);
+    previous = at;
+  }
+  return intervals;
+}
+
+// Only a delivered Omni change starts a paragraph. Voice evidence uses the
+// source audio clock even when the text is held, merged or released on WAIT.
 class MeetingSpeakerTranscript {
-  constructor(sessionId) {
+  constructor(sessionId, provider = "moss") {
     this.id = sessionId;
+    this.provider = provider;
     this.events = [];
     this.pending = [];
     this.watermark = 0;
@@ -27,7 +52,7 @@ class MeetingSpeakerTranscript {
       return null;
     }
     if (!turn || part.speaker_change === true) {
-      const firstId = this.turns.length < 2 ? this.turns.length + 1 : null;
+      const firstId = this.provider === "moss" && this.turns.length < 2 ? this.turns.length + 1 : null;
       turn = {labels: [], number: firstId, galleryId: null, votes: new Map(), observed: 0, voiced: 0};
       this.turns.push(turn);
       this.paragraph = null;
@@ -53,8 +78,7 @@ class MeetingSpeakerTranscript {
       const begin = Math.round(part.start_seconds * this.rate), end = Math.round(part.end_seconds * this.rate);
       if (begin >= 0 && end > begin) {
         const range = {turn, begin, end};
-        if (end > this.watermark) this.pending.push(range);
-        else if (this.observe(range)) this.assignNumbers();
+        if (this.consume(range)) this.pending.push(range);
       }
     }
     return added;
@@ -68,17 +92,27 @@ class MeetingSpeakerTranscript {
     if (snapshot.session_id !== this.id || snapshot.sample_rate !== this.rate) return;
     for (const ev of snapshot.events || []) {
       if (ev.event_id <= this.lastEvent) continue;
-      this.events.push(ev);
+      this.events.push(this.provider === "nemotron" && ev.kind === "window"
+        ? {...ev, segments: singleSpeakerIntervals(ev.segments)} : ev);
       this.watermark = ev.end_sample;
       this.lastEvent = ev.event_id;
     }
-    let changed = false;
-    this.pending = this.pending.filter(range => {
-      if (range.end > this.watermark) return true;
-      if (this.observe(range)) changed = true;
-      return false;
-    });
-    if (changed) this.assignNumbers();
+    this.pending = this.pending.filter(range => this.consume(range));
+  }
+
+  consume(range) {
+    // A 3-second merged release can already have enough labeled speech in
+    // its first second. Advance the cursor so a later snapshot adds it once.
+    if (this.provider === "moss" && range.end > this.watermark) return true;
+    const end = Math.min(range.end, this.watermark);
+    if (end > range.begin) {
+      if (this.observe({turn: range.turn, begin: range.begin, end})) {
+        if (this.provider === "nemotron") this.setNumber(range.turn, range.turn.galleryId);
+        else this.assignNumbers();
+      }
+      range.begin = end;
+    }
+    return range.begin < range.end;
   }
 
   observe({turn, begin, end}) {
@@ -108,13 +142,14 @@ class MeetingSpeakerTranscript {
     // A brief neighbouring speaker at a chunk boundary cannot outweigh a
     // sustained match. Unknown voiced intervals count against a match.
     let best = null;
+    const minEvidence = this.provider === "nemotron" ? 0.4 * this.rate : Math.min(this.rate, turn.observed / 2);
     for (const [id, duration] of turn.votes) {
-      if (duration >= Math.min(this.rate, turn.observed / 2) && duration * 3 >= turn.voiced * 2) {
+      if (duration >= minEvidence && duration * 3 >= turn.voiced * 2) {
         best = id;
         break;
       }
     }
-    if (best === turn.galleryId) return false;
+    if (best === turn.galleryId || (best === null && this.provider === "nemotron")) return false;
     turn.galleryId = best;
     return true;
   }
@@ -134,9 +169,13 @@ class MeetingSpeakerTranscript {
         this.extraNumbers.set(id, 3 + this.extraNumbers.size);
       }
       const number = mapping.get(id) ?? (canEnroll ? this.extraNumbers.get(id) : null) ?? null;
-      if (number === turn.number) continue;
-      turn.number = number;
-      for (const label of turn.labels) label.textContent = this.labelFor(number);
+      this.setNumber(turn, number);
     }
+  }
+
+  setNumber(turn, number) {
+    if (number === turn.number) return;
+    turn.number = number;
+    for (const label of turn.labels) label.textContent = this.labelFor(number);
   }
 }
