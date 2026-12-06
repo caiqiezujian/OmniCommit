@@ -32,12 +32,32 @@ class _SpeakerSpan:
     speaker: int | None = None
     later_from: int = 0
     last_reason: str = ""
+    last_probe_end: int = 0
+    recent: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+    candidate: tuple[int, np.ndarray] | None = None
 
     def add(self, frame, limit):
         if not self.done and self.samples < limit and len(frame):
             clip = np.array(frame[:limit - self.samples], dtype=np.float32, copy=True)
             self.pcm.append(clip)
             self.samples += len(clip)
+
+    def remember(self, frame, end, window, *, direct):
+        # WAIT frames may be part of later committed speech, but cannot
+        # replace the most recent window that actually ended in a DIRECT.
+        if self.done or not len(frame):
+            return
+        self.recent = np.concatenate((self.recent, frame))[-window:].copy()
+        start = end - window
+        if (direct and self.recent.size == window
+                and start >= max(self.start + self.skip_mixed, self.last_probe_end)):
+            self.candidate = (start, self.recent)
+
+    def finish(self):
+        self.done = True
+        self.pcm.clear()
+        self.recent = np.empty(0, dtype=np.float32)
+        self.candidate = None
 
 
 @dataclass
@@ -88,9 +108,7 @@ class WebMossShadow(MossShadow):
         if span.done or span.in_flight:
             return
         if span.later_from:
-            if span.closed:
-                span.done = True
-                span.pcm.clear()
+            self._try_fresh(session, span)
             return
         # A pending first decision gets one second more evidence. If it began
         # mid-frame, retry only with clean samples following that entire frame.
@@ -103,8 +121,7 @@ class WebMossShadow(MossShadow):
                 if not span.samples and not span.attempts:
                     self._drop(session, span, "同一音频轮内再次换人，没有可独立核对的音频")
                     return
-                span.done = True
-                span.pcm.clear()
+                span.finish()
             return
         if not span.closed and available < required:
             return
@@ -115,32 +132,38 @@ class WebMossShadow(MossShadow):
                 self._drop(session, span, "说话人识别队列已满")
             return
         length = min(required, available)
-        self._enqueue(session, span, skip, length, "tail" if span.skip_mixed and not retry else "whole")
-
-    def _enqueue(self, session, span, skip, length, target):
         clip = np.concatenate(span.pcm)[skip:skip + length].copy()
-        start = span.start + skip
+        self._enqueue(session, span, span.start + skip, clip, "tail" if span.skip_mixed and not retry else "whole")
+
+    def _enqueue(self, session, span, start, clip, target):
         span.attempts += 1
-        job = _Probe(span, start, start + length, clip, span.attempts, target, time.monotonic())
-        if span.attempts == 2:
-            session.jobs.appendleft(job)
-        else:
-            session.jobs.append(job)
+        span.last_probe_end = start + len(clip)
+        if span.candidate is not None and span.candidate[0] < span.last_probe_end:
+            span.candidate = None
+        job = _Probe(span, start, span.last_probe_end, clip, span.attempts, target, time.monotonic())
+        # Enroll speakers in meeting order. A retry may precede later voices,
+        # including after EOF, but never an older voice still awaiting a probe.
+        index = next((i for i, queued in enumerate(session.jobs)
+                      if queued.span.number > span.number), len(session.jobs))
+        session.jobs.insert(index, job)
         session.pending_audio += 1
         span.in_flight = True
         self._schedule(session)
 
-    def _fresh_probe(self, session, span, frame, direct):
-        # Sample fresh speech only while the current span is unresolved.
-        # All-WAIT meetings never start additional model work.
-        if span.in_flight or session.received <= span.later_from - self.window_samples:
-            return
-        span.pcm = [np.concatenate([*span.pcm, frame])[-self.window_samples:].copy()]
-        span.samples = len(span.pcm[0])
-        span.start = session.received - span.samples
-        if (direct and session.received >= span.later_from and span.samples == self.window_samples
-                and session.pending_audio < self.max_pending):
-            self._enqueue(session, span, 0, span.samples, "whole")
+    def _try_fresh(self, session, span):
+        # When a span ends, use its last eligible DIRECT even if the normal
+        # cooldown hasn't elapsed. Never submit the same audio twice.
+        if span.candidate is not None:
+            start, clip = span.candidate
+            if span.closed or start + len(clip) >= span.later_from:
+                if session.pending_audio < self.max_pending:
+                    self._enqueue(session, span, start, clip, "whole")
+                    return
+                if span.closed:
+                    self._drop(session, span, "说话人识别队列已满")
+                    return
+        if span.closed:
+            span.finish()
 
     @staticmethod
     def _tag(span):
@@ -154,8 +177,7 @@ class WebMossShadow(MossShadow):
                      session_id=session.session_id, event_id=session.next_event)
         session.next_event += 1
         session.events.append(event)
-        span.done = True
-        span.pcm.clear()
+        span.finish()
         if session.callback:
             if len(session.notices) >= self.max_events:
                 session.notices.popleft()
@@ -211,12 +233,12 @@ class WebMossShadow(MossShadow):
                 if session.span:
                     # Only evidence for this probe and its retry is retained.
                     span = session.span
-                    if span.later_from:
-                        self._fresh_probe(session, span, pcm, bool(tokens.strip()))
-                    else:
+                    span.remember(pcm, session.received, self.window_samples,
+                                  direct=result.get("action") == "DIRECT")
+                    if not span.later_from:
                         span.add(clip if span.source_turn == turn else pcm,
                                  self.window_samples + max(RATE, span.skip_mixed))
-                        self._try_probe(session, span)
+                    self._try_probe(session, span)
                 if result.get("action") == "WAIT":
                     session.wait_tail = np.concatenate((session.wait_tail, pcm))[-self.window_samples:].copy()
                 elif len(session.wait_tail):
@@ -243,7 +265,10 @@ class WebMossShadow(MossShadow):
                 result["speaker_probe_state"] = dict(段号=span.number, 起始轮=span.source_turn,
                         状态=state, 会议编号=span.speaker, 已提交次数=span.attempts,
                         采样秒数=round(span.samples / RATE, 3), 最近原因=span.last_reason,
-                        下次可重查_s=span.later_from / RATE if span.later_from else None)
+                        下次可重查_s=span.later_from / RATE if span.later_from else None,
+                        后续有正文候选_s=([span.candidate[0] / RATE,
+                                    (span.candidate[0] + len(span.candidate[1])) / RATE]
+                                   if span.candidate is not None else None))
 
     def _queue_buffer(self, session):
         # The superclass calls this during flush/finish. In Web mode only a
@@ -275,16 +300,16 @@ class WebMossShadow(MossShadow):
             span.in_flight = False
             terminal = (self._model_status["state"] == "failed"
                         or decision["reason"] == "已达到本场会议的说话人数上限")
-            if span.speaker or terminal:
-                span.done = True
-                span.pcm.clear()
+            if span.speaker or terminal or self._closed:
+                span.finish()
             elif span.attempts >= 2:
                 span.pcm.clear()
                 span.samples = 0
-                if span.closed or "error" in fields:
-                    span.done = True
+                if "error" in fields:
+                    span.finish()
                 else:
-                    span.later_from = session.received + max(self.window_samples, 4 * RATE)
+                    span.later_from = job.end + max(self.window_samples, 4 * RATE)
+                    self._try_probe(session, span)
             elif not self._closed:
                 self._try_probe(session, span)
             return dict(kind="probe", **self._tag(span), source_turn=span.source_turn, attempt=job.attempt,

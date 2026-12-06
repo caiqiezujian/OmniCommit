@@ -90,6 +90,80 @@ function turnLogText(row) {
   return logHeading(row) + '  模型输出 · ' + raw + '  |  ' + logDelivery(row);
 }
 
+function speakerLogSummary(rows) {
+  const spans = new Map();
+  function span(id) {
+    if (!spans.has(id)) spans.set(id, {id});
+    return spans.get(id);
+  }
+  const ready = rows.find(row => row.type === 'ready');
+  let hasWindow = false;
+  for (const row of rows) {
+    if (row.type === 'result') {
+      const progress = row.speaker_probe_state;
+      if (Number.isInteger(progress?.段号)) {
+        const entry = span(progress.段号);
+        entry.start = progress.起始轮;
+        entry.progress = progress.状态;
+      }
+      for (const part of row.delivered_segments || []) {
+        if (Number.isInteger(part.speaker_segment_id)) {
+          const entry = span(part.speaker_segment_id);
+          entry.start ??= part.source_turn;
+        }
+      }
+    } else if (row.type === 'speaker_timeline') {
+      if (ready?.speaker_session_id && row.session_id !== ready.speaker_session_id) continue;
+      for (const ev of row.events || []) {
+        if (ev.kind === 'window') hasWindow = true;
+        if (ev.kind !== 'probe' || !Number.isInteger(ev.speaker_segment_id)) continue;
+        const entry = span(ev.speaker_segment_id);
+        if (entry.probe && ev.event_id <= entry.probe.event_id) continue;
+        entry.start = ev.source_turn;
+        entry.probe = ev;
+        entry.rate = row.sample_rate;
+      }
+    } else if (row.type === 'web_display' && Number.isInteger(row.说话段)) {
+      const entry = span(row.说话段);
+      entry.display = row.显示编号;
+      entry.preview ||= (row.新增显示正文 || '').trim().slice(0, 32);
+    }
+  }
+  const lines = ['', '说话人编号（截至导出时）'];
+  if (ready?.meeting_id) lines.push('会议号 ' + ready.meeting_id);
+  if (!spans.size) {
+    const message = ready?.speaker_timeline_enabled === false ? '本场未开启说话人编号。'
+      : hasWindow ? '本场记录的是按窗口编号，没有逐发言段的 MOSS 判断记录。'
+      : '本场日志没有可对应到发言段的编号记录。';
+    return [...lines, message];
+  }
+  for (const entry of [...spans.values()].sort((a, b) => a.id - b.id)) {
+    const fields = ['发言段 ' + entry.id];
+    if (Number.isInteger(entry.start)) fields.push('起始轮 ' + entry.start);
+    fields.push(entry.display === undefined ? '未记录网页显示编号'
+      : entry.display === null ? '网页显示待定' : '网页显示说话人 ' + entry.display);
+    if (entry.preview) fields.push('「' + entry.preview + '」');
+    const probe = entry.probe;
+    if (probe) {
+      const attempt = probe.target && probe.attempt > 0 ? '第 ' + probe.attempt + ' 次判断' : '编号事件';
+      fields.push(attempt + (probe.speaker_number ? '得到说话人 ' + probe.speaker_number : '待定'));
+      if (entry.rate > 0 && Number.isFinite(probe.start_sample) && Number.isFinite(probe.end_sample)) {
+        fields.push('取样会话 ' + (probe.start_sample / entry.rate).toFixed(3) + '–' +
+          (probe.end_sample / entry.rate).toFixed(3) + ' s');
+      }
+      if (probe.reason) fields.push(probe.reason);
+      if (Number.isFinite(probe.queue_ms) && Number.isFinite(probe.elapsed_ms)) {
+        fields.push('排队 ' + probe.queue_ms + ' ms，推理及比对 ' + probe.elapsed_ms + ' ms');
+      }
+    } else {
+      fields.push('未记录本段 MOSS 判断事件');
+      if (entry.progress) fields.push('最近进度 ' + entry.progress);
+    }
+    lines.push(fields.join(' · '));
+  }
+  return lines;
+}
+
 function turnAudioControls(review, sessionId, turn) {
   const group = document.createElement('div');
   group.className = 'turn-audio-controls';
@@ -381,6 +455,7 @@ class MeetingTurnLog {
     const rows = jsonl ? this.view.all : this.view.model;
     if (!rows.length) return;
     const lines = rows.map(row => jsonl ? JSON.stringify(row) : turnLogText(row));
+    if (!jsonl) for (const summary of speakerLogSummary(this.view.all)) lines.push(summary);
     const session = this.sessions.get(this.selectedId);
     const date = session.startedAt.slice(0, 19).replace(/:/g, '-');
     const source = (session.sourceName || session.sourceKind).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_').slice(0, 64);

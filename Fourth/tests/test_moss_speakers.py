@@ -120,6 +120,102 @@ def test_web_incomplete_reference_or_overlap_does_not_consume_an_id():
                                  start_sample=96000)["speaker_id"] == 2
 
 
+@pytest.mark.parametrize(("reference_end", "query_start", "query_label", "expected"), [
+    (2., 2.5 - 1 / 16000, "B", 2),    # One sample early in our half-second silence.
+    (2.4, 2.5, "B", 2),               # Extra trailing silence belongs to neither voice.
+    (2.4, 2.1, "A", 1),               # Same local label, overlap wholly in the silence.
+])
+def test_web_ignores_only_synthetic_silence_on_timestamp_edges(reference_end, query_start, query_label, expected):
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1), reply((0, 2, "first")), start_sample=0, segment_number=1)
+    rows = reply((0, reference_end, "A"), (2.05, 2.30, "noise"), (query_start, 4.5, query_label))
+    out = gallery.identify_turn(audio(.2), rows, start_sample=160000, segment_number=2)
+    assert out["speaker_id"] == expected
+    assert out["segments"] == [dict(start_sample=160000, end_sample=192000, speaker_id=expected)]
+    assert out["diagnostics"]["MOSS返回分段"] == rows(None)
+    assert out["diagnostics"]["人工静音边界校正"]
+
+
+@pytest.mark.parametrize("intervals", [
+    ((0, 2.5 + 1 / 16000, "A"), (2.6, 4.5, "B")),  # 1 real query sample inside the reference report.
+    ((0, 2, "A"), (2 - 1 / 16000, 4.5, "B")),      # 1 real reference sample inside query report.
+    ((0, 2, "A"), (2.4, 4.5, "B"), (2.5, 4.5, "C")),  # Two labels in actual query speech.
+    ((0, 2, "A"), (2.4, 4.65, "B")),               # Outside the concatenated audio's valid time.
+    ((0, 2, "A"), (2.4, 4.5, None)),                # No speaker label.
+])
+def test_web_padding_correction_keeps_unsafe_acoustic_matches_pending(intervals):
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1), reply((0, 2, "A")), start_sample=0, segment_number=1)
+    out = gallery.identify_turn(audio(.2), reply(*intervals), start_sample=160000, segment_number=2)
+    assert (out["decision"], out["speaker_id"]) == ("pending", None)
+
+
+def _two_references_from_meeting():
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1, 1.64), reply((0, 1.64, "S01")), start_sample=0, segment_number=1)
+    enrolled = gallery.identify_turn(audio(.2, 1.64), reply((0, 1.62, "S01"), (2.14, 3.78, "S02")),
+                                     start_sample=5 * 16000, segment_number=2)
+    assert enrolled["speaker_id"] == 2
+    return gallery
+
+
+def test_first_change_needs_more_than_one_unbroken_label_over_the_entire_recording():
+    gallery = MossSpeakerGallery()
+    gallery.identify_turn(audio(.1), reply((0, 2, "A")), start_sample=0, segment_number=1)
+    uncertain = gallery.identify_turn(audio(.2), reply((0, 4.5, "A")), start_sample=32000, segment_number=2)
+    assert (uncertain["decision"], uncertain["speaker_id"]) == ("pending", None)
+    retry = gallery.identify_turn(audio(.2), reply((0, 2, "A"), (2.5, 4.5, "B")),
+                                  start_sample=64000, segment_number=2)
+    assert (retry["decision"], retry["speaker_id"]) == ("new", 2)
+
+
+def test_real_web_report_keeps_returning_speaker_when_one_label_covers_reference_and_query():
+    gallery = _two_references_from_meeting()
+    result = gallery.identify_turn(audio(.2), reply((0, 1.62, "S01"), (2.14, 6.22, "S02")),
+                                   start_sample=27 * 16000, segment_number=5)
+    assert (result["decision"], result["speaker_id"]) == ("known", 2)
+    assert result["diagnostics"]["跨间隔同声核对"]["查询有效_s"] == [4.28, 6.22]
+    assert result["segments"] == [dict(start_sample=27 * 16000, end_sample=round(28.94 * 16000), speaker_id=2)]
+
+
+def test_new_third_reference_participates_when_all_three_speakers_return():
+    gallery = _two_references_from_meeting()
+    third = gallery.identify_turn(audio(.3), reply((.06, 1.64, "A"), (2.15, 3.71, "B"), (4.25, 6.13, "C")),
+                                  start_sample=13 * 16000, segment_number=3)
+    assert (third["decision"], third["speaker_id"]) == ("new", 3)
+    # With a third reference in the joint recording the next query starts
+    # at 6.63 s. MOSS may rename every local label on each call.
+    for segment, voice, labels in [
+        (4, 1, ("C", "B", "A")),
+        (5, 2, ("A", "C", "B")),
+        (6, 3, ("B", "A", "C")),
+    ]:
+        first, second, last = labels
+        rows = [(0, 1.64, first), (2.14, 3.78, second)]
+        if voice == 3:
+            rows.append((4.28, 8.60, last))
+        else:
+            rows.extend([(4.28, 6.13, last), (6.60, 8.60, labels[voice - 1])])
+        out = gallery.identify_turn(audio(voice / 10), reply(*rows), start_sample=segment * 10 * 16000,
+                                    segment_number=segment)
+        assert (out["decision"], out["speaker_id"]) == ("known", voice)
+        assert len(out["diagnostics"]["参考音频"]) == 3
+
+
+@pytest.mark.parametrize("rows", [
+    ((0, 1.62, "A"), (2.14, 5.30, "B")),    # Only half of this query is covered by the bridge.
+    ((0, 1.62, "A"), (3.1, 6.22, "B")),     # Only part of the reference supports the link.
+    ((0, 1.62, "B"), (2.14, 6.22, "B")),    # Same label also attached to speaker 1.
+    ((2.14, 6.22, "B"),),                   # Earlier reference unaccounted for.
+    ((0, 1.62, "A"), (2.14, 6.22, "B"), (5.03, 5.15, "C")),
+    ((0, 1.62, "A"), (2.14, 6.22, "B"), (2.5, 2.6, None)),
+])
+def test_last_reference_bridge_requires_unambiguous_evidence_on_both_sides(rows):
+    gallery = _two_references_from_meeting()
+    result = gallery.identify_turn(audio(.2), reply(*rows), start_sample=27 * 16000)
+    assert (result["decision"], result["speaker_id"]) == ("pending", None)
+
+
 def test_web_mid_turn_boundary_requires_evidence_and_uses_only_clean_tail():
     gallery = MossSpeakerGallery()
     gallery.identify_turn(audio(.1), reply((0, 2, "A")), start_sample=0)

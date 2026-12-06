@@ -114,7 +114,9 @@ def test_second_switch_matches_audio_and_journals_exact_web_delivery(tmp_path, t
             # Use fresh labels in each inference, even for returning voices.
             self.calls += 1
             cuts = [0, *(np.flatnonzero(np.diff(pcm)) + 1), len(pcm)]
-            return [{"speaker": f"{self.calls}-{int(pcm[a] * 32768)}", "start": a / 16000,
+            # The reported onset may land inside the generated separator just
+            # before a real reference or query. Actual PCM never overlaps.
+            return [{"speaker": f"{self.calls}-{int(pcm[a] * 32768)}", "start": max(0, a / 16000 - .01),
                      "end": b / 16000} for a, b in zip(cuts, cuts[1:]) if pcm[a]]
 
         def close(self):
@@ -152,6 +154,7 @@ def test_second_switch_matches_audio_and_journals_exact_web_delivery(tmp_path, t
     log = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines()]
     probe = next(r for r in log if r["事件"] == "说话人编号" and r["换人起始轮"] == 6)
     assert [s["会议编号"] for s in probe["依据"]["参考音频"]] == [1, 2]
+    assert probe["依据"]["人工静音边界校正"]
     assert probe["用来判断的会议音频_s"] == [5, 7] and probe["说话人"] == expected
     assert next(r["本轮发给网页的正文"] for r in log if r.get("轮") == 8) == "はい、そうです。"
     assert not list(tmp_path.rglob("*.wav"))

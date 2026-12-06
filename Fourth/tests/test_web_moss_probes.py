@@ -5,6 +5,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.moss_shadow import RATE
@@ -152,6 +153,72 @@ def test_first_direct_can_use_previous_wait_audio():
         frame(shadow, key, 2, 1, "Hello.")
         decision = events(shadow, key, 1)[0]
         assert (decision["source_turn"], decision["start_sample"], decision["speaker_number"]) == (2, 0, 1)
+    finally:
+        shadow.close()
+
+
+@pytest.mark.parametrize("next_speaker", [False, True])
+def test_late_clean_direct_remains_available_while_pending_probe_finishes(next_speaker):
+    class SlowOpening(Voices):
+        def __init__(self):
+            super().__init__()
+            self.second_probe = threading.Event()
+            self.resume = threading.Event()
+
+        def __call__(self, pcm):
+            if np.all(pcm == 1):
+                if len(pcm) == 3 * RATE:
+                    self.second_probe.set()
+                    assert self.resume.wait(4)
+                return []
+            return super().__call__(pcm)
+
+    model = SlowOpening()
+    shadow = WebMossShadow(model)
+    try:
+        key = shadow.start_session()
+        frame(shadow, key, 1, 1, "すごい")
+        frame(shadow, key, 2, 1)
+        events(shadow, key, 1)
+        frame(shadow, key, 3, 1, "ですね")
+        assert model.second_probe.wait(2)
+        frame(shadow, key, 4, 2, "背景の")
+        frame(shadow, key, 5, 2, "ボケ")
+        frame(shadow, key, 6, 0)
+        frame(shadow, key, 7, 0)
+        if next_speaker:
+            frame(shadow, key, 8, 3, SPK_CHANGE + "Hello", index=1)
+            frame(shadow, key, 9, 3, "again")
+        shadow.finish(key)
+        model.resume.set()
+        got = events(shadow, key, 4 if next_speaker else 3)
+        assert [(e["speaker_segment_id"], e["start_sample"] / RATE, e["end_sample"] / RATE, e["speaker_number"])
+                for e in got[:3]] == [(1, 0, 2, None), (1, 0, 3, None), (1, 3, 5, 1)]
+        if next_speaker:
+            assert got[3]["speaker_number"] == 2 and got[3]["speaker_segment_id"] == 2
+    finally:
+        model.resume.set()
+        shadow.close()
+
+
+@pytest.mark.parametrize("last_commit,expected", [(False, 2), (True, 3)])
+def test_span_closes_before_normal_retry_cooldown(last_commit, expected):
+    shadow = WebMossShadow(Voices())
+    try:
+        key = shadow.start_session()
+        frame(shadow, key, 1, 0, "听不清")
+        frame(shadow, key, 2, 0)
+        events(shadow, key, 1)
+        frame(shadow, key, 3, 0)
+        events(shadow, key, 2)
+        frame(shadow, key, 4, 1)
+        frame(shadow, key, 5, 1, "最后两秒说话" if last_commit else "")
+        shadow.finish(key)
+        got = events(shadow, key, expected)
+        assert shadow.snapshot(key)["status"] == "finished"
+        assert len(got) == expected
+        if last_commit:
+            assert (got[-1]["start_sample"], got[-1]["end_sample"], got[-1]["speaker_number"]) == (3*RATE, 5*RATE, 1)
     finally:
         shadow.close()
 

@@ -32,7 +32,7 @@ def _seconds(start, end):
     return [start / _RATE, end / _RATE]
 
 
-def _spans(rows, total):
+def _spans(rows, total, *, pcm_ranges=(), padding_changes=None):
     # Combine duplicate/overlapping reports for one local speaker before measuring coverage.
     by_label = defaultdict(list)
     for row in rows:
@@ -44,8 +44,28 @@ def _spans(rows, total):
         if not isinstance(label, str) or not label.strip() or start < 0 or end > total + _RATE // 10:
             label = None
         start, end = max(0, start), min(total, end)
-        if start < end:
-            by_label[label].append((start, end))
+        if start >= end:
+            continue
+        if pcm_ranges:
+            # MOSS times a whole synthetic recording. A segment may begin or
+            # end in our exact zero padding, where no source speaker exists.
+            # Clip individual reports *before* merging same-label intervals:
+            # two reports for a returning voice may overlap in silence alone.
+            hits = [(lo, hi) for lo, hi in pcm_ranges if lo < end and start < hi]
+            if not hits:
+                if padding_changes is not None:
+                    padding_changes.append({"标签": label, "报告_s": _seconds(start, end),
+                                            "有效音频_s": [], "原因": "完全位于拼接间隔"})
+                continue
+            if len(hits) == 1:
+                clipped = max(start, hits[0][0]), min(end, hits[0][1])
+                if clipped != (start, end) and padding_changes is not None:
+                    padding_changes.append({"标签": label, "报告_s": _seconds(start, end),
+                                            "有效音频_s": _seconds(*clipped), "原因": "端点落在拼接间隔"})
+                start, end = clipped
+            # A report spanning actual PCM from multiple clips stays intact.
+            # Only an independently verified last-reference match may use it.
+        by_label[label].append((start, end))
 
     spans = []
     for label, intervals in by_label.items():
@@ -89,6 +109,30 @@ def _match_anchors(anchors, spans, audit=None, *, first_id=1, minimum_samples=0)
         for speaker_id, label in verified.items():
             audit[speaker_id - first_id]["结果"] = "已匹配" if len(touched[label]) == 1 else "同一标签出现在多位参考中"
     return {label: speaker_id for speaker_id, label in verified.items() if len(touched[label]) == 1}
+
+
+def _known_speaker_bridge(spans, bounds, offset, total):
+    """Recognize a single MOSS report continuing from the last reference into the query."""
+    if len(bounds) < 2:
+        # At the first change a single report over the entire input gives
+        # no independent evidence that MOSS separated the voices at all.
+        return None
+    lo, hi = bounds[-1]
+    hits = [s for s in spans if s.intersects(lo, hi) or s.intersects(offset, total)]
+    bridges = [s for s in hits if s.intersects(lo, hi) and s.intersects(offset, total)]
+    if len(bridges) != 1:
+        return None
+    bridge = bridges[0]
+    if not bridge.label or any(s.label != bridge.label for s in hits):
+        return None
+    if any(s.label == bridge.label and s.intersects(a, b) for a, b in bounds[:-1] for s in spans):
+        return None
+    ref = _Span(max(lo, bridge.start), hi, bridge.label)
+    query = _Span(offset, min(total, bridge.end), bridge.label)
+    if (ref.end - ref.start < max(.6 * _RATE, .65 * (hi - lo)) or
+            query.end - query.start < max(.6 * _RATE, .65 * (total - offset))):
+        return None
+    return bridge, ref, query
 
 
 def _query_speech(spans, offset):
@@ -186,8 +230,22 @@ class MossSpeakerGallery:
         else:
             rows = infer(joined)
         details["MOSS返回分段"] = rows
-        spans = _spans(rows, joined.size)
+        padding_changes = []
+        spans = _spans(rows, joined.size, pcm_ranges=[*bounds, (offset, joined.size)] if bounds else (),
+                       padding_changes=padding_changes)
+        if padding_changes:
+            details["人工静音边界校正"] = padding_changes
+        bridge = _known_speaker_bridge(spans, bounds, offset, joined.size) if target == "whole" else None
+        if bridge:
+            original, ref, query = bridge
+            spans = [s for s in spans if s != original] + [ref, query]
+            details["跨间隔同声核对"] = {"局部标签": original.label, "报告_s": _seconds(original.start, original.end),
+                                       "已登记会议编号": first_id + len(bounds) - 1,
+                                       "参考有效_s": _seconds(ref.start, ref.end),
+                                       "查询有效_s": _seconds(query.start, query.end)}
         mapped = _match_anchors(bounds, spans, refs, first_id=first_id, minimum_samples=.6 * _RATE)
+        if bridge and (len(mapped) != len(bounds) or mapped.get(original.label) != first_id + len(bounds) - 1):
+            return outcome("同一标签跨过拼接间隔，但已有参考未全部辨清")
         parts = _query_speech(spans, offset)
         details["查询区间分段"] = [
             {"局部标签": s.label, "原音频_s": _seconds(start_sample + s.start - offset,
@@ -220,6 +278,9 @@ class MossSpeakerGallery:
         if clean < .6 * _RATE:
             return outcome("可用单人语音不足0.6秒")
         if label in mapped:
+            if bridge:
+                return outcome("MOSS将末个参考和当前语音标成同一段，扣除拼接静音后两侧均匹配",
+                               "known", mapped[label], selected)
             return outcome("与参考音频在同一次MOSS推理中获得相同标签", "known", mapped[label], selected)
         if len(mapped) != len(bounds):
             return outcome("已有参考未被唯一识别，无法确认是新人")
