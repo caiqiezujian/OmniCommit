@@ -1,4 +1,4 @@
-"""Exercise speaker-boundary delivery through the public meeting endpoints."""
+"""Exercise delayed speaker delivery through the public meeting endpoints."""
 import json
 from pathlib import Path
 import sys
@@ -9,20 +9,19 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fourth_asr.http_service import create_app
+from fourth_asr.http_service import HTTPStreamSession, create_app
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
-from fourth_asr.runtime.streaming import GenerationTruncated, ReplayBackend
+from fourth_asr.runtime.streaming import ReplayBackend
 from fourth_asr.service_session import FourthStreamOptions
 
 
 STEP = 8000
 BASE = "/v1/meetings/"
-pytestmark = pytest.mark.usefixtures("unavailable_speaker_review")
 
 
-def client_for(replies, debug_dir=None, backend_class=ReplayBackend, **options):
+def client_for(replies, debug_dir=None, **options):
     stream = FourthStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
-    return TestClient(create_app(lambda: backend_class(replies), stream,
+    return TestClient(create_app(lambda: ReplayBackend(replies), stream,
                                  debug_dir=debug_dir, event_log_mode="detailed", **options))
 
 
@@ -41,42 +40,61 @@ def journal(root, name):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def delayed_releases(root):
-    return [row for row in journal(root, "events.jsonl")
-            if row["事件"] == "换人延迟回包" and row.get("上次暂存来源包") is not None and row["本次返回正文"]]
+@pytest.fixture
+def script_reviews(monkeypatch):
+    """Keep independent model scripts for normal chunks and speaker-window decodes."""
+    def install(*answers):
+        scripted = iter(answers)
+        calls = []
+
+        def review(self, history, audio):
+            calls.append(len(audio))
+            answer = next(scripted)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(HTTPStreamSession, "review_speaker_audio", review)
+        return calls
+
+    return install
 
 
 @pytest.mark.parametrize("delay", [1, 2, 4])
-@pytest.mark.parametrize("deadline_reply", [WAIT, DIRECT + " done"])
-def test_leading_marker_waits_configured_audio_turns_then_emits_exactly_once(delay, deadline_reply):
-    middle = [DIRECT + " more"] * (delay - 1)
-    replies = [DIRECT + "First.", DIRECT + SPK_CHANGE + "Now", *middle, deadline_reply, DIRECT + " after"]
-    with client_for(replies, speaker_delay_turns=delay, repetition_turns=10) as client:
+@pytest.mark.parametrize("merged", [WAIT, DIRECT + SPK_CHANGE + "Final."])
+def test_leading_marker_waits_configured_audio_turns_then_emits_merge_once(delay, merged, script_reviews):
+    calls = script_reviews(merged)
+    ordinary = [DIRECT + "First.", DIRECT + SPK_CHANGE + "Draft.", *[DIRECT + f" probe {i}" for i in range(delay - 1)],
+                DIRECT + " Next.", WAIT]
+    with client_for(ordinary, speaker_delay_turns=delay) as client:
         assert_src(packet(client, "deadline"), "First.")
         for _ in range(delay):
             assert_src(packet(client, "deadline"), "")
-        continuation = " done" if deadline_reply != WAIT else ""
-        assert_src(packet(client, "deadline"), SPK_CHANGE + "Now" + " more" * len(middle) + continuation)
-        assert_src(packet(client, "deadline"), " after")
+        assert_src(packet(client, "deadline"), "" if merged == WAIT else SPK_CHANGE + "Final.")
+        assert_src(packet(client, "deadline"), (SPK_CHANGE if merged == WAIT else "") + " Next.")
         assert_src(client.post(BASE + "deadline/end"), "")
+    assert calls == [(delay + 1) * STEP]
 
 
-def test_spaces_on_both_sides_of_a_leading_marker_travel_with_the_delayed_text():
-    reply = DIRECT + "  " + SPK_CHANGE + " new"
-    with client_for([reply, WAIT, WAIT]) as client:
+def test_spaces_on_both_sides_of_a_leading_marker_travel_with_the_final_text(script_reviews):
+    script_reviews(DIRECT + SPK_CHANGE + " revised")
+    with client_for([DIRECT + "  " + SPK_CHANGE + " draft", WAIT]) as client:
         assert_src(packet(client, "leading-space"), "")
         assert_src(packet(client, "leading-space"), "")
-        assert_src(packet(client, "leading-space"), "  " + SPK_CHANGE + " new")
+        assert_src(packet(client, "leading-space"), "  " + SPK_CHANGE + " revised")
         assert_src(client.post(BASE + "leading-space/end"), "")
 
 
-def test_first_marked_turn_is_held_and_a_quick_third_speaker_releases_second_early():
-    replies = [DIRECT + SPK_CHANGE + "a1", DIRECT + "a2",
-               DIRECT + SPK_CHANGE + "b1", DIRECT + SPK_CHANGE + "c1", WAIT, WAIT]
-    with client_for(replies) as client:
-        for expected in ("", "", SPK_CHANGE + "a1a2", SPK_CHANGE + "b1", "", SPK_CHANGE + "c1"):
+def test_quick_speaker_switch_closes_the_previous_audio_without_shipping_probe_words(script_reviews):
+    calls = script_reviews(DIRECT + SPK_CHANGE + "First.", DIRECT + SPK_CHANGE + "Second.",
+                           DIRECT + SPK_CHANGE + "Third.")
+    ordinary = [DIRECT + SPK_CHANGE + "probe A", DIRECT + SPK_CHANGE + "probe B",
+                DIRECT + SPK_CHANGE + "probe C", WAIT]
+    with client_for(ordinary) as client:
+        for expected in ("", SPK_CHANGE + "First.", SPK_CHANGE + "Second.", "", SPK_CHANGE + "Third."):
             assert_src(packet(client, "short-speakers"), expected)
         assert_src(client.post(BASE + "short-speakers/end"), "")
+    assert calls == [STEP, STEP, 3 * STEP]
 
 
 def test_disabled_delay_returns_markers_immediately_and_keeps_model_history(tmp_path):
@@ -93,188 +111,85 @@ def test_disabled_delay_returns_markers_immediately_and_keeps_model_history(tmp_
             for call in calls] == [replies[:i] for i in range(len(replies))]
 
 
-def test_normalized_wait_counts_toward_deadline_and_keeps_exact_history(tmp_path):
-    first = DIRECT + " Left  " + SPK_CHANGE + " right"
-    following = DIRECT + SPK_CHANGE + " again " + SPK_CHANGE + " last"
-    replies = [first, WAIT, DIRECT + SPK_CHANGE, following, DIRECT + " word.", WAIT]
-    with client_for(replies, tmp_path) as client:
-        assert_src(packet(client, "spaces"), " Left  ")
-        assert_src(packet(client, "spaces"), "")
-        # The empty marked DIRECT commits as the second WAIT.
-        assert_src(packet(client, "spaces"), SPK_CHANGE + " right")
-        result = client.get(BASE + "spaces/result").json()
-        turn, = result["turns"]
-        assert (turn["action"], turn["display_text"]) == ("WAIT", "")
-        # The second switch ends the first marked span early in this same model reply.
-        assert_src(packet(client, "spaces"), SPK_CHANGE + " again ")
-        assert_src(packet(client, "spaces"), "")
-        assert_src(packet(client, "spaces"), SPK_CHANGE + " last word.")
-        assert_src(client.post(BASE + "spaces/end"), "")
-
-    trace = journal(tmp_path, "trace.jsonl")
-    calls = [row for row in trace if row["event"] == "model_call"]
-    committed = [first, WAIT, WAIT, following, replies[4], WAIT]
-    assert [[message["content"] for message in call["messages"] if message["role"] == "assistant"]
-            for call in calls] == [committed[:i] for i in range(len(replies))]
-    assert [row["raw_text"] for row in trace if row["event"] == "model_reply"] == replies
-    delivery = {row["包"]: row for row in journal(tmp_path, "events.jsonl")
-                if row["事件"] == "换人延迟回包"}
-    assert delivery[1]["本次返回正文"] == " Left  "
-    assert delivery[1]["本包结束后暂存"] == " right"
-    assert delivery[3]["本次返回正文"] == SPK_CHANGE + " right"
-    assert delivery[6]["本次返回正文"] == SPK_CHANGE + " last word."
-
-
 @pytest.mark.parametrize("first_turns,wait_packets", [
-    (1, [STEP, STEP]),          # Each WAIT arrives in a separate packet.
-    (1, [2 * STEP]),            # Both WAITs arrive in one later packet.
-    (2, [STEP]),                # The first WAIT shares the split packet.
-    (3, [STEP // 2]),           # Both WAITs share the split packet. Release on the next response.
+    (1, [STEP, STEP]),
+    (1, [2 * STEP]),
+    (2, [STEP]),
+    (3, [STEP // 2]),
 ])
-def test_two_audio_waits_release_held_text_across_packet_boundaries(tmp_path, first_turns, wait_packets):
-    split = DIRECT + "Question?" + SPK_CHANGE + " Answer."
-    replies = [split, WAIT, WAIT, DIRECT + " More."]
-    with client_for(replies, tmp_path) as client:
+def test_ready_text_crosses_packet_boundaries_without_double_emission(first_turns, wait_packets, script_reviews):
+    split = DIRECT + "Question?" + SPK_CHANGE + " draft"
+    review = DIRECT + "Question?" + SPK_CHANGE + " Answer."
+    calls = script_reviews(review)
+    with client_for([split, WAIT, DIRECT + " More."]) as client:
         assert_src(packet(client, "counts", first_turns * STEP), "Question?")
         for samples in wait_packets[:-1]:
             assert_src(packet(client, "counts", samples), "")
         assert_src(packet(client, "counts", wait_packets[-1]), SPK_CHANGE + " Answer.")
-        # Complete any partial turn buffered in the response that released the text.
         buffered = sum(wait_packets) % STEP
         assert_src(packet(client, "counts", STEP - buffered), " More.")
         assert_src(client.post(BASE + "counts/end"), "")
-
-    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
-    assert len(calls) == 4
-    assert [message["content"] for message in calls[-1]["messages"]
-            if message["role"] == "assistant"] == [split, WAIT, WAIT]
-    released, = delayed_releases(tmp_path)
-    assert released["触发释放轮"] == 3
-
-
-def test_one_wait_then_direct_delivers_held_text_with_the_new_direct(tmp_path):
-    split = DIRECT + "First." + SPK_CHANGE + " Second"
-    next_split = DIRECT + " speaker." + SPK_CHANGE + " Third."
-    with client_for([WAIT, split, WAIT, next_split, WAIT], tmp_path) as client:
-        assert_src(packet(client, "one-wait", 2 * STEP), "First.")
-        assert_src(packet(client, "one-wait"), "")
-        # A sub-turn packet contributes no WAIT.
-        assert_src(packet(client, "one-wait", STEP // 2), "")
-        assert_src(packet(client, "one-wait", STEP // 2), SPK_CHANGE + " Second speaker.")
-        # The newly held speaker starts its own WAIT count.
-        assert_src(packet(client, "one-wait"), "")
-        assert_src(client.post(BASE + "one-wait/end"), SPK_CHANGE + " Third.")
-
-    released, ended = delayed_releases(tmp_path)
-    assert released["触发释放轮"] == 4
-    assert ended["释放原因"] == "收尾"
-
-
-def test_processed_gap_turn_advances_the_delivery_clock(tmp_path):
-    class CappedReplay(ReplayBackend):
-        def generate(self, messages, audios):
-            reply = super().generate(messages, audios)
-            if reply["text"] is None:
-                raise GenerationTruncated("vLLM", 8, 60, 8, 4096)
-            return reply
-
-    split = DIRECT + "Question?" + SPK_CHANGE + " Answer."
-    # The initial decode and its retry both hit the cap in turn 3.
-    with client_for([split, WAIT, None, None, WAIT], tmp_path, CappedReplay) as client:
-        assert_src(packet(client, "gap"), "Question?")
-        assert_src(packet(client, "gap", 2 * STEP), SPK_CHANGE + " Answer.")
-        partial = client.get(BASE + "gap/result").json()
-        assert partial["status"] == "partial"
-        assert [turn["action"] for turn in partial["turns"]] == ["WAIT", None]
-        assert_src(packet(client, "gap"), "")
-        assert_src(client.post(BASE + "gap/end"), "")
-
-    released, = delayed_releases(tmp_path)
-    assert released["触发释放轮"] == 3
-
-
-def test_leading_change_releases_previous_text_and_counts_two_new_waits(tmp_path):
-    first = DIRECT + "A." + SPK_CHANGE + " B."
-    next_person = DIRECT + SPK_CHANGE + " C."
-    replies = [first, WAIT, next_person, WAIT, WAIT]
-    with client_for(replies, tmp_path) as client:
-        assert_src(packet(client, "boundary"), "A.")
-        assert_src(packet(client, "boundary"), "")
-        assert_src(packet(client, "boundary"), SPK_CHANGE + " B.")
-        assert_src(packet(client, "boundary"), "")
-        assert_src(packet(client, "boundary"), SPK_CHANGE + " C.")
-        assert_src(client.post(BASE + "boundary/end"), "")
-
-    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
-    assert len(calls) == len(replies)
-    assert [msg["content"] for msg in calls[-1]["messages"] if msg["role"] == "assistant"] == replies[:-1]
-    releases = delayed_releases(tmp_path)
-    assert [(row["包"], row["本次返回正文"]) for row in releases] == [
-        (3, SPK_CHANGE + " B."), (5, SPK_CHANGE + " C.")]
-
-
-def test_multiple_switches_remain_in_order_across_packets_and_meetings():
-    replies = [DIRECT + SPK_CHANGE + "Hello.", WAIT,
-               DIRECT + SPK_CHANGE + " One." + SPK_CHANGE + " Two.", DIRECT + " Three.",
-               DIRECT + "Other.", DIRECT + SPK_CHANGE + " Four.", WAIT, WAIT]
-    with client_for(replies) as client:
-        assert_src(packet(client, "A", 4 * STEP), SPK_CHANGE + "Hello.")
-        assert_src(packet(client, "B"), "Other.")
-        assert_src(client.post(BASE + "B/end"), "")
-        assert_src(packet(client, "A"), SPK_CHANGE + " One.")
-        assert_src(packet(client, "A"), SPK_CHANGE + " Two. Three.")
-        assert_src(packet(client, "A"), SPK_CHANGE + " Four.")
-        assert_src(client.post(BASE + "A/end"), "")
+    assert calls == [3 * STEP]
 
 
 @pytest.mark.parametrize("final", [False, True])
-def test_end_drains_several_pending_speaker_spans_once(final):
-    signal = {"post_msg_end_msg": final}
-    with client_for([DIRECT + "A" + SPK_CHANGE + " B" + SPK_CHANGE + " C"]) as client:
-        assert_src(packet(client, "end-many"), "A")
-        assert_src(client.post(BASE + "end-many/end", json=signal), SPK_CHANGE + " B" + SPK_CHANGE + " C")
-        assert_src(client.post(BASE + "end-many/end", json=signal), "")
+def test_review_failure_at_end_never_flushes_the_probe(final, script_reviews):
+    calls = script_reviews(RuntimeError("review failed"))
+    with client_for([DIRECT + "before" + SPK_CHANGE + " draft", DIRECT + " draft tail"]) as client:
+        assert_src(packet(client, "failed-close", 2 * STEP), "before")
+        assert_src(client.post(BASE + "failed-close/end", json={"post_msg_end_msg": final}), "")
+        assert_src(client.post(BASE + "failed-close/end"), "")
+    assert calls == [2 * STEP]
 
 
-def test_buffer_only_packet_can_deliver_a_completed_speaker_without_creating_a_wait():
-    first = DIRECT + "A" + SPK_CHANGE + " B" + SPK_CHANGE + " C"
-    with client_for([first, WAIT, DIRECT + " continued"]) as client:
-        assert_src(packet(client, "buffered"), "A")
-        assert_src(packet(client, "buffered", STEP // 2), SPK_CHANGE + " B")
-        assert_src(packet(client, "buffered", STEP // 2), "")
-        assert_src(packet(client, "buffered"), SPK_CHANGE + " C continued")
-        assert_src(client.post(BASE + "buffered/end"), "")
+@pytest.mark.parametrize("final", [False, True])
+def test_end_reviews_available_audio_once_without_waiting_for_missing_chunks(script_reviews, final):
+    calls = script_reviews(DIRECT + SPK_CHANGE + "Final.")
+    with client_for([DIRECT + SPK_CHANGE + "draft", DIRECT + " discarded"]) as client:
+        assert_src(packet(client, "flush", 2 * STEP), "")
+        assert_src(client.post(BASE + "flush/end", json={"post_msg_end_msg": final}), SPK_CHANGE + "Final.")
+        assert_src(client.post(BASE + "flush/end", json={"post_msg_end_msg": final}), "")
+    assert calls == [2 * STEP]
 
 
-def test_two_turn_packets_release_russian_opening_with_next_direct(tmp_path):
-    question = DIRECT + "有怎样的意义？"
-    opening = DIRECT + SPK_CHANGE + "Вы знаете, "
-    with client_for([question, opening, DIRECT + "если говорить ", WAIT], tmp_path) as client:
-        assert_src(packet(client, "meeting", 2 * STEP), "有怎样的意义？")
-        result = client.get(BASE + "meeting/result").json()
-        assert result["text"] == "有怎样的意义？"
-        assert result["turns"][1]["text"] == opening
-        assert_src(packet(client, "meeting", 2 * STEP), SPK_CHANGE + "Вы знаете, если говорить ")
-    calls = [row for row in journal(tmp_path, "trace.jsonl") if row["event"] == "model_call"]
-    assert len(calls) == 4
-    assert [msg["content"] for msg in calls[2]["messages"] if msg["role"] == "assistant"] == [question, opening]
+def test_meetings_do_not_share_pending_speaker_audio(script_reviews):
+    calls = script_reviews(DIRECT + SPK_CHANGE + "A final.")
+    with client_for([DIRECT + SPK_CHANGE + "A draft", DIRECT + "B now.", WAIT]) as client:
+        assert_src(packet(client, "A"), "")
+        assert_src(packet(client, "B"), "B now.")
+        assert_src(client.post(BASE + "B/end"), "")
+        assert_src(packet(client, "A"), "")
+        assert_src(packet(client, "A"), SPK_CHANGE + "A final.")
+    assert calls == [3 * STEP]
 
 
-@pytest.mark.parametrize("with_tail", [False, True])
-def test_end_drains_deferred_body_and_final_audio_once(tmp_path, with_tail):
-    replies = [DIRECT + SPK_CHANGE + "Opening.", DIRECT + " Next." + SPK_CHANGE + " Held."]
-    if with_tail:
-        replies.append(DIRECT + " Tail." + SPK_CHANGE + " End.")
-    with client_for(replies, tmp_path) as client:
-        assert_src(packet(client, "flush"), "")
-        assert_src(packet(client, "flush"), SPK_CHANGE + "Opening. Next.")
-        if with_tail:
-            assert_src(packet(client, "flush", STEP // 2), "")
-        expected = SPK_CHANGE + " Held."
-        if with_tail:
-            expected += " Tail." + SPK_CHANGE + " End."
-        assert_src(client.post(BASE + "flush/end"), expected)
-        assert_src(client.post(BASE + "flush/end"), "")
+@pytest.mark.parametrize("end_meeting", [False, True])
+def test_multiple_speakers_in_one_chunk_are_reviewed_and_delivered_in_order(script_reviews, end_meeting):
+    before = "A."
+    first = DIRECT + before + SPK_CHANGE + "B draft." + SPK_CHANGE + "C draft."
+    b_review = DIRECT + before + SPK_CHANGE + "B final." + SPK_CHANGE + "C revised."
+    c_review = DIRECT + before + SPK_CHANGE + "B final." + SPK_CHANGE + "C final."
+    calls = script_reviews(b_review, c_review)
+    with client_for([first]) as client:
+        assert_src(packet(client, "three"), before)
+        if end_meeting:
+            assert_src(client.post(BASE + "three/end"), SPK_CHANGE + "B final." + SPK_CHANGE + "C final.")
+        else:
+            # Buffered audio has not reached a complete chunk, but the ready B result can go out.
+            assert_src(packet(client, "three", STEP // 2), SPK_CHANGE + "B final.")
+        assert calls[:1] == [STEP]
+        if end_meeting:
+            assert calls == [STEP, STEP]
+            assert_src(client.post(BASE + "three/end"), "")
 
-    trace = journal(tmp_path, "trace.jsonl")
-    assert sum(row["event"] == "model_call" for row in trace) == len(replies)
+
+@pytest.mark.parametrize("end_meeting", [False, True])
+def test_end_reviews_a_partial_chunk_at_its_real_sample_count(script_reviews, end_meeting):
+    calls = script_reviews(DIRECT + SPK_CHANGE + "Review including tail.")
+    with client_for([DIRECT + SPK_CHANGE + "Draft.", DIRECT + " tail probe."]) as client:
+        assert_src(packet(client, "partial"), "")
+        assert_src(packet(client, "partial", STEP // 2), "")
+        assert_src(client.post(BASE + "partial/end", json={"post_msg_end_msg": end_meeting}),
+                   SPK_CHANGE + "Review including tail.")
+        assert_src(client.post(BASE + "partial/end"), "")
+    assert calls == [STEP + STEP // 2]

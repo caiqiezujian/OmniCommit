@@ -3,7 +3,7 @@ import pytest
 
 @pytest.fixture
 def unavailable_speaker_review(monkeypatch):
-    """Leave scripted backend replies available for the per-turn fallback."""
+    """Simulate an unavailable aggregate decoder without consuming a probe reply."""
     from fourth_asr.http_service import HTTPStreamSession
 
     def unavailable(self, history, audio):

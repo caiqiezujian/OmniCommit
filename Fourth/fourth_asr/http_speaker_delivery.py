@@ -1,4 +1,4 @@
-"""HTTP delivery of one speaker's words, with an optional isolated audio review."""
+"""Deliver a new speaker's words once they have been decoded from the held audio."""
 from dataclasses import dataclass, field, replace
 import time
 import unicodedata
@@ -47,16 +47,18 @@ def _anchor(text):
                    if ch.isalnum() or unicodedata.category(ch).startswith("M"))
 
 
-def _select_speaker(reply, before, after):
+def _select_speaker(reply, before, following_count):
     if reply == WAIT:
-        if before or after:
+        if before or following_count:
             return None, "复核等待，无法核对相邻说话人"
         return "", "合并音频等待"
     parts = [s for s in reply.removeprefix(DIRECT).split(SPK_CHANGE) if s.strip()]
     n = len(before)
-    if len(parts) != n + 1 + len(after):
+    if len(parts) != n + 1 + following_count:
         return None, "换人段数不符"
-    for observed, expected in zip(parts[:n] + parts[n + 1:], before + after):
+    for observed, expected in zip(parts[:n], before):
+        if expected is None:
+            continue  # Only the presence of this uncommitted speaker was observed.
         expected_words = _anchor(expected)
         if observed.strip() != expected.strip() and not (expected_words and expected_words == _anchor(observed)):
             return None, "相邻说话人正文无法对齐"
@@ -73,13 +75,12 @@ class MergedSpeakerReply:
     reply: Optional[str]
     error: Optional[str]
     elapsed_ms: float
+    usage: dict = field(default_factory=dict)
 
-    def select(self, before, after, repeat_limit, *, pending_text):
+    def select(self, before, following_count, repeat_limit):
         if self.error:
             return None, self.error
-        if self.reply == WAIT and any(ch.isalnum() for ch in pending_text):
-            return None, "换人合并为WAIT，保留已识别的逐轮正文"
-        words, detail = _select_speaker(self.reply, before, after)
+        words, detail = _select_speaker(self.reply, before, following_count)
         if words and (words.strip() == "Thank you." or repeated_tail(words, repeat_limit, final=True)):
             return None, "复核正文触发输出保护"
         return words, detail
@@ -94,7 +95,7 @@ class SpeakerDelivery:
     release_reason: Optional[str] = None
     release_turn: Optional[int] = None
     source: Optional[SpeakerReviewSource] = None
-    before: tuple[str, ...] = ()
+    before: tuple[Optional[str], ...] = ()
     more_audio: list[np.ndarray] = field(default_factory=list)
     end_sample: Optional[int] = None
     gap: bool = False
@@ -151,35 +152,34 @@ class SpeakerDelivery:
         audio = snapshot_audio(np.concatenate([self.source.audio, *self.more_audio, *extra]))
         started = time.perf_counter()
         reply, error = None, None
+        session.speaker_decode_usage = {}
         try:
             reply = session.review_speaker_audio(self.source.history, audio)
             if session.speaker_review_repeats(self.source, reply):
-                error = "合并候选触发跨轮重复保护，保留逐轮正文"
+                error = "合并候选触发跨轮重复保护"
         except GenerationTruncated as exc:
             reply, error = exc.candidate_text, "复核解码触顶"
         except Exception as exc:
             error = f"复核失败：{type(exc).__name__}: {str(exc)[:240]}"
-        return MergedSpeakerReply(self.source, audio, reply, error, (time.perf_counter() - started) * 1000)
+        return MergedSpeakerReply(self.source, audio, reply, error, (time.perf_counter() - started) * 1000,
+                                  session.speaker_decode_usage)
 
-    def release(self, reason, number, session, trace, *, after=(), allow_review=True, attempted=None,
+    def release(self, reason, number, session, trace, *, following_count=0, allow_review=True, attempted=None,
                 deadline_primary=False):
         if self.release_reason is not None:
             return
         self.release_reason, self.release_turn = reason, number
         if self.due_turn is None:  # Ordinary speech preceding the first marker.
             return
-        original = self.text
         source = self.source
         candidate = None
-        outcome = "采用逐轮正文"
+        outcome = "无可提交的合并正文"
         adopted = None
         elapsed = 0.
         if self.over_window:
-            detail = "合并音频超过窗口或单段容量，沿用逐轮正文"
+            detail = "合并音频超过窗口或单段容量"
         elif not allow_review or self.gap or source is None:
             detail = "音频或前缀不完整"
-        elif not self.more_audio:
-            detail = "只有原轮音频"
         else:
             previous_active = trace.active_turn
             trace.active_turn = (number, time.monotonic())
@@ -188,10 +188,19 @@ class SpeakerDelivery:
                 if attempted is None or attempted.source is not source or len(attempted.audio) != size:
                     attempted = self.decode(session)
                 candidate, elapsed = attempted.reply, attempted.elapsed_ms
-                words, detail = attempted.select(self.before, after, session.repeat_early_stop_count,
-                                                 pending_text=original)
+                words, detail = attempted.select(self.before, following_count, session.repeat_early_stop_count)
                 if words is not None:
-                    if session.adopt_speaker_review(source, attempted.audio, candidate, self.start_turn, self.end_turn):
+                    # A shared final chunk may contain the next speaker's first
+                    # words. Only this speaker is ready for the official history.
+                    committed = WAIT
+                    if words:
+                        earlier = [w for w in self.before if w is not None]
+                        prefix = self.response_prefix
+                        if earlier and self.before[0] is not None:
+                            lead, marker, _ = candidate.removeprefix(DIRECT).partition(SPK_CHANGE)
+                            prefix = lead + marker if not lead.strip() else ""
+                        committed = DIRECT + prefix + SPK_CHANGE.join([*earlier, words])
+                    if session.adopt_speaker_review(source, attempted.audio, committed, self.start_turn, self.end_turn):
                         self.text = words
                         outcome = "采用复核正文"
                         adopted = attempted
@@ -201,9 +210,10 @@ class SpeakerDelivery:
                 trace.active_turn = previous_active
         interval = [source.start_seconds, self.end_sample / SAMPLE_RATE] if source is not None else None
         trace.note("说话人合并复核", 换人起始轮=self.start_turn, 释放轮=number, 触发=reason,
-                   复核音频_s=interval, 状态=outcome, 原因=detail, 原逐轮正文=original,
+                   复核音频_s=interval, 状态=outcome, 原因=detail,
                    复核候选=candidate, 采用正文=self.text, 耗时_ms=round(elapsed, 1),
-                   合并历史已采用=adopted is not None, 到期轮直接合并解码=deadline_primary)
+                   合并历史已采用=adopted is not None, 到期轮直接合并解码=deadline_primary,
+                   **(attempted.usage if candidate is not None else {}))
         # Ready spans may wait in the HTTP delivery queue. They only need text.
         self.source = None
         self.more_audio.clear()

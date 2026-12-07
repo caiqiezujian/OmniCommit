@@ -79,21 +79,19 @@ def test_integer_second_json_packets_only_return_new_transcript():
 
 def test_speaker_http_src_and_detailed_history():
     raw = "<|DIRECT|><|SPK_CHANGE|>能。<|SPK_CHANGE|>好。"
-    backend = ReplayBackend(["<|DIRECT|>能听到吗？", raw, WAIT])
+    backend = ReplayBackend(["<|DIRECT|>能听到吗？", raw, raw, raw])
     options = FourthStreamOptions(enable_recovery=False)
     with TestClient(create_app(lambda: backend, options)) as client:
         assert client.get("/health").json()["action_protocol"] == "speaker"
         assert_src(audio(client, "s", count=32000), "能听到吗？")
         row = client.get(BASE + "s/result").json()["turns"][1]
-        assert row["text"] == raw
-        assert row["transcript_parts"] == [{"text": "能。", "speaker_change": True},
-                                           {"text": "好。", "speaker_change": True}]
+        assert row["text"] == WAIT and row["transcript_parts"] == []
         assert_src(client.post(BASE + "s/end"), "<|SPK_CHANGE|>能。<|SPK_CHANGE|>好。")
 
 
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.usefixtures("unavailable_speaker_review")
-def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(partial):
+def test_failed_packet_never_releases_provisional_speaker_text(partial):
     class FailingBackend(ReplayBackend):
         def generate(self, messages, audios):
             if audios[-1][0] < 0:
@@ -103,7 +101,7 @@ def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(part
     replies = ["<|DIRECT|>A<|SPK_CHANGE|>B"]
     if partial:
         replies.append("<|DIRECT|> C")
-    replies.append("<|DIRECT|> D")
+    replies.extend(["<|DIRECT|> D", "<|DIRECT|> Next"])
     model = FailingBackend(replies)
     with TestClient(create_app(lambda: model, FourthStreamOptions(chunk_seconds=.5))) as client:
         assert_src(audio(client, "s"), "A")
@@ -112,8 +110,9 @@ def test_deferred_speaker_text_survives_packet_failure_or_is_delivered_once(part
             packet = np.concatenate((np.zeros(STEP, dtype="<i2"), packet))
         failed = client.post(BASE + "s/chunks", headers=RAW, content=packet.tobytes())
         assert failed.status_code == 500
-        assert failed.json()["text"] == ("<|SPK_CHANGE|>B C" if partial else "")
-        assert_src(audio(client, "s"), " D" if partial else "<|SPK_CHANGE|>B D")
+        assert failed.json()["text"] == ""
+        assert_src(audio(client, "s"), "")
+        assert_src(audio(client, "s"), "<|SPK_CHANGE|> Next")
 
 
 def test_json_float32_is_lossless_across_json_wav_and_pcm_packets():

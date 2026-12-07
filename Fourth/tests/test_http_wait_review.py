@@ -16,7 +16,6 @@ from fourth_asr.service_session import FourthStreamOptions
 
 
 URL = "/v1/meetings/review"
-pytestmark = pytest.mark.usefixtures("unavailable_speaker_review")
 
 
 class Backend:
@@ -167,7 +166,8 @@ def test_review_and_later_direct_in_same_packet_return_in_order():
 def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately():
     reviewed = DIRECT + "请核对记录。"
     changed = DIRECT + SPK_CHANGE + "我来核对。"
-    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, WAIT, changed, WAIT, WAIT])
+    merged_reply = DIRECT + SPK_CHANGE + "我会再核对一次。"
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, WAIT, changed, WAIT, merged_reply])
     with client_for(backend, recovery_mode="merged_audio") as client:
         assert packet(client, 482) == "开始。"
         for number in range(483, 487):
@@ -175,31 +175,26 @@ def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately(
         assert packet(client, 487) == "请核对记录。"
         assert packet(client, 488) == ""
         assert packet(client, 489) == ""
-        assert latest(client)["transcript_parts"] == [{"text": "我来核对。", "speaker_change": True}]
+        assert latest(client)["transcript_parts"] == []
         assert packet(client, 490) == ""
-        assert packet(client, 491) == SPK_CHANGE + "我来核对。"
+        assert packet(client, 491) == SPK_CHANGE + "我会再核对一次。"
         assert client.post(URL + "/end").json() == {"src": ""}
-    assert_context(backend.calls[-1], [483, 488, 489, 490, 491],
-                   [reviewed, WAIT, changed, WAIT], backend.calls[0][1][0])
+    assert_context(backend.calls[-1], [483, 488, 489], [reviewed, WAIT], backend.calls[0][1][0])
 
 
-@pytest.mark.parametrize("following, expected", [
-    ([DIRECT + " 继续。", WAIT], ["", SPK_CHANGE + "换我。 继续。"]),
-    ([WAIT, DIRECT + "结束。"], ["", SPK_CHANGE + "换我。结束。"]),
-    ([WAIT, WAIT], ["", SPK_CHANGE + "换我。"]),
-    ([DIRECT + SPK_CHANGE + "第三人", WAIT, WAIT], [SPK_CHANGE + "换我。", "", SPK_CHANGE + "第三人"]),
-])
-def test_speaker_switch_inside_accepted_review_splits_src_and_preserves_model_history(following, expected):
+@pytest.mark.parametrize("probe", [DIRECT + " 继续。", WAIT])
+def test_speaker_switch_inside_accepted_review_splits_src_and_preserves_model_history(probe):
     reviewed = DIRECT + "说完了。" + SPK_CHANGE + "换我。"
-    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, *following])
+    merged = DIRECT + "说完了。" + SPK_CHANGE + "该我了。"
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, probe, merged])
     with client_for(backend, recovery_mode="merged_audio") as client:
         assert packet(client, 1, 2, 3, 4, 5) == "开始。"
         assert packet(client, 6) == "说完了。"
-        assert latest(client)["text"] == reviewed
-        for number, src in enumerate(expected, 7):
-            assert packet(client, number) == src
+        assert latest(client)["text"] == DIRECT + "说完了。"
+        assert packet(client, 7) == ""
+        assert packet(client, 8) == SPK_CHANGE + "该我了。"
         assert client.post(URL + "/end").json() == {"src": ""}
-    assert_context(backend.calls[7], [2, 7], [reviewed], backend.calls[0][1][0])
+    assert_context(backend.calls[7], [2, 7], [DIRECT + "说完了。"], backend.calls[0][1][0])
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -209,12 +204,12 @@ def test_first_commit_with_leading_marker_in_merged_review(enabled):
     with client_for(backend, recovery_mode="merged_audio", speaker_delay_enabled=enabled) as client:
         assert packet(client, 1, 2, 3, 4) == ""
         assert packet(client, 5) == ("" if enabled else SPK_CHANGE + "One.")
-        assert latest(client)["text"] == reviewed
+        assert latest(client)["text"] == (WAIT if enabled else reviewed)
         assert packet(client, 6) == ""
-        assert packet(client, 7) == (SPK_CHANGE + "One. More." if enabled else " More.")
+        assert packet(client, 7) == (SPK_CHANGE + " More." if enabled else " More.")
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[5], [1], [], backend.calls[0][1][0])
-    assert_context(backend.calls[6], [1, 6], [reviewed], backend.calls[0][1][0])
+    assert_context(backend.calls[6], [1, 6], [WAIT if enabled else reviewed], backend.calls[0][1][0])
 
 
 def test_review_spans_window_cut_without_extending_the_next_primary_window():

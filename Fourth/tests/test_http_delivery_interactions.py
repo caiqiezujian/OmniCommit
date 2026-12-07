@@ -73,10 +73,10 @@ def test_disconnected_packet_with_speaker_and_guard_keeps_each_meetings_text():
             assert recovered["turns"][1]["text"] == WAIT
             assert recovered["turns"][1]["output_guard"]["reason"] == "generation_loop"
             assert (await packet("B", 11)).json() == {"src": "下一句。"}
-            assert (await client.post("A/end", json={"post_msg_end_msg": False})).json() == {"src": SPK_CHANGE + "暂存。"}
+            assert (await client.post("A/end", json={"post_msg_end_msg": False})).json() == {"src": ""}
             assert (await client.post("A/end")).json() == {"src": ""}
-            assert (await packet("A", 3)).json() == {"src": "继续。"}
-            assert resumed_history == [boundary, WAIT]
+            assert (await packet("A", 3)).json() == {"src": SPK_CHANGE + "继续。"}
+            assert resumed_history == [DIRECT + "先发。", WAIT]
             for meeting in ("A", "B"):
                 for _ in range(2):
                     end = await client.post(meeting + "/end", json={"post_msg_end_msg": True})
