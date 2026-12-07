@@ -73,7 +73,7 @@ def test_new_speaker_words_break_old_repeat_chain_even_when_review_returns_old_p
     model = RecordingBackend([KNOWN, KNOWN, marked, WAIT, merged, KNOWN, KNOWN, WAIT], [NOVEL])
     with client_for(model, protocol="speaker") as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
-        assert packet(client, 5) == "我知道。"
+        assert packet(client, 5) == SPK_CHANGE + "我知道。"
         assert "repetition" not in last_turn(client)
         assert packet(client, 6) == "我知道"
         assert model.calls[-1] == ("", (1, 2, 3, 6), prompt(KNOWN, KNOWN, merged))
@@ -96,11 +96,11 @@ def test_early_speaker_release_does_not_restore_the_streak_broken_by_new_words(t
     with TestClient(app) as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
         if trigger == "new_speaker":
-            assert packet(client, 5) == "我知道。"
-            assert client.post(MEETING + "/end").json() == {"src": "请说。"}
+            assert packet(client, 5) == SPK_CHANGE + "我知道。"
+            assert client.post(MEETING + "/end").json() == {"src": SPK_CHANGE + "请说。"}
         else:
             response = client.post(MEETING + "/end", json={"post_msg_end_msg": trigger == "end"})
-            assert response.json() == {"src": "我知道。"}
+            assert response.json() == {"src": SPK_CHANGE + "我知道。"}
             if trigger == "pause":
                 assert packet(client, 5) == "我知道"
                 assert model.calls[-1] == ("", (1, 2, 3, 5), prompt(KNOWN, KNOWN, merged))
@@ -124,7 +124,7 @@ def test_speaker_review_counts_provisional_phrase_only_once():
     tagged = DIRECT + SPK_CHANGE + "我知道。"
     model = RecordingBackend([KNOWN, tagged, WAIT, tagged, KNOWN], [NOVEL])
     with client_for(model, protocol="speaker") as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", "我知道。", "明天再说"]
+        assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", SPK_CHANGE + "我知道。", "明天再说"]
         assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 4, 5]
     assert model.calls[-2] == ("", (1, 2, 5), prompt(KNOWN, tagged))
 
@@ -137,7 +137,7 @@ def test_only_new_words_in_a_delayed_span_interrupt_the_pre_switch_repeat_chain(
     tagged = DIRECT + SPK_CHANGE + "我知道。"
     model = RecordingBackend([KNOWN, tagged, intervening, tagged, KNOWN, KNOWN], [NOVEL])
     with client_for(model, protocol="speaker") as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "", "", "我知道。"]
+        assert [packet(client, i) for i in range(1, 5)] == ["我知道", "", "", SPK_CHANGE + "我知道。"]
         assert "repetition" not in last_turn(client)
         if matches[-1] == 6:
             assert packet(client, 5) == "我知道"
@@ -215,10 +215,10 @@ def test_new_words_in_a_speaker_change_turn_restart_the_count():
     model = RecordingBackend([KNOWN, DOUBLE, novel, KNOWN, DOUBLE, KNOWN, WAIT], [retry])
     with client_for(model) as client:
         assert packet(client, 1, 2, 3) == "我知道我知道，我知道。我知道，我知道，"
-        assert packet(client, 4, 5, 6) == "但是时间变了。我知道我知道，我知道。"
+        assert packet(client, 4, 5, 6) == SPK_CHANGE + "但是时间变了。我知道我知道，我知道。"
         assert [item["turn"] for item in last_turn(client)["repetition"]["matched_turns"]] == [4, 5, 6]
         assert packet(client, 7) == ""
-        assert client.post(MEETING + "/end").json() == {"src": "明天再说"}
+        assert client.post(MEETING + "/end").json() == {"src": SPK_CHANGE + "明天再说"}
     assert [call for call in model.calls if call[0]] == [(DIRECT, (6,), prompt())]
     assert model.calls[-1] == ("", (6, 7), prompt(retry))
 
@@ -248,7 +248,7 @@ def test_leading_or_midturn_speaker_marker_preserves_visible_phrase_key_on_prima
             {"turn": 1, "text": text}, {"turn": 2, "text": text}, {"turn": 3, "text": text},
         ]
         assert info["status"] == "suppressed" and info["reason"] == "still_repeated"
-        assert packet(client, 4) == text
+        assert packet(client, 4) == SPK_CHANGE + text
     assert model.calls[-2:] == [(DIRECT, (3,), prompt()), ("", (3, 4), prompt(WAIT))]
 
 

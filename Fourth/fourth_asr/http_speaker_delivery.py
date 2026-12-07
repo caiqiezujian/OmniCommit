@@ -100,10 +100,16 @@ class SpeakerDelivery:
     gap: bool = False
     max_samples: Optional[int] = None
     over_window: bool = False
+    response_prefix: str = ""
 
     def __post_init__(self):
         if self.source is not None:
             self.end_sample = round(self.source.start_seconds * SAMPLE_RATE) + len(self.source.audio)
+
+    @property
+    def response_text(self):
+        # Keep the accepted speaker boundary attached to its words, even if review revises them.
+        return self.response_prefix + self.text if self.text.strip() else ""
 
     @property
     def end_turn(self):

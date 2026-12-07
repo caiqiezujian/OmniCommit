@@ -59,7 +59,7 @@ def packet(client, *ids):
     response = client.post(URL + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
     assert response.status_code == 200, response.text
     text = response.json()["src"]
-    assert SPK_CHANGE not in text and DIRECT not in text and WAIT not in text
+    assert DIRECT not in text and WAIT not in text
     return text
 
 
@@ -71,7 +71,7 @@ def test_deadline_replaces_reviewed_turns_with_merged_audio_and_accepted_reply(a
     with client_for(model, debug_dir=tmp_path) as client:
         assert packet(client, 1, 2) == "Intro."
         assert packet(client, 3) == ""
-        assert packet(client, 4) == "I'll go now."
+        assert packet(client, 4) == SPK_CHANGE + "I'll go now."
         assert client.get(URL + "/result").json()["turns"][-1]["text"] == aggregate
         assert packet(client, 5) == " Bye."
     assert model.redecodes() == [(((1,), (2, 3, 4)), (primary[0],))]
@@ -98,7 +98,7 @@ def test_accepted_german_review_is_the_history_seen_by_the_following_audio(tmp_p
     with client_for(model, debug_dir=tmp_path) as client:
         assert [packet(client, i) for i in (1, 2, 3)] == ["Intro.", "", ""]
         delivered = packet(client, 4)
-        assert delivered == candidate
+        assert delivered == SPK_CHANGE + candidate
         result = client.get(URL + "/result").json()
         assert result["text"] == delivered
         assert packet(client, 5) == ""
@@ -123,9 +123,9 @@ def test_merged_wait_releases_buffered_chinese_and_preserves_ordinary_history(la
     model = AudioReplay(primary, {(2, 3, 4): WAIT})
     with client_for(model) as client:
         assert [packet(client, i) for i in (1, 2, 3)] == ["Intro.", "", ""]
-        assert packet(client, 4) == question + additional
+        assert packet(client, 4) == SPK_CHANGE + question + additional
         result = client.get(URL + "/result").json()
-        assert (result["action"], result["text"]) == ("DIRECT", question + additional)
+        assert (result["action"], result["text"]) == ("DIRECT", SPK_CHANGE + question + additional)
         assert result["turns"][-1]["text"] == last_second
         assert result["turns"][-1]["action"] == ("WAIT" if last_second == WAIT else "DIRECT")
         assert packet(client, 5) == "Next."
@@ -140,7 +140,7 @@ def test_merged_wait_at_new_boundary_returns_old_speaker_and_delays_new_one():
     primary = [DIRECT + "Intro.", marked_question, WAIT, marked_answer, WAIT, WAIT]
     model = AudioReplay(primary, {(2, 3, 4): WAIT, (2, 3): WAIT, (4, 5, 6): marked_answer})
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 7)] == ["Intro.", "", "", question, "", answer]
+        assert [packet(client, i) for i in range(1, 7)] == ["Intro.", "", "", SPK_CHANGE + question, "", SPK_CHANGE + answer]
         assert client.post(URL + "/end").json() == {"src": ""}
     assert model.calls[-1] == (((1,), (2,), (3,), (4, 5, 6)), tuple(primary[:3]))
 
@@ -174,7 +174,7 @@ def test_next_packet_decodes_against_the_german_sentence_actually_delivered():
         assert packet(client, 3) == ""
         assert packet(client, 4) == ""
         accepted = packet(client, 5)
-        assert accepted == sentence
+        assert accepted == SPK_CHANGE + sentence
         next_packet = packet(client, 6, 7)
         assert next_packet == following
         assert (accepted + next_packet).count("und komme aus Deutschland.") == 1
@@ -192,7 +192,7 @@ def test_unexpected_review_boundary_runs_single_second_once_without_repeating_sa
     candidate = DIRECT + SPK_CHANGE + "B says" + SPK_CHANGE + "Other voice."
     model = AudioReplay(primary, {(2, 3, 4): candidate})
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["Intro.", "", "", "B says hello.", " Next."]
+        assert [packet(client, i) for i in range(1, 6)] == ["Intro.", "", "", SPK_CHANGE + "B says hello.", " Next."]
     assert [clips[-1] for clips, _ in model.calls] == [(1,), (2,), (3,), (2, 3, 4), (4,), (5,)]
     assert model.calls[-1][1] == tuple(primary[:4])
 
@@ -202,7 +202,7 @@ def test_immediate_next_speaker_reuses_single_round_and_starts_the_next_clock():
                DIRECT + SPK_CHANGE + "C", DIRECT + " continues", WAIT]
     model = AudioReplay(primary, {(3, 4, 5): DIRECT + SPK_CHANGE + "C continues."})
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["", "A", "B", "", "C continues."]
+        assert [packet(client, i) for i in range(1, 6)] == ["", SPK_CHANGE + "A", SPK_CHANGE + "B", "", SPK_CHANGE + "C continues."]
     assert model.redecodes() == [(((1,), (2,), (3, 4, 5)), tuple(primary[:2]))]
 
 
@@ -216,7 +216,7 @@ def test_switch_mid_start_and_mid_end_includes_both_shared_seconds_and_only_rele
         (2, 3, 4, 5): c_review,
     })
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["Intro.", "A ends.", "I agree!", "", "C starts now."]
+        assert [packet(client, i) for i in range(1, 6)] == ["Intro.", "A ends.", SPK_CHANGE + "I agree!", "", SPK_CHANGE + "C starts now."]
         assert packet(client, 6) == " Next."
     assert model.redecodes() == [
         (((1,), (2, 3)), (primary[0],)),
@@ -234,7 +234,7 @@ def test_uncertain_boundary_or_review_failure_releases_only_original_speaker_onc
     primary = [DIRECT + "Old." + SPK_CHANGE + "New", DIRECT + " text", WAIT, DIRECT + " Next."]
     model = AudioReplay(primary, {(1, 2, 3): unsuitable})
     with client_for(model) as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["Old.", "", "New text", " Next."]
+        assert [packet(client, i) for i in range(1, 5)] == ["Old.", "", SPK_CHANGE + "New text", " Next."]
         assert client.post(URL + "/end").json() == {"src": ""}
     assert model.redecodes() == [(((1, 2, 3),), ())]
     assert model.calls[-1][1] == tuple(primary[:3])
@@ -249,7 +249,7 @@ def test_review_anchor_ignores_case_and_punctuation_but_preserves_thai_vowels(ol
                         {(1, 2, 3): DIRECT + reviewed_old + SPK_CHANGE + "New!"})
     with client_for(model) as client:
         assert packet(client, 1) == old
-        assert packet(client, 2, 3) == expected
+        assert packet(client, 2, 3) == SPK_CHANGE + expected
     assert model.redecodes() == [(((1, 2, 3),), ())]
 
 
@@ -259,7 +259,7 @@ def test_midturn_speaker_flush_reviews_heard_audio_once_on_pause_or_end(final):
     model = AudioReplay(primary, {(1, 2): DIRECT + "A." + SPK_CHANGE + "B continues."})
     with client_for(model) as client:
         assert packet(client, 1, 2) == "A."
-        for expected in ("B continues.", ""):
+        for expected in (SPK_CHANGE + "B continues.", ""):
             assert client.post(URL + "/end", json={"post_msg_end_msg": final}).json() == {"src": expected}
     assert model.redecodes() == [(((1, 2),), ())]
 
@@ -273,8 +273,8 @@ def test_closed_speaker_does_not_include_later_audio_from_the_same_http_packet()
         (1, 2): finished_a, (3, 4, 5): DIRECT + SPK_CHANGE + "B speaks.",
     })
     with client_for(model) as client:
-        assert packet(client, 1, 2, 3, 4) == "A continues."
-        assert packet(client, 5) == "B speaks."
+        assert packet(client, 1, 2, 3, 4) == SPK_CHANGE + "A continues."
+        assert packet(client, 5) == SPK_CHANGE + "B speaks."
     assert [clips[-1] for clips, _ in model.redecodes()] == [(1, 2, 3), (1, 2), (3, 4, 5)]
     assert model.calls[-1] == (((1, 2), (3, 4, 5)), (finished_a,))
 
@@ -290,17 +290,17 @@ def test_merged_five_second_wait_review_supplies_each_original_sample_once():
         assert packet(client, 1, 2, 3, 4, 5) == "Intro."
         assert packet(client, 6) == "Old ends."
         assert packet(client, 7) == ""
-        assert packet(client, 8) == "New."
+        assert packet(client, 8) == SPK_CHANGE + "New."
         assert packet(client, 9) == " Next."
     assert model.redecodes() == [(((2, 3, 4, 5, 6),), ()), (((2, 3, 4, 5, 6, 7, 8),), ())]
     assert model.calls[-1] == (((2, 3, 4, 5, 6, 7, 8), (9,)), (DIRECT + "Old ends." + SPK_CHANGE + "New.",))
 
 
-def test_disabled_returns_plain_text_immediately_and_does_not_run_a_review():
+def test_disabled_returns_speaker_marker_immediately_without_a_review():
     primary = [DIRECT + "A." + SPK_CHANGE + "B", DIRECT + " continues", WAIT]
     model = AudioReplay(primary, {})
     with client_for(model, enabled=False) as client:
-        assert [packet(client, i) for i in range(1, 4)] == ["A.B", " continues", ""]
+        assert [packet(client, i) for i in range(1, 4)] == ["A." + SPK_CHANGE + "B", " continues", ""]
     assert model.redecodes() == []
     assert model.calls[-1][1] == tuple(primary[:2])
 
@@ -309,7 +309,7 @@ def test_speaker_review_larger_than_window_falls_back_to_single_turn_decoding():
     primary = [DIRECT + SPK_CHANGE + "First", WAIT, DIRECT + " speaker.", DIRECT + " Next."]
     model = AudioReplay(primary, {})
     with client_for(model, window_seconds=2, discard_seconds=1) as client:
-        assert [packet(client, i) for i in range(1, 5)] == ["", "", "First speaker.", " Next."]
+        assert [packet(client, i) for i in range(1, 5)] == ["", "", SPK_CHANGE + "First speaker.", " Next."]
         assert client.post(URL + "/end").json() == {"src": ""}
     assert [clips[-1] for clips, _ in model.calls] == [(1,), (2,), (3,), (4,)]
 
@@ -321,7 +321,7 @@ def test_shared_boundary_cannot_extend_review_past_backend_item_limit(tmp_path):
     model = AudioReplay(primary, {(1, 2): first_review})
     model.max_audio_seconds = 3
     with client_for(model, debug_dir=tmp_path) as client:
-        assert [packet(client, i) for i in range(1, 6)] == ["", "A ends.", "", "B continues", " Next."]
+        assert [packet(client, i) for i in range(1, 6)] == ["", SPK_CHANGE + "A ends.", "", SPK_CHANGE + "B continues", " Next."]
     assert model.redecodes() == [(((1, 2),), ())]
     assert model.calls[-1] == (((1, 2), (3,), (4,), (5,)), (first_review, primary[2], WAIT))
     journal, = tmp_path.rglob("events.jsonl")
@@ -337,7 +337,7 @@ def test_long_speaker_delay_owns_waits_through_an_early_flush():
         assert packet(client, 1, 2, 3, 4, 5, 6) == ""
         assert packet(client, 7) == ""
         assert packet(client, 8) == ""
-        assert client.post(URL + "/end").json() == {"src": "A speaks."}
+        assert client.post(URL + "/end").json() == {"src": SPK_CHANGE + "A speaks."}
     assert model.redecodes() == [((combined,), ())]
 
 
@@ -345,7 +345,7 @@ def test_later_continuation_in_packet_is_added_after_review_exactly_once():
     primary = [DIRECT + SPK_CHANGE + "Ready", WAIT, WAIT, DIRECT + " Okay.", WAIT]
     model = AudioReplay(primary, {(1, 2, 3): DIRECT + SPK_CHANGE + "Ready?"})
     with client_for(model) as client:
-        assert packet(client, 1, 2, 3, 4) == "Ready? Okay."
+        assert packet(client, 1, 2, 3, 4) == SPK_CHANGE + "Ready? Okay."
         assert packet(client, 5) == ""
     assert model.redecodes() == [(((1, 2, 3),), ())]
     assert model.calls[-2] == (((1, 2, 3), (4,)), (DIRECT + SPK_CHANGE + "Ready?",))
@@ -371,7 +371,7 @@ def test_old_waits_and_merged_speaker_wait_stay_out_of_five_second_recovery(tmp_
     with client_for(model, wait_review=True, debug_dir=tmp_path) as client:
         rows = send_packet(client, 1, 2, 3, 4, expected="Hola.")
         rows += send_packet(client, 5, 6, expected="")
-        rows += send_packet(client, 7, expected=question)
+        rows += send_packet(client, 7, expected=SPK_CHANGE + question)
         rows += send_packet(client, 8, 9, expected="")
         rows += send_packet(client, 10, 11, 12, expected="再等一下。")
         assert client.post(URL + "/end").json() == {"src": ""}
@@ -453,7 +453,7 @@ def test_packet_boundaries_preserve_delivery_across_recovery_and_output_guards(p
         outputs.append(closed.json()["src"])
         assert client.post(URL + "/end", json={"post_msg_end_msg": True}).json() == {"src": ""}
 
-    assert "".join(outputs) == "开场。旧话。新话。继续。Thank you.结论。末尾。"
+    assert "".join(outputs) == "开场。旧话。" + SPK_CHANGE + "新话。继续。Thank you.结论。末尾。"
     assert [clips[-1] for clips, _ in model.redecodes()] == [first_review, speaker_audio, second_review]
     assert next(history for clips, history in model.calls if clips[-1] == (9,)) == (reviewed, WAIT, continuation)
     assert next(history for clips, history in model.calls if clips[-1] == (11,))[-2:] == (WAIT, thanks)

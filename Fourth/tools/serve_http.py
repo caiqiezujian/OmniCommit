@@ -36,7 +36,7 @@ def main(argv=None):
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--speaker-delay", action=argparse.BooleanOptionalAction, default=True,
                         help="Hold new speakers and decode accumulated audio at release. "
-                             "An accepted merged turn feeds the next decode. HTTP src contains plain text.")
+                             "An accepted merged turn feeds the next decode. HTTP src includes speaker change markers with the new speaker's text.")
     parser.add_argument("--speaker-delay-turns", type=int, default=2,
                         help="Audio turns to hold starting with the switch turn; another switch releases the earlier span")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,

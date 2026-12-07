@@ -484,8 +484,7 @@ class HTTPStreamSession(FourthStreamSession):
                     corrected["repetition"] = info
                     return retry, corrected, history
                 info["retry_text"] = corrected["display_text"]
-                # The client sees plain text. A speaker token added during a forced
-                # retry cannot by itself make the already displayed words new.
+                # A speaker marker added during a retry still refers to the same repeated words.
                 retry_phrase = phrase_key(corrected["display_text"]) if corrected["action"] == "DIRECT" else ()
                 if "thank_you_confirmed_after" in corrected:
                     self.repeated_turns.reset()
@@ -983,7 +982,7 @@ class Meeting:
             window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
             item_limit = getattr(self.session.backend, "max_audio_seconds", None)
             review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
-            queue.append(SpeakerDelivery(trace.packet_number, number, leading_space + words,
+            queue.append(SpeakerDelivery(trace.packet_number, number, words, response_prefix=leading_space + SPK_CHANGE,
                                          due_turn=number + self.speaker_delay_turns, source=source,
                                          before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
             before.append(words)
@@ -994,7 +993,8 @@ class Meeting:
     def response_text(self, turns, trace, previous, previous_text, *, flush=False, failed=False):
         """Drain ready spans in client order; an end request also releases pending speech."""
         if not self.speaker_delay_enabled or not self.session.protocol.speaker_changes:
-            return "".join(turn["display_text"] for turn in turns)
+            return "".join(turn["text"].removeprefix(self.session.protocol.prefix)
+                           for turn in turns if turn["action"] == "DIRECT")
 
         queue = self.pending_delivery
         if not queue:
@@ -1004,10 +1004,10 @@ class Meeting:
             for span in queue:
                 span.release("收尾" if flush else "部分结果", self.session.turn_count,
                              self.session, trace, allow_review=not failed)
-            outgoing = "".join(span.text for span in queue)
+            outgoing = "".join(span.response_text for span in queue)
             queue.clear()
         elif not failed and (head.due_turn is None or head.release_reason):
-            outgoing = queue.popleft().text
+            outgoing = queue.popleft().response_text
         else:
             outgoing = ""
 
