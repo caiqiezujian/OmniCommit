@@ -125,6 +125,10 @@ def plan_blocks(sources, rng, *, max_seconds=120):
     language_count = len(set(langs))
     if language_count > 3:
         raise ValueError("too many languages")
+    bilingual = language_count == 2
+    # Two languages must both return (A B A B). Three languages need at
+    # least one return (e.g. A B C A). A monolingual route has one entry.
+    minimum_language_runs = 1 if language_count == 1 else 4
 
     for _ in range(8):
         visits = [0] * len(sources)
@@ -146,13 +150,16 @@ def plan_blocks(sources, rng, *, max_seconds=120):
                 candidates = [i for i in candidates if blocks[i][visits[i]][2] <= elapsed]
                 if not candidates:
                     break
-            # Lead with a source that can recur. Then alternate languages when
-            # available; encourage every source to get its own first turn.
-            if previous is None:
+            # Give each source a first turn. In bilingual mixtures the opening
+            # source may be short: another source of the same language can
+            # supply its next turn.
+            if previous is None and not bilingual:
                 repeatable = [i for i in candidates if len(blocks[i]) > 1]
                 candidates = repeatable or candidates
-            else:
+            elif previous is not None:
                 different = [i for i in candidates if langs[i] != langs[previous]]
+                if bilingual and not different:
+                    break
                 candidates = different or candidates
             pick = min(candidates, key=lambda i: (visits[i], lang_visits[langs[i]], rng.random()))
             left, right, duration = blocks[pick][visits[pick]]
@@ -165,8 +172,7 @@ def plan_blocks(sources, rng, *, max_seconds=120):
                 route.append(langs[pick])
             previous = pick
         # Every selected source has to be heard; an actual return is mandatory.
-        # For two/three languages at least one language must recur as well.
-        if min(visits) and max(visits) >= 2 and (language_count == 1 or len(route) > language_count):
+        if min(visits) and max(visits) >= 2 and len(route) >= minimum_language_runs:
             if 2 * longest_ms <= max_seconds * 1000 - time_left:
                 return sequence
     raise ValueError("sources cannot form a returning interleave within the duration limit")

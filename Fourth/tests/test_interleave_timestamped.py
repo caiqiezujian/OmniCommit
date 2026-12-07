@@ -17,7 +17,7 @@ from fourth_asr.interleave_plan import origin_key, plan_blocks
 from fourth_asr.protocol import SPK_CHANGE, get_protocol
 from fourth_asr.timestamped_source import parse_record, synthesis_boundaries
 from build_sft import prepare_record
-from interleave_timestamped import build
+from interleave_timestamped import build, jobs_for
 
 
 def make_source(path, lang, count, amplitude, *, split=1000, rate=16000):
@@ -66,32 +66,39 @@ def test_distinct_case_sensitive_video_ids_and_ambiguous_serial():
     assert origin_key("unknown_2024_13.wav") is None
 
 
+def test_default_plan_prioritizes_bilingual_examples():
+    expected = {1: 450, 2: 14100, 3: 450}
+    quotas, jobs = jobs_for(15000, [1, 2, 3], random.Random(17))
+    assert quotas == expected
+    assert Counter(jobs) == expected
+
+
 def test_return_to_original_voice_and_recast(tmp_path):
     zh = tmp_path / "BV1gt411u7BX_0.0_4.0.wav"
     en = tmp_path / "fcLLbVhlcXg_0.0_4.0.wav"
     a = load_source(make_source(zh, "zh", 4, 1000), zh, "zh")
     b = load_source(make_source(en, "en", 4, -2000), en, "en")
-    plan = [(0, 0, 1), (1, 1, 2), (0, 2, 3)]
+    plan = [(0, 0, 1), (1, 1, 2), (0, 2, 3), (1, 3, 4)]
     dest = tmp_path / "interleaved.wav"
-    row = render_sample([a, b], plan, [0, 150, 0], dest)
+    row = render_sample([a, b], plan, [0, 150, 0, 0], dest)
     pcm, rate = sf.read(dest, dtype="int16")
-    assert rate == 16000 and pcm.shape == (round(3.15 * rate),)
-    assert list(pcm[[8000, 16800, 26000, 42000]]) == [1000, 0, -1900, 1200]
-    assert [t["index"] for t in row["timestamps"]] == [1, 2, 3]
+    assert rate == 16000 and pcm.shape == (round(4.15 * rate),)
+    assert list(pcm[[8000, 16800, 26000, 42000, 58000]]) == [1000, 0, -1900, 1200, -1700]
+    assert [t["index"] for t in row["timestamps"]] == [1, 2, 3, 4]
     units = parse_record(row, len(pcm) * 1000 / rate)
-    assert [(u.start_ms, u.end_ms) for u in units] == [(0,1000), (1150,2150), (2150,3150)]
-    assert [u.text.strip() for u in units] == ["甲0好。", "Word1 ends.", "甲2好。"]
-    assert [u.spans[0][0] for u in units] == ["zh", "en", "zh"]
-    first, second, returning = (u.spans[0][1] for u in units)
-    assert first == returning and second != first
+    assert [(u.start_ms, u.end_ms) for u in units] == [(0,1000), (1150,2150), (2150,3150), (3150,4150)]
+    assert [u.text.strip() for u in units] == ["甲0好。", "Word1 ends.", "甲2好。", "Word3 ends."]
+    assert [u.spans[0][0] for u in units] == ["zh", "en", "zh", "en"]
+    first, second, first_again, second_again = (u.spans[0][1] for u in units)
+    assert (first, second) == (first_again, second_again) and first != second
     assert [(c.start_ms, c.end_ms) for c in units[1].children] == [(1150,1650), (1650,2150)]
-    assert synthesis_boundaries(row, units, Counter()) == {1, 2}
+    assert synthesis_boundaries(row, units, Counter()) == {1, 2, 3}
     data, _ = prepare_record(row, tmp_path, [1000], "normalized", "merged-unit",
                              protocol=get_protocol("speaker"), short_ms=300)
     training = json.loads(data[1000][0])
-    assert len(training["audios"]) == 4
+    assert len(training["audios"]) == 5
     assert sum(m["content"].count(SPK_CHANGE) for m in training["messages"]
-               if m["role"] == "assistant") == 2
+               if m["role"] == "assistant") == 3
 
 
 def test_annotated_language_must_agree_with_source(tmp_path):
@@ -121,9 +128,30 @@ def test_scheduler_revisits_and_consumes_forward(tmp_path):
 def test_dominant_indivisible_middle_cannot_count_as_interleaving(tmp_path):
     a_path, b_path = tmp_path / "voice_a.wav", tmp_path / "voice_b.wav"
     a = load_source(make_source(a_path, "zh", 2, 2000), a_path, "zh")
-    b = load_source(make_source(b_path, "en", 1, -2000, split=80000), b_path, "en")
+    b = load_source(make_source(b_path, "zh", 1, -2000, split=80000), b_path, "zh")
     with pytest.raises(ValueError):
         plan_blocks([a, b], random.Random(7))
+
+
+def test_bilingual_plan_rejects_single_foreign_insertion(tmp_path):
+    a_path, b_path = tmp_path / "voice_a.wav", tmp_path / "voice_b.wav"
+    a = load_source(make_source(a_path, "zh", 2, 2000), a_path, "zh")
+    b = load_source(make_source(b_path, "en", 1, -2000), b_path, "en")
+    with pytest.raises(ValueError):
+        plan_blocks([a, b], random.Random(7))
+
+
+def test_bilingual_plan_stops_before_same_language_tail(tmp_path):
+    sources = []
+    for i, (lang, count) in enumerate([("zh", 24), ("en", 2), ("zh", 24)]):
+        wav = tmp_path / f"voice_{i}.wav"
+        sources.append(load_source(make_source(wav, lang, count, 1000), wav, lang))
+    plan = plan_blocks(sources, random.Random(43))
+    assert {idx for idx, _, _ in plan} == {0, 1, 2}
+    route = [sources[idx].language for idx, _, _ in plan]
+    assert 4 <= len(route) <= 5
+    assert route.count("en") == 2
+    assert all(a != b for a, b in zip(route, route[1:]))
 
 
 def test_unpunctuated_chinese_can_return_after_aligned_pause(tmp_path):
@@ -137,8 +165,10 @@ def test_unpunctuated_chinese_can_return_after_aligned_pause(tmp_path):
            "output": {"segments": [{"source_text": text} for text in texts]},
            "timestamps": [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 2000, "end_ms": 3000}]}
     a = load_source(row, wav, "zh")
-    b = load_source(make_source(en, "en", 1, -2000), en, "en")
-    assert plan_blocks([a, b], random.Random(7)) == [(0, 0, 1), (1, 0, 1), (0, 1, 2)]
+    b = load_source(make_source(en, "en", 2, -2000), en, "en")
+    plan = plan_blocks([a, b], random.Random(7))
+    assert [(lo, hi) for idx, lo, hi in plan if idx == 0] == [(0, 1), (1, 2)]
+    assert [idx for idx, _, _ in plan] in ([0, 1, 0, 1], [1, 0, 1, 0])
 
 
 def write_corpus(root, suffix=".jsonl", has_audio_after_annotation=False):
@@ -188,6 +218,9 @@ def test_final_manifest_and_borrowed_rows(tmp_path, suffix, has_audio_after_anno
     assert {p for p in tmp_path.rglob("*") if p.is_file()} == {*inputs, output_file, synthetic_wav}
     assert all(path.read_bytes() == content for path, content in inputs.items())
     clips = sample["synthesis"]["clips"]
+    route = [clip["language"] for clip in clips]
+    assert set(route) == {"zh", "en"}
+    assert min(Counter(route).values()) >= 2 and all(a != b for a, b in zip(route, route[1:]))
     count_by_source = {}
     for clip in clips:
         path = Path(clip["audio"])

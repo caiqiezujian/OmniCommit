@@ -1,6 +1,7 @@
 """Splice annotated speech at semantic boundaries and project labels onto the new WAV."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
@@ -57,18 +58,21 @@ def load_source(record, path, language):
     return Source(path, language, units, info.samplerate, info.frames, tuple(stamps))
 
 
-def _crop(source, first, last):
+def _crop(source, first, last, handles, stack):
     try:
-        with sf.SoundFile(str(source.path)) as audio:
+        audio = handles.get(source.path)
+        if audio is None:
+            audio = stack.enter_context(sf.SoundFile(str(source.path)))
             if len(audio) != source.frames or audio.samplerate != source.rate:
                 raise ValueError(f"Audio changed after source validation: {source.path}")
-            audio.seek(first)
-            pcm = audio.read(last - first, dtype="float32", always_2d=True)
+            handles[source.path] = audio
+        audio.seek(first)
+        pcm = audio.read(last - first, dtype="float32", always_2d=True)
     except (RuntimeError, OSError) as exc:
         raise ValueError(f"Cannot read source audio {source.path}: {exc}") from exc
     if len(pcm) != last - first or not np.isfinite(pcm).all():
         raise ValueError(f"Truncated or nonfinite source audio: {source.path}")
-    mono = pcm.mean(axis=1, dtype=np.float32)
+    mono = pcm[:, 0] if pcm.shape[1] == 1 else pcm.mean(axis=1, dtype=np.float32)
     if source.rate != SAMPLE_RATE:
         from scipy.signal import resample_poly
 
@@ -154,51 +158,53 @@ def render_sample(sources, plan, gaps_ms, destination):
     speakers, previous_stop = {}, {}
     position = 0
     last_text = last_language = ""
-    for (source_index, begin, stop), gap in zip(plan, gaps_ms):
-        if not (0 <= source_index < len(sources) and type(gap) is int and gap >= 0):
-            raise ValueError("Invalid source index or gap duration")
-        source = sources[source_index]
-        units = source.units
-        if not (previous_stop.get(source.path, 0) <= begin < stop <= len(units)):
-            raise ValueError("Source clips must advance in transcript order without repeated units")
-        previous_stop[source.path] = stop
-        selected = units[begin:stop]
-        onset = selected[0].start_ms
-        finish = max(u.end_ms for u in selected)
-        if (any(u.end_ms > onset for u in units[:begin])
-                or (stop < len(units) and units[stop].start_ms < finish)):
-            raise ValueError("Cannot splice through overlapping speech")
-        first = round(onset * source.rate / 1000)
-        last = round(finish * source.rate / 1000)
-        if not 0 <= first < last <= source.frames:
-            raise ValueError("Timestamp crop falls outside the source sample grid")
-        pcm = _crop(source, first, last)
-        gap_samples = gap * SAMPLE_RATE // 1000
-        if gap_samples:
-            chunks.append(np.zeros(gap_samples, dtype=np.float32))
-        position += gap_samples
+    with ExitStack() as stack:
+        handles = {}
+        for (source_index, begin, stop), gap in zip(plan, gaps_ms):
+            if not (0 <= source_index < len(sources) and type(gap) is int and gap >= 0):
+                raise ValueError("Invalid source index or gap duration")
+            source = sources[source_index]
+            units = source.units
+            if not (previous_stop.get(source.path, 0) <= begin < stop <= len(units)):
+                raise ValueError("Source clips must advance in transcript order without repeated units")
+            previous_stop[source.path] = stop
+            selected = units[begin:stop]
+            onset = selected[0].start_ms
+            finish = max(u.end_ms for u in selected)
+            if (any(u.end_ms > onset for u in units[:begin])
+                    or (stop < len(units) and units[stop].start_ms < finish)):
+                raise ValueError("Cannot splice through overlapping speech")
+            first = round(onset * source.rate / 1000)
+            last = round(finish * source.rate / 1000)
+            if not 0 <= first < last <= source.frames:
+                raise ValueError("Timestamp crop falls outside the source sample grid")
+            pcm = _crop(source, first, last, handles, stack)
+            gap_samples = gap * SAMPLE_RATE // 1000
+            if gap_samples:
+                chunks.append(np.zeros(gap_samples, dtype=np.float32))
+            position += gap_samples
 
-        def interval(start_ms, end_ms):
-            left = round((round(start_ms * source.rate / 1000) - first) * SAMPLE_RATE / source.rate)
-            right = round((round(end_ms * source.rate / 1000) - first) * SAMPLE_RATE / source.rate)
-            if not 0 <= left < right <= len(pcm):
-                raise ValueError("Annotation outside its clip or shorter than a resampled frame")
-            return (position + left) * 1000 / SAMPLE_RATE, (position + right) * 1000 / SAMPLE_RATE
+            def interval(start_ms, end_ms):
+                left = round((round(start_ms * source.rate / 1000) - first) * SAMPLE_RATE / source.rate)
+                right = round((round(end_ms * source.rate / 1000) - first) * SAMPLE_RATE / source.rate)
+                if not 0 <= left < right <= len(pcm):
+                    raise ValueError("Annotation outside its clip or shorter than a resampled frame")
+                return (position + left) * 1000 / SAMPLE_RATE, (position + right) * 1000 / SAMPLE_RATE
 
-        def speaker_id(old):
-            return speakers.setdefault((source.path, old), f"spk{len(speakers) + 1}")
+            def speaker_id(old):
+                return speakers.setdefault((source.path, old), f"spk{len(speakers) + 1}")
 
-        for i in range(begin, stop):
-            unit = units[i]
-            space = _word_separator(last_text, unit.text, last_language, source.language) if i == begin else ""
-            times.append(_stamp(unit, source.stamps[i], len(times) + 1, interval, speaker_id, space))
-            last_text, last_language = unit.text, source.language
-        clips.append(dict(audio=str(source.path), language=source.language,
-                          source_first_unit=begin, source_stop_unit=stop, source_rate=source.rate,
-                          source_start_frame=first, source_end_frame=last, source_frames=source.frames,
-                          start_frame=position, end_frame=position + len(pcm), gap_before_ms=gap))
-        chunks.append(pcm)
-        position += len(pcm)
+            for i in range(begin, stop):
+                unit = units[i]
+                space = _word_separator(last_text, unit.text, last_language, source.language) if i == begin else ""
+                times.append(_stamp(unit, source.stamps[i], len(times) + 1, interval, speaker_id, space))
+                last_text, last_language = unit.text, source.language
+            clips.append(dict(audio=str(source.path), language=source.language,
+                              source_first_unit=begin, source_stop_unit=stop, source_rate=source.rate,
+                              source_start_frame=first, source_end_frame=last, source_frames=source.frames,
+                              start_frame=position, end_frame=position + len(pcm), gap_before_ms=gap))
+            chunks.append(pcm)
+            position += len(pcm)
     sections = [{"source_text": stamp["source_text"]} for stamp in times]
     row = dict(audios=[str(destination)], timestamps=times,
                output=json.dumps({"error": None, "segments": sections}, ensure_ascii=False, separators=(",", ":")),
