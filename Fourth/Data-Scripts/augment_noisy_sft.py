@@ -17,7 +17,7 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import decode_chunk_ref, encode_chunk_ref
-from fourth_asr.protocol import PROTOCOLS
+from fourth_asr.training_prompt import PROMPT_FORMATS
 
 
 # 直接修改这三个路径，然后运行 python Data-Scripts/augment_noisy_sft.py。
@@ -26,8 +26,6 @@ NOISY_AUDIO_DIR = Path("/data/yb/Code/OmniCommit/datasets/acoustic_audios")
 OUTPUT_JSONL = Path("/data/yb/Code/OmniCommit/datasets/fourth_source_1s_new/train.with_acoustic.1000ms.jsonl")
 
 PREFIX = "acoustic_"
-PROMPT_TOKENS = {p.system_prompt(mode): p.tokens for p in PROTOCOLS.values()
-                 for mode in ("normalized", "verbatim")}
 
 
 def row_source(row):
@@ -179,7 +177,8 @@ def copy_originals(source, staged, files, stats):
                 print(f"[原训练集] 已读 {stats['原训练行']} 行，候选 {len(offsets)} 行", flush=True)
             if tokens is None:
                 try:
-                    inventory = PROMPT_TOKENS[row["messages"][0]["content"]]
+                    profile, _ = PROMPT_FORMATS[row["messages"][0]["content"]]
+                    inventory = profile.tokens
                 except (IndexError, KeyError, TypeError):
                     pass
                 else:

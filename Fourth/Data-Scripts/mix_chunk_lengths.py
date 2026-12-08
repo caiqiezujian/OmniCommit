@@ -16,7 +16,8 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import PREFIX, decode_chunk_ref, encode_chunk_ref
-from fourth_asr.protocol import EOS, PROTOCOLS, WAIT, protocol_for_tokens
+from fourth_asr.protocol import EOS, WAIT, protocol_for_tokens
+from fourth_asr.training_prompt import PROMPT_FORMATS
 
 
 # 只需改这里。RANDOM_SEED=None 时每次随机，填入上一次打印的种子即可复现。
@@ -27,7 +28,6 @@ MIN_SECONDS, MAX_SECONDS = 2, 5
 TURNS_PER_GROUP = 10  # 每条选中的录音允许 1 到 ceil(完整秒数 / 10) 组合并。
 RANDOM_SEED = None
 
-PROFILES = {p.system_prompt(mode): p for p in PROTOCOLS.values() for mode in ("verbatim", "normalized")}
 DEFERRED = {"switch_deferred", "punctuation_deferred"}
 STANDARD_FIELDS = {"path", "start", "end", "input_seconds"}
 EPS = 1e-8
@@ -160,7 +160,7 @@ def scan(stream, profile):
             continue
         try:
             row = json.loads(raw)
-            actual = PROFILES[row["messages"][0]["content"]]
+            actual, _ = PROMPT_FORMATS[row["messages"][0]["content"]]
             if profile is not None and actual != profile:
                 raise ValueError("同一训练集中的 Fourth 协议与 token 清单须一致")
             profile = actual

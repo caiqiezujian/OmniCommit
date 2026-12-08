@@ -37,7 +37,7 @@ def python(*args, cwd, pythonpath=""):
 
 
 @pytest.mark.parametrize("registry,qwen_module", [("swift/llm/template", "template"), ("swift/template", "templates")])
-def test_recast_then_decode_third_training_row(deployed, tmp_path, registry, qwen_module):
+def test_recast_then_decode_fourth_training_row(deployed, tmp_path, registry, qwen_module):
     audio = tmp_path / "switch.wav"
     with wave.open(str(audio), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -74,9 +74,32 @@ def test_recast_then_decode_third_training_row(deployed, tmp_path, registry, qwe
     result = json.loads(python(checker, train, "--decode", "--framework", cwd=tmp_path, pythonpath=tmp_path))
     assert result["checked_rows"] == 1 and result["decoded"] and result["framework_checked"]
     row = json.loads(train.read_text(encoding="utf-8"))
+    old_prompt = ("Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
+                  "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers.")
+    prompt = old_prompt + " Transcribe in the original language. Do not translate."
+    assert row["messages"][0] == {"role": "system", "content": prompt}
     assert [msg["content"] for msg in row["messages"] if msg["role"] == "assistant"] == [
         "<|WAIT|>", "<|DIRECT|>你好。<|SPK_CHANGE|>Hello.", "<|WAIT|>",
     ]
+    verbatim = old_prompt.replace("Use digits for numbers.", "Preserve spoken numbers.")
+    custom = old_prompt + " Keep the timestamps."
+    probe = textwrap.dedent("""\
+        import json, sys
+        from types import SimpleNamespace
+        sys.path.insert(0, sys.argv[1])
+        from omnicommit_fourth_sft_plugin import OmniCommitQwen3OmniTemplate
+        template = OmniCommitQwen3OmniTemplate()
+        print(json.dumps([
+            template._preprocess_inputs(SimpleNamespace(system=text, audios=[])).system
+            for text in sys.argv[2:]
+        ]))
+    """)
+    seen = python("-c", probe, deployed / "SFT-Scripts", old_prompt, prompt, verbatim, custom,
+                  cwd=tmp_path, pythonpath=tmp_path)
+    assert json.loads(seen) == [old_prompt, prompt, verbatim, custom]
+    row["messages"][0]["content"] = old_prompt
+    train.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert json.loads(python(checker, train, cwd=tmp_path))["checked_rows"] == 1
 
 
 @pytest.mark.parametrize("script,option", [

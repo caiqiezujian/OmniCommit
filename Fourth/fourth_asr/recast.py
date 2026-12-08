@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .chunk_refs import MAX_CHUNK_SECONDS, encode_chunk_ref
 from .protocol import EOS, WAIT, FourthProtocol
+from .training_prompt import training_system_prompt
 from .semantic_preparation import STANDALONE, closes_clause, unfinished_tail
 from .timestamped_source import Unit
 
@@ -80,7 +81,7 @@ def build_sft_row(units: list[Unit], path: Path, frames: int, rate: int,
         audit.update(switch_deferred_turns=[], punctuation_deferred_turns=[])
 
     refs = []
-    messages = [{"role": "system", "content": protocol.system_prompt(number_format)}]
+    messages = [{"role": "system", "content": training_system_prompt(protocol, number_format)}]
     cursor, start, turn = 0, 0, 1
     ready = 0
     state = None

@@ -16,6 +16,7 @@ from fourth_asr.protocol import DIRECT, EOS, WAIT, get_protocol
 from fourth_asr.recast import build_sft_row
 from fourth_asr.sft_checks import main as check_sft, validate_row
 from fourth_asr.timestamped_source import Unit
+from fourth_asr.training_prompt import training_system_prompt
 
 generate = runpy.run_path(str(FOURTH / "Data-Scripts" / "build_silence_sft.py"))["generate"]
 
@@ -43,7 +44,7 @@ def test_whole_recording_all_wait_and_mixed_training_preflight(tmp_path):
     profile = get_protocol("speaker")
     for row in by_path.values():
         turns = len(row["audios"])
-        assert row["messages"][0]["content"] == profile.system_prompt("normalized")
+        assert row["messages"][0]["content"] == training_system_prompt(profile, "normalized")
         assert [m["content"] for m in row["messages"][1::2]] == ["<audio>"] * turns + [EOS]
         assert [m["content"] for m in row["messages"][2::2]] == [WAIT] * (turns + 1)
         assert row["recast"]["events"] == [{"turn": 1, "kind": "silence_only"}, {"turn": turns, "kind": "audio_end"}]

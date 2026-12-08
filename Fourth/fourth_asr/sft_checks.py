@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .chunk_refs import decode_chunk_ref
 from .protocol import DIRECT, EOS, PROTOCOLS, SPK_CHANGE, WAIT, protocol_for_tokens
+from .training_prompt import PROMPT_FORMATS
 from .training_audio import SAMPLE_RATE, chunk_wav_bytes
 
 
@@ -103,8 +104,8 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
         profiles = [p for p in profiles if set(p.tokens) == set(token_inventory)]
         if not profiles:
             raise ValueError("Unexpected Fourth token inventory")
-    profile = next((p for p in profiles if instruction in (p.system_prompt(), p.system_prompt("normalized"))), None)
-    if profile is None:
+    profile, _ = PROMPT_FORMATS.get(instruction, (None, None))
+    if profile not in profiles:
         raise ValueError("Unexpected Fourth system instruction")
     if not open_end and (_content(messages[-2], "user") != EOS or _content(messages[-1], "assistant") != WAIT):
         raise ValueError("Expected final text-only end_of_audio followed by standalone WAIT")

@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.annotation_tail import simple_period_offset
 from fourth_asr.chunk_refs import decode_chunk_ref
 from fourth_asr.continuation_punctuation import continuation_replacement
-from fourth_asr.protocol import PROTOCOLS, SPK_CHANGE, WAIT, protocol_for_tokens
+from fourth_asr.protocol import SPK_CHANGE, WAIT, protocol_for_tokens
+from fourth_asr.training_prompt import PROMPT_FORMATS, training_system_prompt
 from fourth_asr.semantic_preparation import STANDALONE
 from fourth_asr.sft_checks import validate_row
 
@@ -24,7 +25,6 @@ HAN = re.compile(r"[\u3400-\u9fff]+")
 SHORT_CLAUSE = re.compile(r"[\u3400-\u9fff]{1,3}|[A-Za-z]+(?:['’][A-Za-z]+)?(?:\s+[A-Za-z]+)?")
 ACKNOWLEDGMENTS = STANDALONE | {"行", "嗯嗯", "是的", "没错", "明白", "收到", "对的",
                                  "好的", "okay", "sure", "right", "thanks", "thank you"}
-BY_PROMPT = {p.system_prompt(mode): p for p in PROTOCOLS.values() for mode in ("normalized", "verbatim")}
 TRAIN_FILE = "train.filtered.jsonl"
 ROW_ERRORS = (ValueError, TypeError, IndexError, KeyError, OverflowError, RecursionError)
 
@@ -159,7 +159,7 @@ def profile_after_leading_silence(stream, fallback, policy):
                 validate_row(row, decode=False)
             except ROW_ERRORS:
                 continue
-            actual = BY_PROMPT[row["messages"][0]["content"]]
+            actual, _ = PROMPT_FORMATS[row["messages"][0]["content"]]
             maximum, signals, _ = punctuation_evidence(row, actual)
             if punctuation_exclusion(maximum, signals, policy) is None:
                 return actual
@@ -193,7 +193,7 @@ def scan(source, staging, profile, policy):
                     details["all_wait_targets"] = True
                     stats["invalid_all_wait_rows"] += 1
             else:
-                actual = BY_PROMPT[row["messages"][0]["content"]]
+                actual, number_format = PROMPT_FORMATS[row["messages"][0]["content"]]
                 audio_turns = len(row["audios"])
                 waits = sum(row["messages"][2 * t]["content"] == WAIT for t in range(1, audio_turns + 1))
                 totals = dict(rows=1, audio_turns=audio_turns, direct_turns=audio_turns - waits, wait_turns=waits,
@@ -205,8 +205,7 @@ def scan(source, staging, profile, policy):
                     if actual != profile:
                         # Recognized Fourth protocols share the same standalone WAIT and audio events.
                         prompt = row["messages"][0]
-                        number_format = "normalized" if prompt["content"] == actual.system_prompt("normalized") else "verbatim"
-                        prompt["content"] = profile.system_prompt(number_format)
+                        prompt["content"] = training_system_prompt(profile, number_format)
                         raw = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
                         stats["all_wait_system_prompts_adapted"] += 1
                     after.update(totals)

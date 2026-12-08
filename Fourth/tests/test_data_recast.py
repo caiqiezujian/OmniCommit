@@ -12,6 +12,7 @@ FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH))
 from fourth_asr.chunk_refs import decode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT, get_protocol, parse_reply
+from fourth_asr.training_prompt import SPEAKER_DIGITS
 
 
 @pytest.mark.parametrize("mode", ["speaker", "explicit"])
@@ -88,7 +89,7 @@ def test_fourth_preserves_intervals_and_text(tmp_path, mode):
     assert [ref["input_seconds"] for ref in refs] == pytest.approx([.8, .8, .76])
     prompts = row["messages"]
     protocol = get_protocol("speaker")
-    assert prompts[0]["content"] == protocol.system_prompt("normalized")
+    assert prompts[0] == {"role": "system", "content": SPEAKER_DIGITS}
     assert summary["protocol"] == "speaker"
     assert prompts[-2:] == [{"role": "user", "content": EOS}, {"role": "assistant", "content": WAIT}]
     replies = [m["content"] for m in prompts if m["role"] == "assistant"]

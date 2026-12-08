@@ -4,6 +4,23 @@ Fourth 从带语种、说话人和逐段时间戳的原始 JSONL 构建流式 SF
 
 ## 1. 从原始标注生成训练集
 
+### 更新已有训练 JSONL 的 system prompt
+
+`build_sft.py` 和 `recast_1s.py` 在默认的 `speaker`、`normalized` 配置下，把下面这条指令直接写入每条样本的 `messages[0].content`。
+
+~~~text
+Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers. Transcribe in the original language. Do not translate.
+~~~
+
+已有训练集可以单独更新。以如下文件路径为例：
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+python Fourth/Data-Scripts/replace_sft_prompt.py datasets/fourth_merged_1s_v2/train.1000ms.jsonl --in-place
+~~~
+
+脚本只替换以 `Use digits for numbers.` 结尾的旧版完整 Fourth speaker 指令。终端汇总中的 `replaced` 是本次替换数，`already_current` 是原本就已更新的条数，`other_prompts` 是使用其他指令的条数。原地更新在同目录写临时文件，整份处理成功后一次替换，运行时需留出约一份 JSONL 的可用空间。训练继续使用原文件路径和原 token 清单，SFT 按 JSONL 中的指令编码。需要另存时可将 `--in-place` 改为 `--output 新文件.jsonl`，若源文件带有同名 `.tokens.txt`，会一并复制。
+
 ### 从静音目录生成最多 3000 条全 WAIT 样本
 
 传入已确认全程无人说话的音频根目录，脚本会递归查找各层子目录中的 WAV 等音频文件。每条录音占一行，按可解码的真实帧数构建 Fourth 的虚拟音频引用，默认每 1000 ms 一轮。音频轮和最后的 `<end_of_audio>` 均监督 `<|WAIT|>`。例如 2.35 秒录音有 3 个音频轮和 1 个结束轮。尾块覆盖最后 0.35 秒，训练读取时按既有规则补齐输入。采样假设文件夹已按无人声筛选，生成时无需运行 VAD 或 ASR。

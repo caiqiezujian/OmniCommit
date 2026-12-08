@@ -11,6 +11,7 @@ from filter_final_sft import TRAIN_FILE, main, punctuation_evidence
 from fourth_asr.chunk_refs import encode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT, get_protocol
 from fourth_asr.sft_checks import main as check_training
+from fourth_asr.training_prompt import training_system_prompt
 
 
 def recording(*replies, mode="speaker", open_end=False, silence=False, path="/missing/on/purpose/meeting.wav"):
@@ -180,7 +181,7 @@ def test_legacy_silence_uses_speech_protocol_and_keeps_all_targets(tmp_path, sid
     assert source.read_bytes() == original
     first, speech, last = read_lines(out / TRAIN_FILE)
     for kept, old, numbers in ((first, silent, "verbatim"), (last, other_silence, "normalized")):
-        assert kept["messages"][0]["content"] == target.system_prompt(numbers)
+        assert kept["messages"][0]["content"] == training_system_prompt(target, numbers)
         assert kept["messages"][1:] == old["messages"][1:]
         assert kept["audios"] == old["audios"]
         assert kept.get("recast") == old.get("recast")
