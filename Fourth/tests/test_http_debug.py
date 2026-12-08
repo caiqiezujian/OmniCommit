@@ -54,9 +54,9 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
     review = rows[7]["连续WAIT复核"]
     assert (review["触发阈值_WAIT轮"], review["复核音频轮次"], review["复核音频_s"]) == (5, [4, 8], [3., 8.])
     assert (review["首次候选"], review["复核候选"], review["状态"]) == (WAIT, candidate, status)
-    assert review["最终动作"] == rows[7]["动作"] == ("DIRECT" if status == "accepted" and not marked else "WAIT")
+    assert review["最终动作"] == rows[7]["动作"] == ("DIRECT" if status == "accepted" else "WAIT")
     if SPK_CHANGE in candidate:
-        assert rows[7]["说话人切换"] == {"连续WAIT复核": SPK_CHANGE + "eight", "最终提交": ""}
+        assert rows[7]["说话人切换"] == {"连续WAIT复核": SPK_CHANGE + "eight", "本步采纳": SPK_CHANGE + "eight"}
     calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]
     assert [r["turn"] for r in calls] == [*range(1, 9), 8, 9]
     assert [r["kind"] for r in calls] == ["primary"] * 8 + ["wait_review", "primary"]
@@ -64,7 +64,7 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
     assert [m["content"] for m in calls[8]["messages"] if m["role"] == "assistant"] == [WAIT] * 4
     assert len(calls[9]["audio_samples"]) == 9
     previous = [m["content"] for m in calls[9]["messages"] if m["role"] == "assistant"]
-    assert previous == replies[:3] + [WAIT] * 4 + [candidate if status == "accepted" and not marked else WAIT]
+    assert previous == replies[:3] + [WAIT] * 4 + [candidate if status == "accepted" else WAIT]
 
 
 def test_empty_flushes_do_not_interrupt_pending_wait_recovery(tmp_path):
@@ -138,9 +138,9 @@ def test_readable_speaker_markers_preserve_positions_across_repetition_retry(tmp
 
     rows = [r for r in read_events(next(tmp_path.rglob("events.jsonl"))) if r["事件"] == "逐轮"]
     assert [r["轮"] for r in rows] == [1, 2, 3, 4]
-    assert rows[0]["说话人切换"] == {"首次候选": first, "最终提交": first}
+    assert rows[0]["说话人切换"] == {"首次候选": first, "本步采纳": first}
     assert "说话人切换" not in rows[1] and "说话人切换" not in rows[3]
-    expected = {"首次候选": third, "最终提交": committed}
+    expected = {"首次候选": third, "本步采纳": committed}
     if SPK_CHANGE in retry:
         expected["跨轮重复重推"] = retry
     assert rows[2]["说话人切换"] == expected
@@ -236,7 +236,7 @@ def test_empty_direct_returns_wait_and_preserves_the_next_http_prefix(tmp_path, 
 def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
     valid = DIRECT + "甲说。" + SPK_CHANGE + "乙说。"
     raw = valid + SPK_CHANGE + " "
-    replies = [WAIT] * 3 + [raw, DIRECT + "继续。", valid + "继续。"]
+    replies = [WAIT] * 3 + [raw, DIRECT + "继续。", WAIT, valid + "继续。"]
     options = FourthStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     with TestClient(app) as client:
@@ -248,7 +248,7 @@ def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
         assert client.post(URL + "/end").json() == {"src": ""}
     trace = read_archive(tmp_path)
     call, = for_request(trace, followup, "model_call")
-    assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [DIRECT + "甲说。"]
+    assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [valid]
 
 
 def test_empty_direct_in_multi_turn_packet_keeps_commits_and_allows_end(tmp_path):
@@ -264,6 +264,62 @@ def test_empty_direct_in_multi_turn_packet_keeps_commits_and_allows_end(tmp_path
     assert [turn["text"] for turn in turns] == [replies[0], WAIT, replies[2]]
 
 
+def test_readable_log_shows_exact_one_chunk_probe_merged_audio_and_next_prefix(tmp_path):
+    replies = [DIRECT + "前文", DIRECT + SPK_CHANGE + "我这边", WAIT,
+               DIRECT + "继续", DIRECT + "重新确认", WAIT]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=1, enable_recovery=False)
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path)
+    with TestClient(app) as client:
+        for expected in ["前文", "", "", "重新确认", ""]:
+            assert post_samples(client, np.zeros(16000, dtype="f4")).json()["src"] == expected
+    rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    turns = [r for r in rows if r["事件"] == "逐轮"]
+    assert [[c["模型原始输出"] for c in r["实际模型调用"]] for r in turns] == [[v] for v in replies[:4] + replies[5:]]
+    probe, = turns[3]["实际模型调用"]
+    assert probe["本次待识别音频_s"] == [3, 4]
+    assert probe["最近前置音频和回复"] == [
+        {"轮": i, "音频_s": [i - 1, i], "回复": replies[i - 1]} for i in (1, 2, 3)]
+    assert turns[3]["本步写入模型历史"] == {"音频_s": [3, 4], "回复": DIRECT + "继续"}
+    merge, = [r for r in rows if r["事件"] == "说话人合并复核"]
+    assert merge["复核音频_s"] == [1, 4] and merge["后续历史采用的回复"] == DIRECT + "重新确认"
+    assert merge["最近前置音频和回复"] == probe["最近前置音频和回复"][:1]
+    following, = turns[4]["实际模型调用"]
+    assert following["最近前置音频和回复"] == [
+        {"轮": 1, "音频_s": [0, 1], "回复": DIRECT + "前文"},
+        {"轮": 4, "音频_s": [1, 4], "回复": DIRECT + "重新确认"}]
+
+
+def test_readable_prefix_distinguishes_omitted_wait_from_wait_and_bounds_history():
+    from fourth_asr.http_debug import history_log_fields
+    from fourth_asr.runtime.streaming import AudioTurn
+
+    pcm = np.zeros(1, dtype="f4")
+    history = [AudioTurn(i - 1, i, pcm, WAIT, omit_wait_in_prompt=i == 3, number=i) for i in range(1, 8)]
+    prefix = history_log_fields(history)
+    assert prefix["前置音频条数"] == 7 and prefix["更早未展开条数"] == 2
+    assert prefix["前置音频起点_s"] == 0
+    assert [x["回复"] for x in prefix["最近前置音频和回复"]] == [None] + [WAIT] * 4
+
+
+def test_mid_chunk_marker_journal_separates_primary_history_from_http_text(tmp_path):
+    marked, shared = DIRECT + SPK_CHANGE + "我", DIRECT + "清楚" + SPK_CHANGE + "明白"
+    replies = [marked, DIRECT + "说", shared, WAIT]
+    options = FourthStreamOptions(protocol="speaker", chunk_seconds=1, enable_recovery=False)
+    app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path)
+    with TestClient(app) as client:
+        for expected in ["", "", SPK_CHANGE + "我说清楚", ""]:
+            assert post_samples(client, np.zeros(16000, dtype="f4")).json()["src"] == expected
+    rows = read_events(next(tmp_path.rglob("events.jsonl")))
+    third = [r for r in rows if r.get("包") == 3]
+    assert all(r["事件"] != "说话人合并复核" for r in third)
+    decision, = [r for r in third if r["事件"] == "换人提前交付"]
+    assert decision["本轮划给前一人的正文"] == "清楚" and decision["新人首段"] == "明白"
+    assert decision["上一段就绪正文"] == third[-1]["src"] == SPK_CHANGE + "我说清楚"
+    fourth, = [r for r in rows if r.get("包") == 4 and r["事件"] == "逐轮"]
+    call, = fourth["实际模型调用"]
+    assert call["最近前置音频和回复"][-1] == {"轮": 3, "音频_s": [2, 3], "回复": shared}
+
+
 def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_path):
     class LengthLimited(ReplayBackend):
         def generate(self, messages, audios):
@@ -273,9 +329,9 @@ def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_pat
             return reply
 
     # The fourth turn reaches the limit and then retries with an even shorter window.
-    # The fourth round's provisional speaker text stays out of the committed
-    # window. The fifth round has no confirmed words left to retry against.
-    replies = [DIRECT + "A", DIRECT + "B", WAIT, None, DIRECT + SPK_CHANGE + "C", None] + [WAIT] * 5
+    # The accepted marked reply stays in history, so the fifth turn can
+    # shorten its prefix on a capped decode even while HTTP is holding text.
+    replies = [DIRECT + "A", DIRECT + "B", WAIT, None, DIRECT + SPK_CHANGE + "C", None] + [WAIT] * 6
     options = FourthStreamOptions(protocol="speaker", chunk_seconds=1, window_seconds=3, discard_seconds=1)
     api = create_app(lambda: LengthLimited(replies), options, debug_dir=tmp_path)
     with TestClient(api) as client:
@@ -284,7 +340,7 @@ def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_pat
         assert client.post(URL + "/end").status_code == 200
     rows = read_events(next(tmp_path.rglob("events.jsonl")))
     retry, = [r for r in rows if r["事件"] == "逐轮" and r["轮"] == 4]
-    assert retry["说话人切换"] == {"缩短历史重推": SPK_CHANGE + "C", "最终提交": ""}
+    assert retry["说话人切换"] == {"缩短历史重推": SPK_CHANGE + "C", "本步采纳": SPK_CHANGE + "C"}
     changes = []
     for i, row in enumerate(rows):
         if row["事件"] == "窗口裁剪":
@@ -294,8 +350,8 @@ def test_readable_window_events_report_committed_intervals_and_retry_cut(tmp_pat
     assert [(r["轮"], r["原因"], r["移出旧历史_s"], r["保留旧历史_s"],
              r["本轮音频_s"], r["轮后窗口_s"]) for r in changes] == [
         (4, "解码重试后缩短历史", [0, 2], [2, 3], [3, 4], [2, 4]),
-        (5, "解码缺口清空历史", [2, 4], None, [4, 5], None),
-        (9, "窗口达到上限", [5, 6], [6, 8], [8, 9], [6, 9]),
+        (5, "解码重试后缩短历史", [2, 3], [3, 4], [4, 5], [3, 5]),
+        (7, "窗口达到上限", [2, 6], None, [6, 7], [6, 7]),
     ]
     assert changes[0]["首次推理窗口起点_s"] == 1 and changes[1]["首次推理窗口起点_s"] == 2
 

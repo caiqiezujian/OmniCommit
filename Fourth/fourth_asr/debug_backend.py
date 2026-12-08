@@ -20,10 +20,11 @@ CANDIDATE_LABELS = {
 class DebugBackend:
     """Wrap one session.step() so retries and recovery refer to the same source turn."""
 
-    def __init__(self, backend, callback=None, *, length_observer=None):
+    def __init__(self, backend, callback=None, *, length_observer=None, call_observer=None):
         self.backend = backend
         self.callback = callback
         self.length_observer = length_observer
+        self.call_observer = call_observer
         self.saw_length = False
         self.primary_attempts = 0
         self.forced_attempts = 0
@@ -41,6 +42,13 @@ class DebugBackend:
             self.callback(event, **fields)
         except Exception:
             logger.exception("Failed to record ASR debug event %s", event)
+
+    def _observe_call(self, kind, messages, audios, prefix, raw, error):
+        if self.call_observer is not None:
+            try:
+                self.call_observer(kind, messages, audios, prefix, raw, error)
+            except Exception:
+                logger.exception("Failed to summarize ASR model call")
 
     def generate(self, messages, audios):
         kind = "primary"
@@ -69,6 +77,7 @@ class DebugBackend:
                 reply = self.backend.generate(messages, audios)
         except Exception as exc:
             failure = exc
+            self._observe_call(kind, messages, audios, prefix, getattr(exc, "candidate_text", None), exc)
             self.saw_length |= isinstance(exc, GenerationTruncated)
             if self.callback:
                 fields = {"finish_reason": "length", **exc.as_dict()} if isinstance(exc, GenerationTruncated) else {}
@@ -91,6 +100,7 @@ class DebugBackend:
             if prefix and not raw.startswith(prefix):
                 raw = prefix + raw
         self._capture_speaker_markers(kind, raw)
+        self._observe_call(kind, messages, audios, prefix, raw, None)
         if self.callback:
             metadata = ({key: reply[key] for key in ("prompt_tokens", "num_cached_tokens", "generated_tokens",
                                                      "finish_reason") if key in reply}

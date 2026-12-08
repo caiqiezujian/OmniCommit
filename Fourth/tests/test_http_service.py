@@ -85,7 +85,8 @@ def test_speaker_http_src_and_detailed_history():
         assert client.get("/health").json()["action_protocol"] == "speaker"
         assert_src(audio(client, "s", count=32000), "能听到吗？")
         row = client.get(BASE + "s/result").json()["turns"][1]
-        assert row["text"] == WAIT and row["transcript_parts"] == []
+        assert row["text"] == raw
+        assert row["transcript_parts"] == [{"speaker_change": True, "text": word} for word in ("能。", "好。")]
         assert_src(client.post(BASE + "s/end"), "<|SPK_CHANGE|>能。<|SPK_CHANGE|>好。")
 
 
@@ -111,7 +112,7 @@ def test_failed_packet_never_releases_provisional_speaker_text(partial):
         failed = client.post(BASE + "s/chunks", headers=RAW, content=packet.tobytes())
         assert failed.status_code == 500
         assert failed.json()["text"] == ""
-        assert_src(audio(client, "s"), "")
+        assert_src(audio(client, "s"), " D")
         assert_src(audio(client, "s"), " Next")
 
 

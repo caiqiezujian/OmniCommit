@@ -65,7 +65,7 @@ def script_reviews(monkeypatch):
 def test_leading_marker_waits_configured_audio_turns_then_emits_merge_once(delay, merged, script_reviews):
     calls = script_reviews(merged)
     ordinary = [DIRECT + "First.", DIRECT + SPK_CHANGE + "Draft.", *[DIRECT + f" probe {i}" for i in range(delay - 1)],
-                DIRECT + " Next.", WAIT]
+                WAIT, DIRECT + " Next.", WAIT]
     with client_for(ordinary, speaker_delay_turns=delay) as client:
         assert_src(packet(client, "deadline"), "First.")
         for _ in range(delay):
@@ -78,23 +78,22 @@ def test_leading_marker_waits_configured_audio_turns_then_emits_merge_once(delay
 
 def test_spaces_on_both_sides_of_a_leading_marker_travel_with_the_final_text(script_reviews):
     script_reviews(DIRECT + " " + SPK_CHANGE + " revised")
-    with client_for([DIRECT + "  " + SPK_CHANGE + " draft", WAIT]) as client:
+    with client_for([DIRECT + "  " + SPK_CHANGE + " draft", WAIT, WAIT]) as client:
         assert_src(packet(client, "leading-space"), "")
         assert_src(packet(client, "leading-space"), "")
         assert_src(packet(client, "leading-space"), " " + SPK_CHANGE + " revised")
         assert_src(client.post(BASE + "leading-space/end"), "")
 
 
-def test_quick_speaker_switch_closes_the_previous_audio_without_shipping_probe_words(script_reviews):
-    calls = script_reviews(DIRECT + SPK_CHANGE + "First.", DIRECT + SPK_CHANGE + "Second.",
-                           DIRECT + SPK_CHANGE + "Third.")
+def test_quick_speaker_switch_releases_previous_words_without_a_second_decode(script_reviews):
+    calls = script_reviews(DIRECT + SPK_CHANGE + "Third.")
     ordinary = [DIRECT + SPK_CHANGE + "probe A", DIRECT + SPK_CHANGE + "probe B",
-                DIRECT + SPK_CHANGE + "probe C", WAIT]
+                DIRECT + SPK_CHANGE + "probe C", WAIT, WAIT]
     with client_for(ordinary) as client:
-        for expected in ("", SPK_CHANGE + "First.", SPK_CHANGE + "Second.", "", SPK_CHANGE + "Third."):
+        for expected in ("", SPK_CHANGE + "probe A", SPK_CHANGE + "probe B", "", SPK_CHANGE + "Third."):
             assert_src(packet(client, "short-speakers"), expected)
         assert_src(client.post(BASE + "short-speakers/end"), "")
-    assert calls == [STEP, STEP, 3 * STEP]
+    assert calls == [3 * STEP]
 
 
 def test_disabled_delay_returns_markers_immediately_and_keeps_model_history(tmp_path):
@@ -121,7 +120,7 @@ def test_ready_text_crosses_packet_boundaries_without_double_emission(first_turn
     split = DIRECT + "Question?" + SPK_CHANGE + " draft"
     review = DIRECT + "Question?" + SPK_CHANGE + " Answer."
     calls = script_reviews(review)
-    with client_for([split, WAIT, DIRECT + " More."]) as client:
+    with client_for([split, WAIT, WAIT, DIRECT + " More."]) as client:
         assert_src(packet(client, "counts", first_turns * STEP), "Question?")
         for samples in wait_packets[:-1]:
             assert_src(packet(client, "counts", samples), "")
@@ -154,7 +153,7 @@ def test_end_reviews_available_audio_once_without_waiting_for_missing_chunks(scr
 
 def test_meetings_do_not_share_pending_speaker_audio(script_reviews):
     calls = script_reviews(DIRECT + SPK_CHANGE + "A final.")
-    with client_for([DIRECT + SPK_CHANGE + "A draft", DIRECT + "B now.", WAIT]) as client:
+    with client_for([DIRECT + SPK_CHANGE + "A draft", DIRECT + "B now.", WAIT, WAIT]) as client:
         assert_src(packet(client, "A"), "")
         assert_src(packet(client, "B"), "B now.")
         assert_src(client.post(BASE + "B/end"), "")
@@ -167,19 +166,17 @@ def test_meetings_do_not_share_pending_speaker_audio(script_reviews):
 def test_multiple_speakers_in_one_chunk_are_reviewed_and_delivered_in_order(script_reviews, end_meeting):
     before = "A."
     first = DIRECT + before + SPK_CHANGE + "B draft." + SPK_CHANGE + "C draft."
-    b_review = DIRECT + before + SPK_CHANGE + "B final." + SPK_CHANGE + "C revised."
-    c_review = DIRECT + before + SPK_CHANGE + "B final." + SPK_CHANGE + "C final."
-    calls = script_reviews(b_review, c_review)
+    c_review = DIRECT + before + SPK_CHANGE + "B draft." + SPK_CHANGE + "C final."
+    calls = script_reviews(c_review)
     with client_for([first]) as client:
         assert_src(packet(client, "three"), before)
         if end_meeting:
-            assert_src(client.post(BASE + "three/end"), SPK_CHANGE + "B final." + SPK_CHANGE + "C final.")
+            assert_src(client.post(BASE + "three/end"), SPK_CHANGE + "B draft." + SPK_CHANGE + "C final.")
         else:
             # Buffered audio has not reached a complete chunk, but the ready B result can go out.
-            assert_src(packet(client, "three", STEP // 2), SPK_CHANGE + "B final.")
-        assert calls[:1] == [STEP]
+            assert_src(packet(client, "three", STEP // 2), SPK_CHANGE + "B draft.")
+        assert calls == ([STEP] if end_meeting else [])
         if end_meeting:
-            assert calls == [STEP, STEP]
             assert_src(client.post(BASE + "three/end"), "")
 
 

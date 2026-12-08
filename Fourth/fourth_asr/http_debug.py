@@ -18,8 +18,22 @@ from .runtime.streaming import GenerationTruncated, SAMPLE_RATE
 BEIJING = timezone(timedelta(hours=8))
 
 
-class LengthJournal:
-    """Called on the meeting worker before a capped attempt can trigger another decode."""
+def history_log_fields(history, *, replies=None):
+    """Summarize actual prompt audio/reply pairs; None is an omitted assistant message."""
+    recent = history[-5:]
+    if replies is None:
+        replies = [None if t.omit_wait_in_prompt and t.reply == WAIT else t.reply for t in recent]
+    rows = [{"轮": t.number, "音频_s": [round(t.start, 7), round(t.end, 7)], "回复": reply}
+            for t, reply in zip(recent, replies[-5:])]
+    fields = {"前置音频条数": len(history), "最近前置音频和回复": rows}
+    if len(history) > len(rows):
+        fields["更早未展开条数"] = len(history) - len(rows)
+        fields["前置音频起点_s"] = round(history[0].start, 7)
+    return fields
+
+
+class TurnJournal:
+    """Summarize each backend call and publish capped candidates before a retry."""
 
     def __init__(self, trace, session, turn, interval, *, review_history=()):
         self.trace = trace
@@ -29,6 +43,40 @@ class LengthJournal:
         self.review_history = tuple(review_history)
         self.capped = False
         self.retry = None
+        self.calls = []
+
+    def observe_call(self, kind, messages, audios, prefix, raw, error):
+        """Read the actual backend inputs, including shortened history and omitted replies."""
+        by_audio = {id(t.audio): t for t in self.session.history}
+        by_audio.update((id(t.audio), t) for t in self.review_history)
+        history, replies = [], []
+        waves = iter(audios)
+        for i, message in enumerate(messages):
+            if message["role"] != "user" or message["content"] != "<audio>":
+                continue
+            wave = next(waves)
+            if i == len(messages) - 1:  # The current input is described separately.
+                break
+            turn = by_audio[id(wave)]
+            history.append(turn)
+            following = messages[i + 1]
+            replies.append(following["content"] if following["role"] == "assistant" else None)
+        interval = self.interval
+        if kind == "wait_review" and self.session.options.recovery_mode == "merged_audio" and self.review_history:
+            interval = [round(self.review_history[0].start, 7), self.interval[1]]
+        label = {"primary": "当前分块首解", "retry": "缩短前置音频重试", "repetition": "重复正文重试",
+                 "wait_review": "连续WAIT复核", "recovery": "连续WAIT恢复"}[kind]
+        call = {"方式": label, "本次待识别音频_s": interval, **history_log_fields(history, replies=replies),
+                "模型原始输出": raw}
+        if prefix:
+            call["预填前缀"] = prefix
+        if error is not None:
+            call["异常"] = f"{type(error).__name__}: {str(error)[:240]}"
+            if isinstance(error, GenerationTruncated):
+                # The full, potentially very long candidate was logged before the retry.
+                call.pop("模型原始输出")
+                call["候选位置"] = "本轮的解码触顶事件"
+        self.calls.append(call)
 
     def __call__(self, attempt, kind, messages, audios, prefix, error, elapsed):
         # Match the actual prompt's waveforms, including shortened retries and omitted WAITs.

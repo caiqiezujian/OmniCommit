@@ -26,13 +26,13 @@ from pydantic import BaseModel, StrictBool
 from starlette.requests import ClientDisconnect
 
 from .debug_backend import DebugBackend
-from .http_debug import (DebugArchive, LengthJournal, REJECTIONS, response_fields, turn_fields,
+from .http_debug import (DebugArchive, TurnJournal, REJECTIONS, response_fields, turn_fields,
                          wait_review_fields, window_change_fields)
 from .http_logging import request_event
 from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
 from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
-from .http_speaker_delivery import SpeakerDelivery, SpeakerGuardState, SpeakerReviewSource
+from .http_speaker_delivery import SpeakerDelivery, SpeakerGuardState, SpeakerReviewSource, speaker_groups
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .recovery import novel_continuation
 from .runtime.audio_identity import snapshot_audio
@@ -84,14 +84,10 @@ class HTTPStreamSession(FourthStreamSession):
         self._review_waits = deque(maxlen=self.options.recovery_wait_turns - 1)
         self._review_locked = False
         self._speaker_delay_active = False
-        self._delivery_managed = False
-        self.detected_speaker_reply = None
         self.failed_wait_review = None
         self.capture_speaker_review = True
         self.speaker_review_source = None
-        self.predecoded_speaker_reply = None
         self.speaker_decode_usage = {}
-        self._rebased_speaker_states = {}
 
     def _parse_generation(self, generated, end_of_audio):
         raw = generated["text"] if isinstance(generated, dict) else generated
@@ -127,13 +123,8 @@ class HTTPStreamSession(FourthStreamSession):
         waiting["output_guard"] = guard
         return waiting
 
-    def step(self, *args, speaker_pending=None, **kwargs):
+    def step(self, *args, speaker_pending=False, **kwargs):
         self.speaker_review_source = None
-        self.detected_speaker_reply = None
-        self._rebased_speaker_states.clear()
-        # A Meeting owns delivery and explicitly supplies its queue state.
-        self._delivery_managed = self.capture_speaker_review and speaker_pending is not None
-        speaker_pending = speaker_pending or self.predecoded_speaker_reply is not None
         self._speaker_delay_active = speaker_pending
         try:
             result = super().step(*args, **kwargs)
@@ -141,9 +132,7 @@ class HTTPStreamSession(FourthStreamSession):
             self._review_waits.clear()
             raise
         finally:
-            self.predecoded_speaker_reply = None
             self._speaker_delay_active = False
-            self._delivery_managed = False
         if result["event"] != "audio":
             self._review_waits.clear()
             return result
@@ -169,17 +158,18 @@ class HTTPStreamSession(FourthStreamSession):
         self._review_waits.clear()
         self.failed_wait_review = None
         self.speaker_review_source = None
-        self.predecoded_speaker_reply = None
-        self._rebased_speaker_states.clear()
         super().close()
 
     def review_speaker_audio(self, history, audio):
         """Decode a delivery candidate once, without committing or updating any turn state."""
         messages, audios = self._context(history, audio)
         generated = self.backend.generate(messages, audios)
+        self.speaker_decode_usage = {"模型原始输出": generated.get("text") if isinstance(generated, dict) else generated}
         if isinstance(generated, dict):
-            self.speaker_decode_usage = {key: generated[key] for key in ("prompt_tokens", "num_cached_tokens")
-                                         if generated.get(key) is not None}
+            if generated.get("early_stop"):
+                self.speaker_decode_usage["模型原始输出"] = generated["early_stop"]["candidate_text"]
+            self.speaker_decode_usage.update({key: generated[key] for key in ("prompt_tokens", "num_cached_tokens")
+                                              if generated.get(key) is not None})
         parsed = self._parse_generation(generated, end_of_audio=False)
         if parsed.get("output_guard") or (parsed["action"] == "WAIT" and parsed.get("reply_normalization")):
             raise ValueError("Speaker review candidate suppressed by output validation")
@@ -187,11 +177,12 @@ class HTTPStreamSession(FourthStreamSession):
 
     def _speaker_state(self):
         repetition = tuple((item["turn"], item["text"]) for item in self.repeated_turns.turns)
-        return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds, repetition)
+        return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds, repetition,
+                                 self._review_locked)
 
     def speaker_review_repeats(self, source, reply):
         """Test the merged answer against the evidence preceding its audio interval."""
-        if reply == WAIT or source.repetition_interrupted:
+        if reply == WAIT:
             return False
         if source.prior_state is not None:
             previous = source.prior_state.repetition
@@ -202,7 +193,7 @@ class HTTPStreamSession(FourthStreamSession):
         for number, body in previous:
             tracker.observe(number, body)
         body = self.protocol.parse_reply(reply).replace(SPK_CHANGE, "")
-        return tracker.observe(self.turn_count + 1, body) is not None
+        return tracker.observe(self.turn_count, body) is not None
 
     def _observe_adopted_turn(self, turn):
         if turn.reply == WAIT:
@@ -210,6 +201,8 @@ class HTTPStreamSession(FourthStreamSession):
         body = self.protocol.parse_reply(turn.reply)
         self._text_tail = (self._text_tail + body.replace(SPK_CHANGE, " "))[-2048:]
         self.last_text_end = turn.end
+        if phrase_key(body.replace(SPK_CHANGE, "")):
+            self._review_locked = False
         self.repeated_turns.observe(turn.number, body.replace(SPK_CHANGE, ""))
         if self.options.context_policy == "rolling":
             self.inferred_commit_seconds = max(self.inferred_commit_seconds, turn.end - self.options.rolling_tail_seconds)
@@ -220,88 +213,70 @@ class HTTPStreamSession(FourthStreamSession):
         return (0 < len(source.audio) <= samples and start >= protected
                 and (not source.history or round(source.history[-1].end * SAMPLE_RATE) <= start))
 
-    def can_adopt_upcoming_speaker_review(self, source, merged_pcm, start_turn, end_turn):
-        """Check before skipping the ordinary decode of the pending (possibly partial) chunk."""
-        clock = round(self.heard_seconds * SAMPLE_RATE)
-        start = round(source.start_seconds * SAMPLE_RATE)
-        new_samples = start + len(merged_pcm) - clock
-        return (not self.closed and not self.failed and self.silence_detector is None
-                and 0 < start_turn <= self.turn_count and end_turn == self.turn_count + 1
-                and self._speaker_interval_can_replace_history(source, len(merged_pcm))
-                and start + len(source.audio) <= clock
-                and 0 < new_samples <= round(self.options.chunk_seconds * SAMPLE_RATE))
-
     def adopt_speaker_review(self, source, merged_pcm, reply, start_turn, end_turn):
-        """Replace the reviewed audio interval with exactly the prompt item and reply the model heard."""
+        """Adopt the authoritative result after its final single-chunk decode."""
         start = round(source.start_seconds * SAMPLE_RATE)
         stop = start + len(merged_pcm)
         clock = round(self.heard_seconds * SAMPLE_RATE)
-        if (not 0 < start_turn <= end_turn <= self.turn_count or stop > clock
+        if (not 0 < start_turn <= end_turn == self.turn_count or stop != clock
                 or not self._speaker_interval_can_replace_history(source, len(merged_pcm))):
-            return False
-        # A prior span can close when the current chunk starts with a different
-        # speaker. Preserve the whole, already-heard suffix, including a merged
-        # five-second WAIT review. Never cut an acoustic prompt item in half.
-        suffix = [t for t in self.history if t.number > end_turn]
-        cursor = stop
-        for t in suffix:
-            if round(t.start * SAMPLE_RATE) != cursor:
-                return False
-            cursor = round(t.end * SAMPLE_RATE)
-        if cursor != clock or (suffix[-1].number if suffix else end_turn) != self.turn_count:
             return False
         self.protocol.parse_reply(reply)
         merged = AudioTurn(source.start_seconds, stop / SAMPLE_RATE, snapshot_audio(merged_pcm), reply, number=end_turn)
-        state = source.prior_state
-        # WAIT recovery tracks ordinary input rounds. Rewriting the model's
-        # speaker history must not restore an old streak or enqueue a merged clip.
+        self._restore_speaker_state(source.prior_state, source.history)
+        self._observe_adopted_turn(merged)
+        self.history = [*source.history, merged]
+        self.last_gated_turn = None
+        return True
+
+    def _restore_speaker_state(self, state, history):
+        self._review_waits.clear()
+        self._thank_you_wait_turn = None
         self.repeated_turns.reset()
-        self._rebased_speaker_states.clear()
         if state is not None:
             self._text_tail = state.text_tail
             self.last_text_end = state.last_text_end
             self.inferred_commit_seconds = state.inferred_commit
+            self._review_locked = state.review_locked
             for number, text in state.repetition:
                 self.repeated_turns.observe(number, text)
         else:
             self._text_tail = ""
             self.last_text_end = self.inferred_commit_seconds = 0.
-            for t in source.history:
+            self._review_locked = False
+            for t in history:
                 self._observe_adopted_turn(t)
-        if source.repetition_interrupted:
-            self.repeated_turns.reset()
-        self._observe_adopted_turn(merged)
-        for t in suffix:
-            # A leading change on the current turn may release an earlier speaker.
-            # Keep the break first observed on that boundary when replaying its suffix.
-            boundary = self.speaker_review_source
-            if t.number == self.turn_count and boundary is not None and boundary.repetition_interrupted:
-                self.repeated_turns.reset()
-            self._rebased_speaker_states[round(t.start * SAMPLE_RATE)] = self._speaker_state()
-            self._observe_adopted_turn(t)
-        self.history = [*source.history, merged, *suffix]
-        if not suffix:
-            self._thank_you_wait_turn = None
-        return True
 
-    def rebase_speaker_source(self, source):
-        """Update a just-heard new speaker's prefix after the preceding span was adopted."""
-        state = self._rebased_speaker_states.get(round(source.start_seconds * SAMPLE_RATE))
-        if state is None:
-            return source
-        prefix = ()
-        if source.history:
-            oldest = round(source.history[0].start * SAMPLE_RATE)
-            start = round(source.start_seconds * SAMPLE_RATE)
-            prefix = tuple(t for t in self.history if oldest < round(t.end * SAMPLE_RATE) <= start)
-        return replace(source, history=prefix, prior_state=state)
+    def discard_speaker_drafts(self, source, start_turn, end_turn, retained_reply):
+        """A failed review keeps the current PCM window and only words confirmed at the opening boundary."""
+        self.protocol.parse_reply(retained_reply)
+        prefix = [t for t in self.history if t.number < start_turn]
+        self._restore_speaker_state(source.prior_state if source else None, prefix)
+        if (source and retained_reply != WAIT
+                and not any(turn.number == start_turn for turn in self.history)):
+            # A window rotation can remove the shared chunk. Its already-delivered
+            # opening still counts as spoken text, without reintroducing its audio.
+            end = source.start_seconds + len(source.audio) / SAMPLE_RATE
+            self._observe_adopted_turn(AudioTurn(source.start_seconds, end, source.audio,
+                                                 retained_reply, number=start_turn))
+        for i, turn in enumerate(self.history):
+            if turn.number < start_turn:
+                continue
+            if turn.number <= end_turn:
+                reply = retained_reply if turn.number == start_turn else WAIT
+                clean = replace(turn, reply=reply, omit_wait_in_prompt=False)
+                self.history[i] = clean
+                if self.last_gated_turn is turn:
+                    self.last_gated_turn = clean
+                turn = clean
+            self._observe_adopted_turn(turn)
+        if source and source.start_seconds < self._last_gap_end and self.last_text_end <= self._last_gap_end:
+            # The decode gap broke textual/repetition continuity. Rolling back
+            # guesses must not revive the earlier echo evidence across that gap.
+            self._text_tail = ""
+            self.repeated_turns.reset()
 
     def _decode_live_audio(self, history, pcm, source_samples):
-        if self.predecoded_speaker_reply is not None:
-            reply, self.predecoded_speaker_reply = self.predecoded_speaker_reply, None
-            parsed = self._model_reply(reply, end_of_audio=False)
-            parsed["primary_model_wait"] = parsed["action"] == "WAIT"
-            return {"text": reply}, parsed, history
         generated, parsed, history = self._decode_turn(history, pcm, False)
         primary_wait = (parsed["action"] == "WAIT" and "output_guard" not in parsed
                         and "reply_normalization" not in parsed and "truncation" not in parsed)
@@ -309,9 +284,7 @@ class HTTPStreamSession(FourthStreamSession):
                 and len(self._review_waits) == self.options.recovery_wait_turns - 1):
             generated, parsed = self._review_wait(generated, parsed, history, pcm, source_samples)
         state = self._speaker_state() if self.capture_speaker_review and parsed["action"] == "DIRECT" else None
-        probing = self._delivery_managed and self._speaker_delay_active
-        if not probing:
-            generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
+        generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
         if self.capture_speaker_review and parsed["action"] == "DIRECT" and SPK_CHANGE in parsed["text"]:
             if self.speaker_review_source is None:
                 prefix = history
@@ -326,27 +299,10 @@ class HTTPStreamSession(FourthStreamSession):
                                                                  state)
             else:
                 self.speaker_review_source = replace(self.speaker_review_source, prior_state=state)
-            if not self._delivery_managed:
-                self.speaker_review_source = self.speaker_review_source.observe_provisional(parsed["display_text"])
         else:
             # A cross-turn guard may have suppressed a marked WAIT-review candidate.
             self.speaker_review_source = None
-        if self._delivery_managed and parsed["action"] == "DIRECT":
-            opening, marker, _ = parsed["text"].removeprefix(DIRECT).partition(SPK_CHANGE)
-            if marker:
-                self.detected_speaker_reply = parsed["text"]
-            if marker or self._speaker_delay_active:
-                # Let the queue see boundaries, but put only deliverable words
-                # in the assistant history used to probe the next audio chunk.
-                body = opening if opening.strip() and not self._speaker_delay_active else ""
-                parsed.update(self._model_reply(DIRECT + body if body else WAIT, False))
-                if not probing:
-                    self.repeated_turns.reset()
-                    if state is not None:
-                        for number, text in state.repetition:
-                            self.repeated_turns.observe(number, text)
-                    if body:
-                        self.repeated_turns.observe(self.turn_count + 1, body)
+        # A delayed HTTP response never changes what the subsequent audio hears.
         parsed["primary_model_wait"] = primary_wait
         return generated, parsed, history
 
@@ -464,6 +420,14 @@ class HTTPStreamSession(FourthStreamSession):
                 "current_turn": number, "history_start_turn": local_history[0].number if local_history else number,
                 "history_cropped": len(local_history) < len(history), "retry_wait_turns": [], "retry_attempted": False,
                 "retry_text": "", "retry_seconds": 0.}
+        if self._speaker_delay_active:
+            # A clean-context repetition retry would replace the very prefix needed
+            # by the pending speaker span. Its scheduled review already has the PCM.
+            info.update(status="suppressed", reason="speaker_review_pending", history_cropped=False,
+                        history_start_turn=history[0].number if history else number)
+            waiting = self._model_reply(WAIT, False)
+            waiting["repetition"] = info
+            return generated, waiting, history
         if "recovery" in parsed:
             # This candidate already used the turn's second decode. Keep the
             # primary WAIT and its full history if the cross-turn guard fires.
@@ -784,7 +748,7 @@ class Meeting:
     flushed: bool = False
     speaker_delay_enabled: bool = True
     speaker_delay_turns: int = 2
-    # Already committed to model history, awaiting delivery in an HTTP response.
+    # Closed speaker spans in HTTP order, optionally followed by one open span.
     pending_delivery: deque = field(default_factory=deque)
 
     def __post_init__(self):
@@ -814,9 +778,8 @@ class Meeting:
         self.tail_silence_ms = None
         self.consecutive_waits = 0
         self.recent_review_audio.clear()
-        for span in self.pending_delivery:
-            if span.release_reason is None:
-                span.gap = True
+        if self.pending_delivery and self.pending_delivery[-1].pending:
+            self.pending_delivery.pop()  # Its acoustic prefix belongs to the failed session.
 
     def record_legacy_audio(self, trace, turn, *, model_wait):
         pcm = self.session.current_turn_audio
@@ -875,10 +838,10 @@ class Meeting:
             fields["音频留档异常"] = "该轮 WAV 尚不可用，详情见请求日志的 debug_archive_error"
         return fields
 
-    def step(self, trace, audio, *, final_chunk=False, speaker_attempt=None):
+    def step(self, trace, audio, *, final_chunk=False):
         session = self.session
         span = self.pending_delivery[-1] if self.pending_delivery else None
-        speaker_pending = span is not None and span.due_turn is not None and span.release_reason is None
+        speaker_pending = span is not None and span.pending
         if trace.archive is None:
             return session.step(audio, final_chunk=final_chunk, speaker_pending=speaker_pending)
         turn = session.turn_count + 1
@@ -889,9 +852,9 @@ class Meeting:
             trace.debug("turn_started", turn=turn, start_sample=start, end_sample=start + len(audio),
                         sample_rate=SAMPLE_RATE, final_chunk=final_chunk, end_of_audio=False)
         interval = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
-        journal = LengthJournal(trace, session, turn, interval, review_history=session._review_waits)
+        journal = TurnJournal(trace, session, turn, interval, review_history=session._review_waits)
         detail = (lambda event, **fields: trace.debug(event, turn=turn, **fields)) if trace.detailed else None
-        observer = DebugBackend(backend, detail, length_observer=journal)
+        observer = DebugBackend(backend, detail, length_observer=journal, call_observer=journal.observe_call)
         session.backend = observer
         started = time.perf_counter()
         try:
@@ -903,8 +866,9 @@ class Meeting:
             if recovery:
                 fields["连续WAIT复核"] = wait_review_fields(recovery, "轮失败", "")
             fields["新增音频_s"] = interval
+            fields["实际模型调用"] = journal.calls
             if observer.marked_candidates:
-                fields["说话人切换"] = dict(observer.marked_candidates, 最终提交="")
+                fields["说话人切换"] = dict(observer.marked_candidates, 本步采纳="")
             trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=exception_message(exc),
                        本轮耗时_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
             trace.debug("turn_error", turn=turn, error_type=type(exc).__name__, error=str(exc), decodes=decodes)
@@ -920,15 +884,12 @@ class Meeting:
         row = turn_fields(result)
         if observer.marked_candidates:
             committed = result["text"].removeprefix(DIRECT) if result["action"] == "DIRECT" else ""
-            row["说话人切换"] = dict(observer.marked_candidates, 最终提交=committed)
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        if speaker_attempt is not None:
-            # The deadline decode ran before this step advanced the one-second clock.
-            elapsed_ms += speaker_attempt.elapsed_ms
-            result["generation_seconds"] += speaker_attempt.elapsed_ms / 1000
-            result["realtime_factor"] = result["generation_seconds"] / (len(audio) / SAMPLE_RATE)
-            row["解码方式"] = "到期合并解码"
-        row["本轮耗时_ms"] = round(elapsed_ms, 1)
+            row["说话人切换"] = dict(observer.marked_candidates, 本步采纳=committed)
+        row["实际模型调用"] = journal.calls
+        latest = session.history[-1] if session.history and session.history[-1].number == turn else None
+        row["本步写入模型历史"] = ({"音频_s": [round(latest.start, 7), round(latest.end, 7)],
+                                 "回复": latest.reply} if latest is not None else None)
+        row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
         if journal.retry is not None:
             row["重试"] = dict(journal.retry, 动作=row["动作"])
         if session.wait_review_enabled:
@@ -942,75 +903,47 @@ class Meeting:
         trace.debug("turn_finished", turn=turn, turn_result=result, decodes=decodes)
         return result
 
-    def review_at_deadline(self, audio):
-        if not self.pending_delivery:
-            return None, False
-        span = self.pending_delivery[-1]
-        if (span.release_reason or span.due_turn != self.session.turn_count + 1 or span.source is None
-                or span.gap or not span.fits_window(len(audio))
-                or span.end_sample != round(self.session.heard_seconds * SAMPLE_RATE)):
-            return None, False
-        attempt = span.decode(self.session, (audio,))
-        words, _ = attempt.select(span.before, 0, self.session.repeat_early_stop_count)
-        if words is None or not self.session.can_adopt_upcoming_speaker_review(
-                span.source, attempt.audio, span.start_turn, span.due_turn):
-            # Probe the latest chunk for another boundary. Its draft cannot be released.
-            return attempt, False
-        self.session.predecoded_speaker_reply = attempt.reply
-        return attempt, True
-
-    def observe_speakers(self, turn, trace, pcm, source, attempt, used_merged):
+    def observe_speakers(self, turn, trace, pcm, source):
         queue = self.pending_delivery
         number = turn["turn"]
-        if used_merged:
-            span = queue[-1]
-            span.extend_audio(turn, pcm)
-            span.release("已到配置释放轮", number, self.session, trace, attempted=attempt, deadline_primary=True)
-            return
-        detected = self.session.detected_speaker_reply
-        reply = detected or (turn["text"] if turn["action"] == "DIRECT" else "")
-        parts = reply.removeprefix(DIRECT).split(SPK_CHANGE)
-        opening, changes = parts[0], parts[1:]
-        # A leading change belongs wholly to the new speaker. A mid-turn
-        # change shares the chunk; anchors identify each side during review.
-        shared_chunk = bool(opening.strip())
-        holding = bool(queue and queue[-1].due_turn is not None and not queue[-1].release_reason)
-        if queue and (not changes or shared_chunk):
-            span = queue[-1]
-            span.extend_audio(turn, pcm)
-        elif queue and source is not None:
-            queue[-1].end_before(source.start_seconds)
-        if opening:
-            if queue and (queue[-1].due_turn is None or queue[-1].release_reason):
-                queue[-1].text += opening
-            elif not queue and opening.strip():
-                queue.append(SpeakerDelivery(trace.packet_number, number, opening))
-        before = [None if holding else opening] if shared_chunk else []
-        for index in range(len(changes)):
-            if queue:
-                following = len(changes) - index if shared_chunk or index > 0 else 0
-                adopted = queue[-1].release("已遇到后续换人", number, self.session, trace,
-                                            following_count=following, attempted=attempt)
-                if adopted is not None and following:
-                    # The mixed boundary chunk now belongs to one canonical acoustic
-                    # unit. Start the next review from that unit, never from inside it.
-                    before = [*queue[-1].before, queue[-1].text]
-                    source = replace(adopted.source, audio=adopted.audio)
-                elif adopted is not None and source is not None:
-                    source = self.session.rebase_speaker_source(source)
-            options = self.session.options
-            window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
-            item_limit = getattr(self.session.backend, "max_audio_seconds", None)
-            review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
-            queue.append(SpeakerDelivery(trace.packet_number, number, "",
-                                         due_turn=number + self.speaker_delay_turns, source=source,
-                                         before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
-            before.append(None)
-        if queue and queue[-1].due_turn is not None and number >= queue[-1].due_turn:
-            queue[-1].release("已到配置释放轮", number, self.session, trace, attempted=attempt)
+        active = queue[-1] if queue and queue[-1].pending else None
+        body = turn["text"].removeprefix(DIRECT) if turn["action"] == "DIRECT" else ""
+        opening = ""
+        previous_chunk_words = ""
+        for prefix, words in speaker_groups(body):
+            if prefix:
+                if active is not None:
+                    active.finish("已遇到后续换人", number)
+                    trace.note("换人提前交付", 轮=number, 上一段起始轮=active.start_turn,
+                               本轮划给前一人的正文=previous_chunk_words, 上一段就绪正文=active.response_text,
+                               本轮保留在模型里的回复=turn["text"], 新人首段=words)
+                options = self.session.options
+                window = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
+                item_limit = getattr(self.session.backend, "max_audio_seconds", None)
+                limit = min(window, item_limit) if item_limit is not None else window
+                active = SpeakerDelivery(trace.packet_number, number, words, due_turn=number + self.speaker_delay_turns,
+                                         source=source, opening=opening, max_samples=round(limit * SAMPLE_RATE),
+                                         response_prefix=prefix)
+                if source is not None and len(source.audio) > active.max_samples:
+                    active.over_window = active.gap = True
+                queue.append(active)
+            elif queue and (queue[-1].text or queue[-1].pending):
+                queue[-1].text += words
+            else:
+                if queue:
+                    queue.pop()  # A prior review ended in WAIT and has nothing to deliver.
+                queue.append(SpeakerDelivery(trace.packet_number, number, words))
+            opening += prefix + words
+            previous_chunk_words = words
+        # A marker on this round, including one halfway through it, starts a
+        # fresh span. Its captured source already contains this round's audio.
+        if active is not None and active.start_turn < number:
+            active.extend_audio(turn, pcm)
+            if number >= active.due_turn:
+                queue.extend(active.review("已到配置释放轮", number, self.session, trace))
 
-    def response_text(self, turns, trace, previous, previous_text, *, flush=False, failed=False):
-        """Drain ready spans in client order; an end request also releases pending speech."""
+    def response_text(self, turns, trace, had_queue, *, flush=False, failed=False):
+        """A chunks response drains one ready speaker; an end response drains all."""
         if not self.speaker_delay_enabled or not self.session.protocol.speaker_changes:
             return "".join(turn["text"].removeprefix(self.session.protocol.prefix)
                            for turn in turns if turn["action"] == "DIRECT")
@@ -1018,30 +951,36 @@ class Meeting:
         queue = self.pending_delivery
         if not queue:
             return ""
-        head = queue[0]
         drain_all = flush or (failed and any(turn["display_text"] for turn in turns))
-        if drain_all:
-            for span in queue:
-                span.release("收尾" if flush else "部分结果", self.session.turn_count,
-                             self.session, trace, allow_review=not failed)
-        pieces = []
-        while queue and (drain_all or (not failed and (queue[0].due_turn is None or queue[0].release_reason))):
+        if (drain_all or failed) and queue[-1].pending:
+            queue.extend(queue[-1].review("收尾" if flush else "部分结果", self.session.turn_count,
+                                          self.session, trace, allow_review=not failed))
+        delivered = []
+        while queue and (drain_all or (not failed and not queue[0].pending)):
             ready = queue.popleft()
             if ready.response_text:
-                pieces.append(ready.response_text)
+                delivered.append(ready)
                 if not drain_all:
                     break
-        outgoing = "".join(pieces)
+        while queue and not queue[0].pending and not queue[0].response_text:
+            queue.popleft()
+        outgoing = "".join(span.response_text for span in delivered)
 
-        if trace.archive and (previous or queue or head.due_turn is not None) and (turns or outgoing):
+        if trace.archive and (had_queue or queue or any(s.due_turn for s in delivered)):
             fields = {}
-            if outgoing and head.release_reason:
-                fields.update(释放原因=head.release_reason, 触发释放轮=head.release_turn)
+            if delivered:
+                fields.update(释放原因=delivered[0].release_reason or "逐轮正文已就绪",
+                              触发释放轮=delivered[0].release_turn or delivered[0].start_turn)
+            if queue and queue[-1].pending:
+                fields.update(换人暂存起始轮=queue[-1].start_turn, 计划释放轮=queue[-1].due_turn)
+            fields["已就绪段数"] = len(queue) - int(bool(queue and queue[-1].pending))
             if queue:
-                fields.update(换人暂存起始轮=queue[0].start_turn, 计划释放轮=queue[0].due_turn)
+                first = queue[0]
+                fields["下一待发段"] = {"来源包": first.packet, "起始轮": first.start_turn,
+                                     "状态": "等待后续换人或到期" if first.pending else "已就绪，等下一次回包",
+                                     "当前正文": first.response_text}
             trace.note("换人延迟回包", 配置等待轮数=self.speaker_delay_turns,
-                       上次暂存来源包=previous.packet if previous else None, 上次暂存=previous_text,
-                       本次返回正文=outgoing, 本包结束后暂存="".join(span.text for span in queue),
+                       本次返回正文=outgoing, 已发送段来源轮=[s.start_turn for s in delivered],
                        待发说话段数=len(queue), **fields)
         return outgoing
 
@@ -1057,8 +996,7 @@ class Meeting:
         packet_start_sample = round(self.session.heard_seconds * SAMPLE_RATE)
         offset = 0
         turns = []
-        previous = self.pending_delivery[0] if self.pending_delivery else None
-        previous_text = "".join(span.text for span in self.pending_delivery) if trace.archive else ""
+        had_queue = bool(self.pending_delivery)
         try:
             while len(audio) - offset >= step_samples or (ending and offset < len(audio)):
                 stop = min(len(audio), offset + step_samples)
@@ -1066,14 +1004,10 @@ class Meeting:
                 chunk = audio[offset:stop]
                 trace.active_turn = (self.session.turn_count + 1, time.monotonic())
                 try:
-                    attempt, used_merged = self.review_at_deadline(chunk)
-                    result = self.step(trace, chunk, final_chunk=ending and at_packet_end,
-                                       speaker_attempt=attempt if used_merged else None)
+                    result = self.step(trace, chunk, final_chunk=ending and at_packet_end)
                     if self.session.capture_speaker_review:
                         pcm = self.session.current_turn_audio[:len(chunk)]
-                        self.observe_speakers(result, trace, pcm, self.session.speaker_review_source,
-                                              attempt, used_merged)
-                        self.session.detected_speaker_reply = None
+                        self.observe_speakers(result, trace, pcm, self.session.speaker_review_source)
                         self.session.speaker_review_source = None
                 except Exception:
                     if self.recording_review_audio and stop < len(audio):
@@ -1096,7 +1030,7 @@ class Meeting:
             # Preserve them for the caller. Dispatch will reset the uncertain window.
             code, status, error = 500, "error", str(exc)
             trace.log_processing_error(exc)
-        text = self.response_text(turns, trace, previous, previous_text, flush=ending and code == 200, failed=code >= 500)
+        text = self.response_text(turns, trace, had_queue, flush=ending and code == 200, failed=code >= 500)
         gaps = [dict(turn["truncation"], turn=turn["turn"], event=turn["event"]) for turn in turns
                 if turn.get("truncation", {}).get("status") == "gap"]
         for gap in gaps:

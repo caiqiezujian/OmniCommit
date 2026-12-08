@@ -71,9 +71,9 @@ TRIPLE = DIRECT + "我知道，我知道，我知道。"
 def test_draft_at_switch_does_not_hide_echo_in_merged_reply():
     marked = DIRECT + SPK_CHANGE + "是的。"
     merged = DIRECT + SPK_CHANGE + "我知道。"
-    # When an aggregate cannot be adopted the deadline probe listens for
-    # another boundary, then regular streaming resumes on the following round.
-    model = RecordingBackend([KNOWN, KNOWN, marked, WAIT, merged, WAIT, NOVEL, WAIT])
+    # The single-chunk probe sees the draft; the aggregate repeat guard
+    # compares against the committed prefix before the marked round.
+    model = RecordingBackend([KNOWN, KNOWN, marked, WAIT, WAIT, merged, NOVEL, WAIT])
     with client_for(model, protocol="speaker") as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
         assert packet(client, 5) == ""
@@ -91,12 +91,13 @@ def test_early_speaker_release_uses_pre_switch_history_for_repeat_guard(trigger)
     if trigger == "new_speaker":
         replies.append(next_speaker)
     next_review = [DIRECT + SPK_CHANGE + "请说吧。"] if trigger == "new_speaker" else []
-    model = RecordingBackend([*replies, merged, *next_review, KNOWN], [NOVEL])
+    reviews = next_review if trigger == "new_speaker" else [merged]
+    model = RecordingBackend([*replies, *reviews, KNOWN], [NOVEL])
     app = create_app(lambda: model, FourthStreamOptions(protocol="speaker"), speaker_delay_turns=3)
     with TestClient(app) as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
         if trigger == "new_speaker":
-            assert packet(client, 5) == ""
+            assert packet(client, 5) == SPK_CHANGE + "我有个问题。"
             assert client.post(MEETING + "/end").json() == {"src": SPK_CHANGE + "请说吧。"}
         else:
             response = client.post(MEETING + "/end", json={"post_msg_end_msg": trigger == "end"})
@@ -120,7 +121,7 @@ def test_same_words_at_speaker_change_still_trigger_third_round_retry(retry, src
 
 def test_speaker_review_counts_provisional_phrase_only_once():
     tagged = DIRECT + SPK_CHANGE + "我知道。"
-    model = RecordingBackend([KNOWN, tagged, WAIT, tagged, KNOWN], [NOVEL])
+    model = RecordingBackend([KNOWN, tagged, WAIT, WAIT, tagged, KNOWN], [NOVEL])
     with client_for(model, protocol="speaker") as client:
         assert [packet(client, i) for i in range(1, 6)] == ["我知道", "", "", SPK_CHANGE + "我知道。", "明天再说"]
         assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 4, 5]
@@ -130,7 +131,7 @@ def test_speaker_review_counts_provisional_phrase_only_once():
 @pytest.mark.parametrize("intervening", [NOVEL, DIRECT + "。"])
 def test_discarded_probe_does_not_interrupt_the_pre_switch_repeat_chain(intervening):
     tagged = DIRECT + SPK_CHANGE + "我知道。"
-    model = RecordingBackend([KNOWN, tagged, intervening, tagged, KNOWN, KNOWN], [NOVEL])
+    model = RecordingBackend([KNOWN, tagged, intervening, WAIT, tagged, KNOWN], [NOVEL])
     with client_for(model, protocol="speaker") as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "", "", SPK_CHANGE + "我知道。"]
         assert "repetition" not in last_turn(client)

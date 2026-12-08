@@ -167,7 +167,7 @@ def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately(
     reviewed = DIRECT + "请核对记录。"
     changed = DIRECT + SPK_CHANGE + "我来核对。"
     merged_reply = DIRECT + SPK_CHANGE + "我会再核对一次。"
-    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, WAIT, changed, WAIT, merged_reply])
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, WAIT, changed, WAIT, WAIT, merged_reply])
     with client_for(backend, recovery_mode="merged_audio") as client:
         assert packet(client, 482) == "开始。"
         for number in range(483, 487):
@@ -175,7 +175,7 @@ def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately(
         assert packet(client, 487) == "请核对记录。"
         assert packet(client, 488) == ""
         assert packet(client, 489) == ""
-        assert latest(client)["transcript_parts"] == []
+        assert latest(client)["text"] == changed
         assert packet(client, 490) == ""
         assert packet(client, 491) == SPK_CHANGE + "我会再核对一次。"
         assert client.post(URL + "/end").json() == {"src": ""}
@@ -186,30 +186,30 @@ def test_review_then_wait_then_packet_leading_speaker_change_deliver_separately(
 def test_speaker_switch_inside_accepted_review_splits_src_and_preserves_model_history(probe):
     reviewed = DIRECT + "说完了。" + SPK_CHANGE + "换我。"
     merged = DIRECT + "说完了。" + SPK_CHANGE + "该我了。"
-    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, probe, merged])
+    backend = Backend([DIRECT + "开始。", *([WAIT] * 5), reviewed, probe, WAIT, merged])
     with client_for(backend, recovery_mode="merged_audio") as client:
         assert packet(client, 1, 2, 3, 4, 5) == "开始。"
         assert packet(client, 6) == "说完了。"
-        assert latest(client)["text"] == DIRECT + "说完了。"
+        assert latest(client)["text"] == reviewed
         assert packet(client, 7) == ""
         assert packet(client, 8) == SPK_CHANGE + "该我了。"
         assert client.post(URL + "/end").json() == {"src": ""}
-    assert_context(backend.calls[7], [2, 7], [DIRECT + "说完了。"], backend.calls[0][1][0])
+    assert_context(backend.calls[7], [2, 7], [reviewed], backend.calls[0][1][0])
 
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_first_commit_with_leading_marker_in_merged_review(enabled):
     reviewed = DIRECT + SPK_CHANGE + "One."
-    backend = Backend([*([WAIT] * 5), reviewed, WAIT, DIRECT + " More."])
+    backend = Backend([*([WAIT] * 5), reviewed, WAIT, *([WAIT] if enabled else []), DIRECT + " More."])
     with client_for(backend, recovery_mode="merged_audio", speaker_delay_enabled=enabled) as client:
         assert packet(client, 1, 2, 3, 4) == ""
         assert packet(client, 5) == ("" if enabled else SPK_CHANGE + "One.")
-        assert latest(client)["text"] == (WAIT if enabled else reviewed)
+        assert latest(client)["text"] == reviewed
         assert packet(client, 6) == ""
         assert packet(client, 7) == " More."
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[5], [1], [], backend.calls[0][1][0])
-    assert_context(backend.calls[6], [1, 6], [WAIT if enabled else reviewed], backend.calls[0][1][0])
+    assert_context(backend.calls[6], [1, 6], [reviewed], backend.calls[0][1][0])
 
 
 def test_review_spans_window_cut_without_extending_the_next_primary_window():
