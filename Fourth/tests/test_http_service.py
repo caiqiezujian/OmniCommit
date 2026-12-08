@@ -112,7 +112,7 @@ def test_failed_packet_never_releases_provisional_speaker_text(partial):
         assert failed.status_code == 500
         assert failed.json()["text"] == ""
         assert_src(audio(client, "s"), "")
-        assert_src(audio(client, "s"), "<|SPK_CHANGE|> Next")
+        assert_src(audio(client, "s"), " Next")
 
 
 def test_json_float32_is_lossless_across_json_wav_and_pcm_packets():

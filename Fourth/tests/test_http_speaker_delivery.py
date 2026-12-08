@@ -71,17 +71,17 @@ def test_leading_marker_waits_configured_audio_turns_then_emits_merge_once(delay
         for _ in range(delay):
             assert_src(packet(client, "deadline"), "")
         assert_src(packet(client, "deadline"), "" if merged == WAIT else SPK_CHANGE + "Final.")
-        assert_src(packet(client, "deadline"), (SPK_CHANGE if merged == WAIT else "") + " Next.")
+        assert_src(packet(client, "deadline"), " Next.")
         assert_src(client.post(BASE + "deadline/end"), "")
     assert calls == [(delay + 1) * STEP]
 
 
 def test_spaces_on_both_sides_of_a_leading_marker_travel_with_the_final_text(script_reviews):
-    script_reviews(DIRECT + SPK_CHANGE + " revised")
+    script_reviews(DIRECT + " " + SPK_CHANGE + " revised")
     with client_for([DIRECT + "  " + SPK_CHANGE + " draft", WAIT]) as client:
         assert_src(packet(client, "leading-space"), "")
         assert_src(packet(client, "leading-space"), "")
-        assert_src(packet(client, "leading-space"), "  " + SPK_CHANGE + " revised")
+        assert_src(packet(client, "leading-space"), " " + SPK_CHANGE + " revised")
         assert_src(client.post(BASE + "leading-space/end"), "")
 
 

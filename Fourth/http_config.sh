@@ -17,8 +17,8 @@ RECOVERY_WAIT_TURNS=5
 RECOVERY_MODE=merged_audio
 
 # true 时从换人标记所在轮开始收集音频。等待期间仍检测下一次换人。
-# 到期用当前 Omni 解码整段音频，成功才交付正文。合并为 WAIT 时回空，逐轮草稿不会补发。
-# false 时直接交付本包逐轮正文。两种设置下，src 都在新人首段正文前返回 <|SPK_CHANGE|>。
+# 到期由同一 Omni 合听。采纳的合听结果决定 src 正文及其 <|SPK_CHANGE|>。合听为 WAIT 或失败时丢弃该候选标记。
+# false 时直接交付本包已提交的逐轮正文，保留逐轮结果中的换人标记。
 HTTP_SPEAKER_DELAY_ENABLED=true
 # 从换人当轮计数，填正整数。2 表示在 T+2 轮解码 T 至 T+2 的音频，WAIT 也算一轮。
 # 若提前再次换人，上一段提前结算，新段从本轮计数。收尾请求处理剩余音频并返回已确认的正文。

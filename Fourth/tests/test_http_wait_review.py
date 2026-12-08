@@ -206,7 +206,7 @@ def test_first_commit_with_leading_marker_in_merged_review(enabled):
         assert packet(client, 5) == ("" if enabled else SPK_CHANGE + "One.")
         assert latest(client)["text"] == (WAIT if enabled else reviewed)
         assert packet(client, 6) == ""
-        assert packet(client, 7) == (SPK_CHANGE + " More." if enabled else " More.")
+        assert packet(client, 7) == " More."
         assert client.post(URL + "/end").json() == {"src": ""}
     assert_context(backend.calls[5], [1], [], backend.calls[0][1][0])
     assert_context(backend.calls[6], [1, 6], [WAIT if enabled else reviewed], backend.calls[0][1][0])

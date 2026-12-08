@@ -77,7 +77,7 @@ def test_draft_at_switch_does_not_hide_echo_in_merged_reply():
     with client_for(model, protocol="speaker") as client:
         assert [packet(client, i) for i in range(1, 5)] == ["我知道", "我知道", "", ""]
         assert packet(client, 5) == ""
-        assert packet(client, 6) == SPK_CHANGE + "明天再说"
+        assert packet(client, 6) == "明天再说"
         assert model.calls[-1][2] == prompt(KNOWN, KNOWN, WAIT, WAIT, WAIT)
         assert packet(client, 7) == ""
 
@@ -102,7 +102,7 @@ def test_early_speaker_release_uses_pre_switch_history_for_repeat_guard(trigger)
             response = client.post(MEETING + "/end", json={"post_msg_end_msg": trigger == "end"})
             assert response.json() == {"src": ""}
             if trigger == "pause":
-                assert packet(client, 5) == SPK_CHANGE + "明天再说"
+                assert packet(client, 5) == "明天再说"
                 assert [t["turn"] for t in last_turn(client)["repetition"]["matched_turns"]] == [1, 2, 5]
 
 

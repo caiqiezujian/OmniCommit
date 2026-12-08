@@ -109,7 +109,6 @@ class SpeakerDelivery:
 
     @property
     def response_text(self):
-        # Keep the accepted speaker boundary attached to its words, even if review revises them.
         return self.response_prefix + self.text if self.text.strip() else ""
 
     @property
@@ -193,15 +192,18 @@ class SpeakerDelivery:
                     # A shared final chunk may contain the next speaker's first
                     # words. Only this speaker is ready for the official history.
                     committed = WAIT
+                    response_prefix = ""
                     if words:
+                        lead, marker, _ = candidate.removeprefix(DIRECT).partition(SPK_CHANGE)
+                        first_prefix = lead + marker if marker and not lead.strip() else ""
+                        # Noninitial groups follow an actual separator in the merged reply.
+                        response_prefix = SPK_CHANGE if self.before else first_prefix
                         earlier = [w for w in self.before if w is not None]
-                        prefix = self.response_prefix
-                        if earlier and self.before[0] is not None:
-                            lead, marker, _ = candidate.removeprefix(DIRECT).partition(SPK_CHANGE)
-                            prefix = lead + marker if not lead.strip() else ""
-                        committed = DIRECT + prefix + SPK_CHANGE.join([*earlier, words])
+                        history_prefix = first_prefix if earlier and self.before[0] is not None else response_prefix
+                        committed = DIRECT + history_prefix + SPK_CHANGE.join([*earlier, words])
                     if session.adopt_speaker_review(source, attempted.audio, committed, self.start_turn, self.end_turn):
                         self.text = words
+                        self.response_prefix = response_prefix
                         outcome = "采用复核正文"
                         adopted = attempted
                     else:

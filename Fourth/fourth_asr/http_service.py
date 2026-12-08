@@ -786,7 +786,6 @@ class Meeting:
     speaker_delay_turns: int = 2
     # Already committed to model history, awaiting delivery in an HTTP response.
     pending_delivery: deque = field(default_factory=deque)
-    undelivered_speaker_prefix: str = ""
 
     def __post_init__(self):
         self.recent_review_audio = deque(maxlen=self.session.options.recovery_wait_turns)
@@ -981,14 +980,11 @@ class Meeting:
             span.extend_audio(turn, pcm)
         elif queue and source is not None:
             queue[-1].end_before(source.start_seconds)
-        leading_space = ""
         if opening:
             if queue and (queue[-1].due_turn is None or queue[-1].release_reason):
                 queue[-1].text += opening
             elif not queue and opening.strip():
                 queue.append(SpeakerDelivery(trace.packet_number, number, opening))
-            elif not opening.strip():
-                leading_space = opening
         before = [None if holding else opening] if shared_chunk else []
         for index in range(len(changes)):
             if queue:
@@ -1006,11 +1002,10 @@ class Meeting:
             window_seconds = options.window_seconds if options.context_policy == "window" else options.max_context_seconds
             item_limit = getattr(self.session.backend, "max_audio_seconds", None)
             review_limit = min(window_seconds, item_limit) if item_limit is not None else window_seconds
-            queue.append(SpeakerDelivery(trace.packet_number, number, "", response_prefix=leading_space + SPK_CHANGE,
+            queue.append(SpeakerDelivery(trace.packet_number, number, "",
                                          due_turn=number + self.speaker_delay_turns, source=source,
                                          before=tuple(before), max_samples=round(review_limit * SAMPLE_RATE)))
             before.append(None)
-            leading_space = ""
         if queue and queue[-1].due_turn is not None and number >= queue[-1].due_turn:
             queue[-1].release("已到配置释放轮", number, self.session, trace, attempted=attempt)
 
@@ -1033,13 +1028,9 @@ class Meeting:
         while queue and (drain_all or (not failed and (queue[0].due_turn is None or queue[0].release_reason))):
             ready = queue.popleft()
             if ready.response_text:
-                prefix = "" if ready.response_prefix else self.undelivered_speaker_prefix
-                pieces.append(prefix + ready.response_text)
-                self.undelivered_speaker_prefix = ""
+                pieces.append(ready.response_text)
                 if not drain_all:
                     break
-            elif ready.response_prefix:
-                self.undelivered_speaker_prefix = ready.response_prefix
         outgoing = "".join(pieces)
 
         if trace.archive and (previous or queue or head.due_turn is not None) and (turns or outgoing):
