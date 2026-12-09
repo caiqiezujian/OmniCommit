@@ -15,7 +15,7 @@ from fourth_asr.chunk_refs import PREFIX, decode_chunk_ref, encode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT, get_protocol
 from fourth_asr.sft_checks import validate_row
 from fourth_asr.training_audio import chunk_wav_bytes
-from mix_chunk_lengths import mix_dataset
+from mix_chunk_lengths import mix_dataset, mix_row
 
 
 def training_row(path, replies, *, tail=1., open_end=False, silence=False):
@@ -52,8 +52,7 @@ def write_train(path, rows, protocol="speaker"):
     (WAIT, WAIT, WAIT),
     (WAIT, DIRECT + " Hello", DIRECT + " Hello"),
     (DIRECT + "好", WAIT, DIRECT + "好"),
-    (DIRECT + "好" + SPK_CHANGE + " Sure.", DIRECT + SPK_CHANGE + "好的",
-     DIRECT + "好" + SPK_CHANGE + " Sure." + SPK_CHANGE + "好的"),
+    (DIRECT + "好", DIRECT + "的。", DIRECT + "好的。"),
 ])
 def test_merged_audio_actions_events_and_open_tail(tmp_path, left, right, merged):
     wav = tmp_path / "source.wav"
@@ -61,7 +60,7 @@ def test_merged_audio_actions_events_and_open_tail(tmp_path, left, right, merged
     sf.write(wav, pcm, 16000, subtype="PCM_16")
     before = training_row(wav, [left, right, DIRECT + " done"], tail=.25, open_end=True)
     events = before["recast"]["events"]
-    events.extend([{"turn": 1, "kind": "punctuation_deferred"}, {"turn": 2, "kind": "switch_deferred"}])
+    events.extend([{"turn": 1, "kind": "punctuation_deferred"}, {"turn": 2, "kind": "punctuation_deferred"}])
     events.sort(key=lambda event: event["turn"])
     validate_row(before, decode=True)
     short = training_row(tmp_path / "short.wav", [WAIT, WAIT], tail=.25)
@@ -78,9 +77,7 @@ def test_merged_audio_actions_events_and_open_tail(tmp_path, left, right, merged
     assert decode_chunk_ref(after["audios"][0]) == dict(path=str(wav), start=0, end=2., input_seconds=2.)
     assert after["recast"]["supervised_frames"] == 36000 and after["recast"]["source_frames"] == 40000
     assert after["recast"]["terminal_period_removed"]
-    expected = [(1, "switch_deferred"), (2, "annotation_end")]
-    if SPK_CHANGE in merged:
-        expected.append((1, "speaker_change"))
+    expected = [(1, "punctuation_deferred"), (2, "annotation_end")]
     assert sorted((e["turn"], e["kind"]) for e in after["recast"]["events"]) == sorted(expected)
     validate_row(after, decode=True)
     actual, sr = sf.read(io.BytesIO(chunk_wav_bytes(after["audios"][0])), dtype="float32")
@@ -90,7 +87,7 @@ def test_merged_audio_actions_events_and_open_tail(tmp_path, left, right, merged
 
 def test_random15_is_exact_reproducible_and_preserves_each_reference(tmp_path):
     source = tmp_path / "train.jsonl"
-    replies = [WAIT, DIRECT + "First", DIRECT + " word.", DIRECT + SPK_CHANGE + " 嗯。", WAIT] * 6
+    replies = [WAIT, DIRECT + "First", DIRECT + " word.", DIRECT + SPK_CHANGE + " 嗯。", WAIT, DIRECT + " OK."] * 6
     rows = [training_row(tmp_path / f"{i}.wav", replies) for i in range(93)]
     original = write_train(source, rows)
     selections = []
@@ -116,6 +113,9 @@ def test_random15_is_exact_reproducible_and_preserves_each_reference(tmp_path):
                 assert 1 <= end - start <= 5
                 group_sizes.add(end - start)
                 n_long += end - start > 1
+                if any(SPK_CHANGE in old for old in replies[start:end]):
+                    assert end - start == 1
+                    assert ref == rows[i]["audios"][start]
                 body = "".join(old[len(DIRECT):] for old in replies[start:end] if old != WAIT)
                 assert reply["content"] == (DIRECT + body if body else WAIT)
             assert row["messages"][-2:] == rows[i]["messages"][-2:]
@@ -127,6 +127,55 @@ def test_random15_is_exact_reproducible_and_preserves_each_reference(tmp_path):
     assert selections[0] == selections[1] and selections[0] != selections[2]
     assert (tmp_path / "out-0.jsonl").read_bytes() == (tmp_path / "out-1.jsonl").read_bytes()
     assert source.read_bytes() == b"".join(original)
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_switch_turns_keep_original_refs_and_messages(tmp_path, with_metadata):
+    # The only eligible run is 0–2 s. The other WAIT has a switch on either side.
+    marked = [DIRECT + SPK_CHANGE + "第二人", DIRECT + "好。" + SPK_CHANGE + "第三人",
+              DIRECT + SPK_CHANGE + "A" + SPK_CHANGE + "B"]
+    row = training_row(tmp_path / "meeting.wav", [WAIT, DIRECT + "开始", marked[0], WAIT, *marked[1:]])
+    if not with_metadata:
+        row.pop("recast")
+    short = training_row(tmp_path / "short.wav", [WAIT])
+    source, output = tmp_path / "train.jsonl", tmp_path / "mixed.jsonl"
+    write_train(source, [row] + [short] * 6)
+    stats = mix_dataset(source, output, seed=53)
+    mixed = json.loads(output.read_bytes().splitlines()[0])
+    assert stats["changed_rows"] == 1
+    assert mixed["audios"][1:] == row["audios"][2:]
+    assert mixed["messages"][3:] == row["messages"][5:]
+    assert mixed["messages"][2]["content"] == DIRECT + "开始"
+    if with_metadata:
+        assert mixed["recast"]["events"] == [{"turn": t, "kind": "speaker_change"} for t in (2, 4, 5)] + [
+            {"turn": 5, "kind": "audio_end"}]
+    validate_row(mixed)
+
+
+@pytest.mark.parametrize("kind", ["speaker_change", "switch_deferred"])
+def test_metadata_only_switch_guards_and_eligibility(tmp_path, kind):
+    row = training_row(tmp_path / "meeting.wav", [DIRECT + "First", DIRECT + " update.", WAIT, DIRECT + " end."])
+    row["recast"]["events"].insert(0, {"turn": 3, "kind": kind})
+    # A source without any legal pair must stay byte-for-byte intact even when the quota cannot be filled.
+    blocked = training_row(tmp_path / "blocked.wav", [WAIT, DIRECT + "Hello", WAIT])
+    blocked["recast"]["events"].insert(0, {"turn": 2, "kind": kind})
+    source, output = tmp_path / "train.jsonl", tmp_path / "mixed.jsonl"
+    raw = write_train(source, [blocked] * 13 + [row])
+    stats = mix_dataset(source, output, seed=17)
+    assert (stats["target_rows"], stats["eligible_rows"], stats["changed_rows"]) == (2, 1, 1)
+    items = output.read_bytes().splitlines(keepends=True)
+    assert items[:-1] == raw[:-1]
+    mixed = json.loads(items[-1])
+    assert mixed["audios"][1:] == row["audios"][2:]
+    assert mixed["messages"][3:] == row["messages"][5:]
+    assert mixed["messages"][2]["content"] == DIRECT + "First update."
+    assert {"turn": 2, "kind": kind} in mixed["recast"]["events"]
+
+
+def test_explicit_group_cannot_include_an_interior_switch(tmp_path):
+    row = training_row(tmp_path / "meeting.wav", [WAIT, DIRECT + "旧" + SPK_CHANGE + "新", WAIT])
+    with pytest.raises(ValueError):
+        mix_row(row, [3], get_protocol("speaker"))
 
 
 @pytest.mark.parametrize("with_metadata", [True, False])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将 Fourth 最终 1 秒 SFT 文件中的随机一部分录音改成混合步长。直接运行本文件。"""
+"""随机将 Fourth 训练数据中的连续 1 秒轮合并为 2–5 秒，带换人标记或换人事件的轮保持独立。"""
 from __future__ import annotations
 
 from array import array
@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import PREFIX, decode_chunk_ref, encode_chunk_ref
-from fourth_asr.protocol import EOS, WAIT, protocol_for_tokens
+from fourth_asr.protocol import EOS, SPK_CHANGE, WAIT, protocol_for_tokens
 from fourth_asr.training_prompt import PROMPT_FORMATS
 
 
@@ -34,7 +34,7 @@ EPS = 1e-8
 
 
 def full_seconds(row):
-    """返回从零开始、可以合并的完整 1 秒轮数；短尾留作独立轮。"""
+    """返回从零开始的完整 1 秒轮数；短尾留作独立轮。"""
     refs = row["audios"]
     meta = row.get("recast", {})
     if len(refs) < MIN_SECONDS or meta.get("chunk_ms", 1000) != 1000:
@@ -55,9 +55,30 @@ def full_seconds(row):
     return len(refs)
 
 
-def group_widths(seconds, turns, rng):
-    max_groups = min(seconds // MIN_SECONDS, (seconds + TURNS_PER_GROUP - 1) // TURNS_PER_GROUP)
-    groups = rng.randint(1, max_groups)
+def protected_turns(row):
+    """One-based source turns containing an emitted or explicitly deferred change."""
+    protected = {e["turn"] for e in row.get("recast", {}).get("events", [])
+                 if e["kind"] in ("speaker_change", "switch_deferred")}
+    for turn in range(1, len(row["audios"]) + 1):
+        if SPK_CHANGE in row["messages"][2 * turn]["content"]:
+            protected.add(turn)
+    return protected
+
+
+def mergeable_runs(seconds, protected):
+    """Zero-based half-open runs of full seconds between protected turns."""
+    runs = []
+    start = 0
+    for turn in sorted(t for t in protected if 1 <= t <= seconds):
+        if turn - 1 - start >= MIN_SECONDS:
+            runs.append((start, turn - 1))
+        start = turn
+    if seconds - start >= MIN_SECONDS:
+        runs.append((start, seconds))
+    return runs
+
+
+def run_widths(seconds, groups, rng):
     spare = seconds - MIN_SECONDS * groups
     widths = []
     for _ in range(groups):
@@ -66,7 +87,30 @@ def group_widths(seconds, turns, rng):
         spare -= extra
     widths.extend([1] * spare)
     rng.shuffle(widths)
-    return widths + [1] * (turns - seconds)
+    return widths
+
+
+def group_widths(seconds, turns, rng, *, protected=()):
+    # Allocate the recording's original group budget only to runs that can fit it.
+    runs = mergeable_runs(seconds, protected)
+    capacity = [(stop - start) // MIN_SECONDS for start, stop in runs]
+    limit = min(sum(capacity), (seconds + TURNS_PER_GROUP - 1) // TURNS_PER_GROUP)
+    if not limit:
+        return [1] * turns
+    groups = rng.randint(1, limit)
+    allocation = {0: groups}
+    if len(runs) > 1:
+        slots = [i for i, count in enumerate(capacity) for _ in range(count)]
+        allocation = Counter(rng.sample(slots, groups))
+    widths = []
+    cursor = 0
+    for i, (start, stop) in enumerate(runs):
+        count = allocation.get(i, 0)
+        if count:
+            widths.extend([1] * (start - cursor))
+            widths.extend(run_widths(stop - start, count, rng))
+            cursor = stop
+    return widths + [1] * (turns - cursor)
 
 
 def joined_ref(values):
@@ -106,6 +150,7 @@ def remap_events(events, old_to_new, group_ends):
 
 def mix_row(row, widths, profile):
     refs, messages = row["audios"], row["messages"]
+    protected = protected_turns(row)
     end = 1 + 2 * len(refs)
     suffix = messages[end:]
     open_end = any(e["kind"] == "annotation_end" for e in row.get("recast", {}).get("events", []))
@@ -126,6 +171,8 @@ def mix_row(row, widths, profile):
             new_refs.append(refs[start])
             new_messages.extend(pairs)
         else:
+            if any(t in protected for t in range(start + 1, stop + 1)):
+                raise ValueError("合并区间包含说话人切换轮")
             bodies = []
             for user, assistant in zip(pairs[::2], pairs[1::2]):
                 if user != pairs[0] or (user["role"], user["content"], assistant["role"]) != ("user", "<audio>", "assistant"):
@@ -164,7 +211,8 @@ def scan(stream, profile):
             if profile is not None and actual != profile:
                 raise ValueError("同一训练集中的 Fourth 协议与 token 清单须一致")
             profile = actual
-            if full_seconds(row) >= MIN_SECONDS:
+            seconds = full_seconds(row)
+            if seconds >= MIN_SECONDS and mergeable_runs(seconds, protected_turns(row)):
                 eligible.append(number)
         except (ValueError, TypeError, IndexError, KeyError, AttributeError) as exc:
             raise ValueError(f"输入第 {number} 行: {exc}") from exc
@@ -205,7 +253,8 @@ def mix_dataset(input_path, output_path, *, seed=None):
                 if number in selected:
                     try:
                         row = json.loads(raw)
-                        widths = group_widths(full_seconds(row), len(row["audios"]), rng)
+                        seconds = full_seconds(row)
+                        widths = group_widths(seconds, len(row["audios"]), rng, protected=protected_turns(row))
                         data = json.dumps(mix_row(row, widths, profile), ensure_ascii=False,
                                           separators=(",", ":"), allow_nan=False).encode("utf-8")
                     except (ValueError, TypeError, IndexError, KeyError) as exc:
