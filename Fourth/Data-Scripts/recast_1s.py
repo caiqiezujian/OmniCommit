@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Build Fourth 1 s SFT. A change of annotated language or speaker marks new speech."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 import json
 from pathlib import Path
 import sys
+from time import monotonic
 
 import soundfile as sf
 
@@ -97,17 +100,54 @@ def recast_record(record, root, args):
     return row, stats, max(gaps, key=lambda g: g[1] - g[0])
 
 
+def process_line(raw, root, args):
+    try:
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise ValueError("expected a JSON object")
+        row, counts, gap = recast_record(record, root, args)
+        return json_line(row).encode("utf-8"), counts, gap, None
+    except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError) as exc:
+        return None, None, None, str(exc)
+
+
+def process_batch(lines, root, args):
+    return [process_line(raw, root, args) for raw in lines]
+
+
+def ordered_results(source, root, args):
+    if args.workers == 1:
+        for raw in source:
+            yield process_line(raw, root, args)
+        return
+
+    # Bound queued inputs and completed outputs even if an early WAV is slow.
+    batches = iter(lambda: list(islice(source, 8)), [])
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        pending = deque(pool.submit(process_batch, batch, root, args)
+                        for batch in islice(batches, 2 * args.workers))
+        while pending:
+            results = pending.popleft().result()
+            batch = next(batches, None)
+            if batch is not None:
+                pending.append(pool.submit(process_batch, batch, root, args))
+            yield from results
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--audio-root", type=Path)
+    parser.add_argument("--workers", type=int, default=1, help="CPU processes for record conversion (default: 1)")
     parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
     parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"), default="keep")
     parser.add_argument("--continuation-gap-ms", type=int)
     parser.add_argument("--protocol", choices=("speaker", "explicit"), default="speaker",
                         help="explicit is a legacy alias for speaker")
     args = parser.parse_args(argv)
+    if args.workers < 1 or (sys.platform == "win32" and args.workers > 61):
+        parser.error("--workers must be positive (maximum 61 on Windows)")
     if args.continuation_gap_ms is not None and args.continuation_gap_ms < 0:
         parser.error("--continuation-gap-ms must be nonnegative")
     if not args.input.is_file():
@@ -123,27 +163,25 @@ def main(argv=None):
     kept = bad = 0
     longest = None
     root = args.audio_root or args.input.parent
+    started = monotonic()
+    print(f"Recasting with {args.workers} worker(s)", file=sys.stderr, flush=True)
     with args.input.open("rb") as src, train.open("xb") as dst, rejected.open("x", encoding="utf-8") as errors:
-        for line, raw in enumerate(src, 1):
-            try:
-                record = json.loads(raw)
-                if not isinstance(record, dict):
-                    raise ValueError("expected a JSON object")
-                row, counts, (start, end) = recast_record(record, root, args)
-                payload = json_line(row).encode("utf-8")
-            except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError) as exc:
-                errors.write(json.dumps({"line": line, "error": str(exc)}) + "\n")
+        for line, (payload, counts, gap, error) in enumerate(ordered_results(src, root, args), 1):
+            if error is not None:
+                errors.write(json.dumps({"line": line, "error": error}) + "\n")
                 errors.flush()
                 bad += 1
             else:
                 dst.write(payload)
                 kept += 1
                 stats.update(counts)
+                start, end = gap
                 if end > start and (longest is None or end-start > longest["duration_ms"]):
                     longest = dict(line=line, start_ms=start, end_ms=end, duration_ms=end-start)
             if line == 1 or line % 1000 == 0:
                 dst.flush()
-                print(f"Rows {line} | kept {kept} | rejected {bad}", file=sys.stderr, flush=True)
+                speed = line / max(monotonic() - started, 0.001)
+                print(f"Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s", file=sys.stderr, flush=True)
     for target in tokens:
         with target.open("x", encoding="utf-8", newline="\n") as f:
             f.write("".join(t + "\n" for t in POLICY.tokens))
@@ -156,7 +194,10 @@ def main(argv=None):
     with summary.open("x", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    print(f"Finished | kept {kept} | rejected {bad} | {summary}", file=sys.stderr)
+    elapsed = monotonic() - started
+    speed = (kept + bad) / max(elapsed, 0.001)
+    print(f"Finished | kept {kept} | rejected {bad} | {elapsed:.1f}s | {speed:.1f} rows/s | {summary}",
+          file=sys.stderr)
     return 0 if kept else 1
 
 

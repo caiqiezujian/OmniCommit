@@ -97,3 +97,55 @@ def test_tagged_language_and_speaker_boundaries_after_wait(tmp_path):
         assert replies == [DIRECT + "会议用 Zoom。", WAIT, third_reply, WAIT]
         changes = [e["turn"] for e in row["recast"]["events"] if e["kind"] == "speaker_change"]
         assert changes == [3]
+
+
+def test_parallel_recast_matches_serial_artifacts_in_input_order(tmp_path):
+    audio = tmp_path / "source.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(2 * 16000 * 2))
+
+    source = tmp_path / "input.jsonl"
+    rejected_lines = [1, 19, 41]
+    valid_lines = [n for n in range(1, 46) if n not in rejected_lines]
+    with source.open("w", encoding="utf-8") as writer:
+        for n in range(1, 46):
+            if n in rejected_lines:
+                writer.write("broken json\n")
+                continue
+            texts = [f"<zh><spk1>编号{n}。", "<en><spk1>Done."]
+            # The largest gaps are tied on different batches. The earliest line wins.
+            start = 1600 if n in (2, 34) else 1000
+            record = dict(audios=[audio.name], messages=[dict(role="assistant", content="".join(texts))],
+                          output={"segments": [{"source_text": text} for text in texts]},
+                          timestamps=[dict(start_ms=0, end_ms=200), dict(start_ms=start, end_ms=1900)])
+            writer.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    for workers, out in [(1, serial), (2, parallel)]:
+        subprocess.run([sys.executable, str(FOURTH / "Data-Scripts/recast_1s.py"), str(source),
+                        "--output-dir", str(out), "--workers", str(workers),
+                        "--tail-policy", "short-open"], check=True)
+    names = {"train.1000ms.jsonl", "rejected.jsonl", "summary.json", "token.txt",
+             "train.1000ms.jsonl.tokens.txt"}
+    assert {p.name for p in parallel.iterdir()} == {p.name for p in serial.iterdir()} == names
+    for name in names:
+        assert (parallel / name).read_bytes() == (serial / name).read_bytes()
+    report = json.loads((parallel / "summary.json").read_bytes())
+    assert (report["kept"], report["rejected"]) == (len(valid_lines), len(rejected_lines))
+    assert report["longest_unannotated_gap"] == dict(line=2, start_ms=200, end_ms=1600, duration_ms=1400)
+    assert [json.loads(line)["line"] for line in (parallel / "rejected.jsonl").read_bytes().splitlines()] == rejected_lines
+    rows = [json.loads(line) for line in (parallel / "train.1000ms.jsonl").read_bytes().splitlines()]
+    assert [row["messages"][2]["content"] for row in rows] == [DIRECT + f"编号{n}。" for n in valid_lines]
+    assert all(row["messages"][-1]["content"] == DIRECT + SPK_CHANGE + "Done" for row in rows)
+
+
+def test_invalid_worker_count_rejected_before_creating_output(tmp_path):
+    source = tmp_path / "input.jsonl"
+    source.touch()
+    out = tmp_path / "training"
+    result = subprocess.run([sys.executable, str(FOURTH / "Data-Scripts/recast_1s.py"), str(source),
+                             "--output-dir", str(out), "--workers", "0"], capture_output=True)
+    assert result.returncode == 2
+    assert b"--workers" in result.stderr
+    assert not out.exists()
