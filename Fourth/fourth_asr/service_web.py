@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import numpy as np
 
 from .runtime.media import MediaCursor, MediaStore
-from .service_session import FourthStreamSession
+from .service_session import WebStreamSession
 from .web_file_transcription import decode_file_turn
 
 
@@ -181,7 +181,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 cursor = MediaCursor(upload, start_seconds=init.get("file_start_seconds", 0),
                                      end_seconds=init.get("file_end_seconds"))
                 source_heard = cursor.start_seconds
-            session = FourthStreamSession(backend, selected,
+            session = WebStreamSession(backend, selected,
                                           silence_detector=vad_model.new_stream() if vad_model else None)
             active.add(session)
             admitted = True

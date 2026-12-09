@@ -103,7 +103,7 @@ def semantic_event(row):
 
 def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_path, monkeypatch):
     path = make_wav(tmp_path, 10)
-    replies = [WAIT] * 5 + [DIRECT + "First.", DIRECT + SPK_CHANGE + "Next", DIRECT + " again."]
+    replies = [WAIT] * 5 + [DIRECT + "First.", DIRECT + SPK_CHANGE + "Next", DIRECT + " again.", WAIT]
     kinds = ["quiet"] + ["speech"] * 7 + ["quiet"] * 3
     web_model, batch_model = ScriptedBackend(replies), ScriptedBackend(replies)
     web_gate, batch_gate = ScriptedSilero(kinds), ScriptedSilero(kinds)
@@ -116,7 +116,7 @@ def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_p
 
     assert [semantic_event(row) for row in batch] == [semantic_event(row) for row in web]
     assert batch_model.requests == web_model.requests
-    assert [prefix for prefix, _, _ in batch_model.requests] == [""] * 5 + [DIRECT, "", ""]
+    assert [prefix for prefix, _, _ in batch_model.requests] == [""] * 9
     assert web_gate.frames == batch_gate.frames
     assert len(batch_gate.frames) == len(web) - 1
     for (samples, final), row in zip(batch_gate.frames, web[:-1]):
@@ -126,10 +126,10 @@ def test_web_and_offline_match_recovery_silence_rollover_and_speaker_parts(tmp_p
 
     assert [row["silence_gate"]["decision"] for row in batch] == (
         ["skip"] + ["speech"] * 7 + ["tail", "skip", "skip", "end_quiet"])
-    assert "primary_text" not in batch[6] and batch[6]["recovery"]["status"] == "accepted"
-    assert batch[6]["text"] == DIRECT + "First."
-    assert batch[7]["transcript_parts"] == [{"text": "Next", "speaker_change": True}]
-    assert batch[8]["transcript_parts"] == [{"text": " again.", "speaker_change": False}]
+    assert batch[5]["recovery"]["status"] == "accepted"
+    assert batch[5]["text"] == DIRECT + "First."
+    assert batch[6]["transcript_parts"] == [{"text": "Next", "speaker_change": True}]
+    assert batch[7]["transcript_parts"] == [{"text": " again.", "speaker_change": False}]
     assert "".join(row["display_text"] for row in batch) == "First.Next again."
     assert any(row["discarded_seconds"] > 0 for row in batch)
     assert batch[-2]["source_end_seconds"] == 10 + 223 / 22050

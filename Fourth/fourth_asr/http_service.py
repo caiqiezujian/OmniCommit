@@ -34,10 +34,10 @@ from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
 from .http_speaker_delivery import SpeakerDelivery, SpeakerGuardState, SpeakerReviewSource, speaker_groups
 from .protocol import DIRECT, SPK_CHANGE, WAIT
-from .recovery import novel_continuation
+from .recovery import merge_wait_audio, novel_continuation
 from .runtime.audio_identity import snapshot_audio
 from .runtime.streaming import AudioTurn, ContextBudgetError, GenerationTruncated, SAMPLE_RATE
-from .service_session import FourthStreamSession
+from .service_session import MeetingStreamSession
 
 
 PCM_TYPES = {"audio/pcm", "application/octet-stream"}
@@ -67,7 +67,7 @@ def exception_message(exc):
     return message
 
 
-class HTTPStreamSession(FourthStreamSession):
+class HTTPStreamSession(MeetingStreamSession):
     # HTTP can flush a short tail and then continue the same model history.
     requires_eos_after_short_tail = False
 
@@ -77,12 +77,12 @@ class HTTPStreamSession(FourthStreamSession):
         self.repeated_turns = RepeatedTurns(repetition_turns)
         self.repeat_early_stop_count = repeat_early_stop_count
         self._thank_you_wait_turn = None
-        # HTTP reviews the current primary WAIT. The shared Web policy predicts
-        # the next turn with a forced prefix and must not observe HTTP turns.
+        # HTTP coordinates WAIT recovery with its output guards and speaker delivery.
         self.wait_review_enabled = self.recovery is not None
         self.recovery = None
         self._review_waits = deque(maxlen=self.options.recovery_wait_turns - 1)
         self._review_locked = False
+        self._sliding_wait_review = False
         self._speaker_delay_active = False
         self.failed_wait_review = None
         self.capture_speaker_review = True
@@ -129,12 +129,12 @@ class HTTPStreamSession(FourthStreamSession):
         try:
             result = super().step(*args, **kwargs)
         except Exception:
-            self._review_waits.clear()
+            self._reset_review_window()
             raise
         finally:
             self._speaker_delay_active = False
         if result["event"] != "audio":
-            self._review_waits.clear()
+            self._reset_review_window()
             return result
         # Only a committed, filtered turn arms the following one. Retries within
         # this turn and other meetings must never confirm this phrase.
@@ -147,15 +147,20 @@ class HTTPStreamSession(FourthStreamSession):
                 result["recovery_rearmed"] = True
             if speaker_pending and result.get("primary_model_wait"):
                 result["wait_excluded_by_speaker_delay"] = True
-            if (not speaker_pending and result.get("primary_model_wait")
-                    and not self._review_locked and "recovery" not in result):
+            if (self._sliding_wait_review or
+                    (not speaker_pending and result.get("primary_model_wait")
+                     and not self._review_locked and "recovery" not in result)):
                 self._review_waits.append(self.history[-1])
             else:
-                self._review_waits.clear()
+                self._reset_review_window()
         return result
 
-    def close(self):
+    def _reset_review_window(self):
         self._review_waits.clear()
+        self._sliding_wait_review = False
+
+    def close(self):
+        self._reset_review_window()
         self.failed_wait_review = None
         self.speaker_review_source = None
         super().close()
@@ -175,10 +180,10 @@ class HTTPStreamSession(FourthStreamSession):
             raise ValueError("Speaker review candidate suppressed by output validation")
         return parsed["text"]
 
-    def _speaker_state(self):
+    def _speaker_state(self, review_locked_before_turn):
         repetition = tuple((item["turn"], item["text"]) for item in self.repeated_turns.turns)
         return SpeakerGuardState(self._text_tail, self.last_text_end, self.inferred_commit_seconds, repetition,
-                                 self._review_locked)
+                                 review_locked_before_turn)
 
     def speaker_review_repeats(self, source, reply):
         """Test the merged answer against the evidence preceding its audio interval."""
@@ -230,7 +235,7 @@ class HTTPStreamSession(FourthStreamSession):
         return True
 
     def _restore_speaker_state(self, state, history):
-        self._review_waits.clear()
+        self._reset_review_window()
         self._thank_you_wait_turn = None
         self.repeated_turns.reset()
         if state is not None:
@@ -277,14 +282,30 @@ class HTTPStreamSession(FourthStreamSession):
             self.repeated_turns.reset()
 
     def _decode_live_audio(self, history, pcm, source_samples):
-        generated, parsed, history = self._decode_turn(history, pcm, False)
-        primary_wait = (parsed["action"] == "WAIT" and "output_guard" not in parsed
-                        and "reply_normalization" not in parsed and "truncation" not in parsed)
-        if (primary_wait and self.wait_review_enabled and not self._speaker_delay_active and not self._review_locked
-                and len(self._review_waits) == self.options.recovery_wait_turns - 1):
-            generated, parsed = self._review_wait(generated, parsed, history, pcm, source_samples)
-        state = self._speaker_state() if self.capture_speaker_review and parsed["action"] == "DIRECT" else None
+        review_locked_before_turn = self._review_locked
+        sliding = self._sliding_wait_review and not self._speaker_delay_active
+        if sliding:
+            primary_wait = False
+            generated, parsed = self._review_wait(None, None, history, pcm, source_samples)
+        else:
+            generated, parsed, history = self._decode_turn(history, pcm, False)
+            primary_wait = (parsed["action"] == "WAIT" and "output_guard" not in parsed
+                            and "reply_normalization" not in parsed and "truncation" not in parsed)
+            if (primary_wait and self.wait_review_enabled and not self._speaker_delay_active and not self._review_locked
+                    and len(self._review_waits) == self.options.recovery_wait_turns - 1):
+                generated, parsed = self._review_wait(generated, parsed, history, pcm, source_samples)
+        state = (self._speaker_state(review_locked_before_turn)
+                 if self.capture_speaker_review and parsed["action"] == "DIRECT" else None)
         generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
+        review = parsed.get("recovery", {})
+        merged_wait = review.get("input_mode") == "merged_audio" and parsed["action"] == "WAIT"
+        self._sliding_wait_review = merged_wait and (sliding or review["status"] in ("wait", "skipped_identical"))
+        if merged_wait:
+            self._review_locked = False
+            if not self._sliding_wait_review:
+                # An invalid first review is not a natural WAIT and must not lock
+                # this meeting out of recovery for the rest of a silent streak.
+                review["recount_from_turn"] = self.turn_count + 2
         if self.capture_speaker_review and parsed["action"] == "DIRECT" and SPK_CHANGE in parsed["text"]:
             if self.speaker_review_source is None:
                 prefix = history
@@ -308,27 +329,32 @@ class HTTPStreamSession(FourthStreamSession):
 
     def _review_wait(self, generated, primary, history, pcm, source_samples):
         prior = list(self._review_waits)
-        self._review_waits.clear()
         self._review_locked = True
+        sliding = primary is None
         number = self.turn_count + 1
         merged = self.options.recovery_mode == "merged_audio"
         info = {"mode": "wait_review", "input_mode": self.options.recovery_mode, "merged_history": False,
+                "phase": "sliding" if sliding else "initial",
                 "wait_threshold": self.options.recovery_wait_turns,
                 "start_turn": prior[0].number if prior else number, "end_turn": number,
                 "start_seconds": prior[0].start if prior else self.heard_seconds,
                 "end_seconds": self.heard_seconds + source_samples / SAMPLE_RATE,
-                "primary_text": primary["text"], "retry_text": ""}
+                "retry_text": ""}
+        if sliding:
+            primary = self._model_reply(WAIT, False)
+        else:
+            info["primary_text"] = primary["text"]
         primary["recovery"] = info
         # These are the actual committed AudioTurn objects from this session.
         # The same sequence and current PCM imply byte-identical inputs.
         same_items = len(prior) == len(history) and all(a is b for a, b in zip(prior, history))
-        if same_items and (not merged or not prior):
+        if not sliding and same_items and (not merged or not prior):
             info.update(status="skipped_identical", reason="same_prompt")
             return generated, primary
 
         try:
             if merged:
-                review_audio = self._merge_wait_audio(prior, pcm, source_samples)
+                review_audio = merge_wait_audio(prior, pcm, source_samples)
                 messages, audios = self._context([], review_audio)
             else:
                 messages, audios = self._context(prior, pcm)
@@ -343,10 +369,12 @@ class HTTPStreamSession(FourthStreamSession):
             info.update(status="error", reason=exception_message(exc))
             if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
                 self.failed_wait_review = info
+                if merged:
+                    self._review_locked = False  # The replacement session can count new audio after this gap.
                 raise
             if isinstance(exc, (ValueError, KeyError, TypeError)):
                 info["status"] = "rejected"
-            elif isinstance(exc, (OSError, RuntimeError)) and not isinstance(exc, ContextBudgetError):
+            elif not sliding and isinstance(exc, (OSError, RuntimeError)) and not isinstance(exc, ContextBudgetError):
                 # No model decision was available. Start a fresh WAIT group on
                 # the next audio turn, without retrying any of this group's audio.
                 self._review_locked = False
@@ -358,9 +386,7 @@ class HTTPStreamSession(FourthStreamSession):
                 primary["output_guard"] = guard
             elif raw == WAIT:
                 info["status"] = "wait"
-                if merged:
-                    primary["_merged_review_audio"] = review_audio
-                    return retry, primary
+                return retry, primary
             else:
                 candidate = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
                 _, reason = novel_continuation(candidate, self.committed_tail, has_overlap=False)
@@ -372,7 +398,7 @@ class HTTPStreamSession(FourthStreamSession):
                     if self.capture_speaker_review and SPK_CHANGE in candidate:
                         # Both WAIT-review modes started fresh. The candidate may cover all
                         # pending WAITs, even when the primary history retained them as turns.
-                        block = review_audio if merged else self._merge_wait_audio(prior, pcm, source_samples)
+                        block = review_audio if merged else merge_wait_audio(prior, pcm, source_samples)
                         length = round((info["end_seconds"] - info["start_seconds"]) * SAMPLE_RATE)
                         self.speaker_review_source = SpeakerReviewSource((), block[:length], info["start_seconds"])
                     if merged:
@@ -380,20 +406,15 @@ class HTTPStreamSession(FourthStreamSession):
                     return retry, parsed
         return generated, primary
 
-    @staticmethod
-    def _merge_wait_audio(prior, pcm, source_samples):
-        if not prior:
-            return pcm
-        # A pause can flush a padded short turn. Join only its real samples so
-        # that the review hears exactly the source interval shown in the journal.
-        pieces = [t.audio[:round((t.end - t.start) * SAMPLE_RATE)] for t in prior]
-        joined = np.concatenate([*pieces, pcm[:source_samples]])
-        if len(joined) < len(pcm):
-            joined = np.pad(joined, (0, len(pcm) - len(joined)))
-        return snapshot_audio(joined)
-
     def _append_audio_turn(self, turn, parsed):
         review_audio = parsed.pop("_merged_review_audio", None)
+        if self._sliding_wait_review:
+            # Retain original PCM for the next window, never the overlapping merged WAIT.
+            # The next generation has one merged audio and no assistant history.
+            raw_window = [*self._review_waits, turn]
+            self.evicted_this_turn |= bool(self.history and self.history[0] is not raw_window[0])
+            self.history = raw_window
+            return
         if review_audio is None:
             super()._append_audio_turn(turn, parsed)
             return
@@ -505,7 +526,16 @@ class HTTPStreamSession(FourthStreamSession):
             return generated, waiting, history
         return retry, waiting, history
 
+    def verify_commit(self, through_seconds, *, verified=False):
+        super().verify_commit(through_seconds, verified=verified)
+        while self._review_waits and self._review_waits[0].start < self.verified_commit_seconds - 1e-8:
+            self._review_waits.popleft()
+            self._sliding_wait_review = False
+
     def _history_for_audio(self, duration):
+        if self._sliding_wait_review and not self._speaker_delay_active:
+            # The independently bounded review window is the entire model input.
+            return self.history
         history = super()._history_for_audio(duration)
         if self.options.context_policy == "window":
             # Frequent short flushes can fill the audio slots before the time window.
@@ -516,6 +546,9 @@ class HTTPStreamSession(FourthStreamSession):
         return history
 
     def _decode_turn(self, history, pcm, end_of_audio):
+        if end_of_audio and self._sliding_wait_review:
+            # No new audio arrived after the independent window's WAIT.
+            return None, self._model_reply(WAIT, True), history
         try:
             generated, parsed, selected = super()._decode_turn(history, pcm, end_of_audio)
             if parsed.get("output_guard") or "thank_you_confirmed_after" in parsed:
@@ -731,7 +764,7 @@ class ClosedMeeting:
 @dataclass
 class Meeting:
     meeting_id: str
-    session: FourthStreamSession
+    session: HTTPStreamSession
     touched: float
     tail: np.ndarray = None
     last: object = None
@@ -854,7 +887,9 @@ class Meeting:
         interval = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
         journal = TurnJournal(trace, session, turn, interval, review_history=session._review_waits)
         detail = (lambda event, **fields: trace.debug(event, turn=turn, **fields)) if trace.detailed else None
-        observer = DebugBackend(backend, detail, length_observer=journal, call_observer=journal.observe_call)
+        observer = DebugBackend(backend, detail, length_observer=journal, call_observer=journal.observe_call,
+                                first_call_kind="wait_review" if session._sliding_wait_review and not speaker_pending
+                                else "primary")
         session.backend = observer
         started = time.perf_counter()
         try:
@@ -893,7 +928,10 @@ class Meeting:
         if journal.retry is not None:
             row["重试"] = dict(journal.retry, 动作=row["动作"])
         if session.wait_review_enabled:
-            model_wait = result["primary_model_wait"] and not result.get("wait_excluded_by_speaker_delay")
+            review = result.get("recovery", {})
+            model_wait = ((result["primary_model_wait"] or
+                           (review.get("phase") == "sliding" and review.get("status") == "wait"))
+                          and not result.get("wait_excluded_by_speaker_delay"))
             if result.get("wait_excluded_by_speaker_delay"):
                 row["WAIT计数说明"] = "换人暂存中，本轮不计入连续WAIT复核"
         row.update(self.record_turn_audio(trace, turn, audio, model_wait=model_wait, recovery=result.get("recovery")))

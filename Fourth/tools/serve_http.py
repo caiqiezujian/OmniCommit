@@ -40,11 +40,11 @@ def main(argv=None):
     parser.add_argument("--speaker-delay-turns", type=int, default=2,
                         help="Audio turns to hold starting with the switch turn; another switch releases the earlier span")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
-                        help="Review the recent audio at the WAIT threshold, once until new text")
+                        help="Review recent audio on the turn that reaches the consecutive WAIT threshold")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
                         help="Number of consecutive natural WAITs that triggers a same-turn unforced review")
     parser.add_argument("--recovery-mode", choices=("merged_audio", "per_turn"), default=FourthStreamOptions.recovery_mode,
-                        help="Review one joined waveform and continue from its reply (merged_audio), "
+                        help="Slide one joined waveform until it yields text (merged_audio), "
                              "or review the individual audio/WAIT turns (per_turn)")
     parser.add_argument("--max-meetings", type=int, default=16,
                         help="Number of meeting histories kept concurrently")

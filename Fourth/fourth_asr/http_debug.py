@@ -230,8 +230,12 @@ def window_change_fields(result):
         reason = "窗口达到上限"
     if result.get("repetition", {}).get("history_cropped"):
         reason = "重复正文触发局部窗口"
-    if result.get("recovery", {}).get("merged_history"):
+    review = result.get("recovery", {})
+    if review.get("merged_history"):
         reason = "连续WAIT复核后采用合并音频历史"
+    elif review.get("input_mode") == "merged_audio" and (
+            review.get("phase") == "sliding" or review.get("status") == "wait"):
+        reason = "滑动复核只保留最近音频"
 
     def interval(begin, stop):
         return [round(begin, 7), round(stop, 7)] if begin < stop else None
@@ -250,8 +254,12 @@ def wait_review_fields(recovery, action, display_text):
               "复核方式": recovery["input_mode"], "已将复核音频合为一轮历史": recovery["merged_history"],
               "复核音频轮次": [recovery["start_turn"], recovery["end_turn"]],
               "复核音频_s": [round(recovery["start_seconds"], 7), round(recovery["end_seconds"], 7)],
-              "首次候选": recovery["primary_text"], "复核候选": recovery.get("retry_text"),
+              "复核候选": recovery.get("retry_text"),
               "状态": recovery["status"], "最终动作": action, "最终提交正文": display_text}
+    if recovery.get("phase"):
+        fields["复核阶段"] = "滑窗前移" if recovery["phase"] == "sliding" else "首次达到阈值"
+    if recovery.get("primary_text") is not None:
+        fields["首次候选"] = recovery["primary_text"]
     if recovery.get("reason"):
         fields["原因"] = recovery["reason"]
     if "recount_from_turn" in recovery:

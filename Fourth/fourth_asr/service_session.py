@@ -1,7 +1,8 @@
 """Incremental text-only ASR with bounded acoustic history."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 import logging
 import time
 
@@ -9,7 +10,7 @@ import numpy as np
 
 from .runtime.streaming import GenerationTruncated, SAMPLE_RATE, StreamOptions, StreamSession
 from .protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
-from .recovery import WaitRecovery, novel_continuation
+from .recovery import WaitRecovery, merge_wait_audio, novel_continuation
 
 
 @dataclass
@@ -204,3 +205,130 @@ class FourthStreamSession(StreamSession):
             else:
                 keep.append(turn)
         self.history[:] = keep
+
+
+class MeetingStreamSession(FourthStreamSession):
+    def _context_system_prompt(self):
+        return self.protocol.meeting_system_prompt(self.options.number_format)
+
+
+class WebStreamSession(MeetingStreamSession):
+    """Review consecutive model WAITs using an independent, moving audio window."""
+
+    def __init__(self, backend, options=None, **kwargs):
+        super().__init__(backend, options, **kwargs)
+        self._wait_audio = (deque(maxlen=self.options.recovery_wait_turns - 1)
+                            if self.recovery is not None else None)
+        self.recovery = None
+        self._sliding = False
+
+    @staticmethod
+    def _natural_wait(parsed):
+        return (parsed["action"] == "WAIT" and "truncation" not in parsed
+                and not parsed.get("output_guard")
+                and parsed.get("silence_gate", {}).get("decision") != "skip")
+
+    def _decode_live_audio(self, history, pcm, source_samples):
+        if self._wait_audio is None:
+            return self._decode_turn(history, pcm, False)
+        if self._wait_audio:
+            last = self._wait_audio[-1]
+            if last.number != self.turn_count or round(last.end * SAMPLE_RATE) != round(self.heard_seconds * SAMPLE_RATE):
+                self._wait_audio.clear()
+                self._sliding = False
+        while self._wait_audio and self._wait_audio[0].start < self.verified_commit_seconds - 1e-8:
+            self._wait_audio.popleft()
+            self._sliding = False
+        if not self._sliding:
+            primary = self._decode_turn(history, pcm, False)
+            _, parsed, history = primary
+            if not self._natural_wait(parsed):
+                # A gap bypasses _append_audio_turn, so break the streak here too.
+                self._wait_audio.clear()
+                return primary
+            if len(self._wait_audio) < self._wait_audio.maxlen:
+                return primary
+
+        first = self._wait_audio[0] if self._wait_audio else None
+        merged = merge_wait_audio(self._wait_audio, pcm, source_samples)
+        stats = {"mode": "wait_review", "input_mode": "merged_audio",
+                 "phase": "sliding" if self._sliding else "initial",
+                 "wait_threshold": self.options.recovery_wait_turns,
+                 "start_seconds": first.start if first else self.heard_seconds,
+                 "end_seconds": self.heard_seconds + source_samples / SAMPLE_RATE,
+                 "start_turn": first.number if first else self.turn_count + 1,
+                 "end_turn": self.turn_count + 1}
+        generated = None
+        try:
+            if not self._sliding and not self._wait_audio and not history:
+                # At a threshold of one, the primary already used this exact fresh prompt.
+                generated = primary[0]
+            else:
+                messages, audios = self._context([], merged)
+                generated = self.backend.generate(messages, audios)
+            stats["raw_text"] = generated["text"] if isinstance(generated, dict) else generated
+            parsed = self._parse_generation(generated, False)
+            if parsed["action"] == "DIRECT":
+                _, reason = novel_continuation(parsed["text"].removeprefix(DIRECT),
+                                               self.committed_tail, has_overlap=False)
+                if not reason:
+                    stats["status"] = "accepted"
+                    parsed["recovery"] = stats
+                    parsed["_accepted_window"] = merged
+                    return generated, parsed, history
+                stats.update(status="rejected", reason=reason)
+            else:
+                stats["status"] = "wait"
+        except GenerationTruncated as exc:
+            stats.update(status="truncated", raw_text=exc.candidate_text or "", **exc.as_dict())
+        except (ValueError, TypeError, KeyError) as exc:
+            stats.update(status="rejected", reason=str(exc))
+        except Exception as exc:
+            if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
+                raise
+            stats.update(status="error", reason=str(exc))
+        parsed = self._model_reply(WAIT, False)
+        parsed["recovery"] = stats
+        return generated, parsed, history
+
+    def _append_audio_turn(self, turn, parsed):
+        if self._wait_audio is None:
+            return super()._append_audio_turn(turn, parsed)
+        review = parsed.get("recovery")
+        if review:
+            if not self._sliding and review["status"] not in ("accepted", "wait"):
+                # A failed initial review did not confirm WAIT. Start a new streak.
+                self._wait_audio.clear()
+                return super()._append_audio_turn(turn, parsed)
+            # Keep only the original tail chunks for the next independent review.
+            # A failed window's model inputs and reply never enter a later prompt.
+            self.evicted_this_turn |= bool(self.history)
+            self.history.clear()
+            self._sliding = review["status"] != "accepted"
+            if not self._sliding:
+                self._wait_audio.clear()
+                self.history.append(replace(turn, start=review["start_seconds"],
+                                            audio=parsed.pop("_accepted_window")))
+                return
+        if self._natural_wait(parsed):
+            self._wait_audio.append(turn)
+        else:
+            self._wait_audio.clear()
+            self._sliding = False
+        super()._append_audio_turn(turn, parsed)
+
+    def _history_for_audio(self, duration):
+        if self._sliding:
+            return []
+        return super()._history_for_audio(duration)
+
+    def _decode_turn(self, history, pcm, end_of_audio):
+        if self._sliding and end_of_audio:
+            # The final sliding window was already reviewed and has no accepted text.
+            return None, self._model_reply(WAIT, True), history
+        return super()._decode_turn(history, pcm, end_of_audio)
+
+    def close(self):
+        if self._wait_audio is not None:
+            self._wait_audio.clear()
+        super().close()

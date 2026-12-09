@@ -2,7 +2,7 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
-# Force DIRECT on the next audio turn after this many consecutive model WAITs.
+# 连续 5 轮自然 WAIT，当轮合听最近 5 轮。仍等待时，每来一轮前移一次，出字后恢复增量推理。
 RECOVERY_ENABLED=true
 RECOVERY_WAIT_TURNS=5
 

@@ -42,9 +42,9 @@ def client_for(backend, threshold=5, *, speaker_delay_enabled=True, **window):
     return TestClient(create_app(lambda: backend, options, speaker_delay_enabled=speaker_delay_enabled))
 
 
-def packet(client, *turns):
+def packet(client, *turns, url=URL):
     pcm = np.repeat(np.array(turns, dtype="<i2"), 16000)
-    response = client.post(URL + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
+    response = client.post(url + "/chunks", content=pcm.tobytes(), headers={"Content-Type": "audio/pcm"})
     assert response.status_code == 200, response.text
     return response.json()["src"]
 
@@ -246,24 +246,79 @@ def test_merged_review_uses_five_original_chunks_and_extends_that_prompt_on_next
     np.testing.assert_array_equal(backend.audio_calls[7][0], review_pcm)
 
 
-def test_merged_wait_at_session_start_is_reviewed_once_until_real_direct():
-    direct = DIRECT + "Hello"
-    backend = Backend([WAIT, WAIT, WAIT, WAIT, WAIT, WAIT, direct, WAIT, WAIT, WAIT])
+def test_merged_wait_slides_once_per_audio_turn_then_resumes_and_rearms():
+    direct = DIRECT + "明早九点开会。"
+    following = DIRECT + "地点在三楼。"
+    backend = Backend([*([WAIT] * 5), WAIT, WAIT, direct, following,
+                       *([WAIT] * 5), DIRECT + "收到。"])
+    with client_for(backend, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2, 3, 4) == ""
+        assert len(backend.calls) == 4
+        for turn, src in [(5, ""), (6, ""), (7, "明早九点开会。")]:
+            assert packet(client, turn) == src
+            info = latest(client)["recovery"]
+            assert (info["start_turn"], info["end_turn"]) == (turn - 4, turn)
+            assert info["merged_history"] == bool(src)
+            assert len(backend.calls) == turn + 1
+        assert packet(client, 8) == "地点在三楼。"
+        assert packet(client, 9, 10, 11, 12, 13) == "收到。"
+        review = latest(client)["recovery"]
+        assert (review["start_turn"], review["end_turn"]) == (9, 13)
+    system = backend.calls[0][1][0]
+    assert len(backend.calls) == 15
+    for call, start in [(5, 1), (6, 2), (7, 3), (14, 9)]:
+        assert_context(backend.calls[call], [start], [], system)
+        (pcm,) = backend.audio_calls[call]
+        np.testing.assert_array_equal(pcm, np.repeat(np.arange(start, start + 5), 16000) / 32768)
+    assert_context(backend.calls[8], [3, 8], [direct], system)
+    np.testing.assert_array_equal(backend.audio_calls[8][0], backend.audio_calls[7][0])
+
+
+def test_sliding_review_commits_speaker_change_while_http_waits_to_deliver():
+    marked = DIRECT + SPK_CHANGE + "Hallo zusammen."
+    backend = Backend([WAIT, WAIT, WAIT, marked, WAIT])
     with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
         assert packet(client, 1, 2) == ""
-        assert latest(client)["recovery"]["status"] == "wait"
-        assert packet(client, 3, 4, 5) == ""
-        assert all("recovery" not in row for row in client.get(URL + "/result").json()["turns"])
-        assert packet(client, 6) == "Hello"
-        assert packet(client, 7, 8) == ""
-        assert latest(client)["recovery"]["status"] == "wait"
+        assert packet(client, 3, 4) == ""
+        rows = client.get(URL + "/result").json()["turns"]
+        assert rows[-2]["text"] == marked
+        assert rows[-1]["action"] == "WAIT"
+    assert len(backend.calls) == 5
+    assert_context(backend.calls[3], [2], [], backend.calls[0][1][0])
+    assert_context(backend.calls[4], [2, 4], [marked], backend.calls[0][1][0])
+
+
+@pytest.mark.parametrize("candidate,status", [
+    (TimeoutError("temporary"), "error"),
+    (GenerationTruncated("test", 8, 12, 8, 20), "truncated"),
+    (DIRECT + "对，" * 12, "rejected"),
+])
+def test_unsuccessful_sliding_review_retries_only_with_next_window(candidate, status):
+    backend = Backend([WAIT, WAIT, WAIT, candidate, DIRECT + "继续。"])
+    with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
+        assert packet(client, 1, 2) == ""
+        assert packet(client, 3) == ""
+        assert latest(client)["recovery"]["status"] == status
+        assert packet(client, 4) == "继续。"
+        review = latest(client)["recovery"]
+        assert (review["status"], review["start_turn"], review["end_turn"]) == ("accepted", 3, 4)
+    assert len(backend.calls) == 5
+    for start, call in enumerate(backend.calls[2:], 1):
+        assert_context(call, [start], [], backend.calls[0][1][0])
+
+
+def test_sliding_one_meeting_preserves_other_meeting_context():
+    other = "/v1/meetings/other"
+    greeting = DIRECT + "Good morning."
+    backend = Backend([greeting, WAIT, WAIT, WAIT, DIRECT + " Everyone.", DIRECT + "开会。"])
+    with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
+        assert packet(client, 91, url=other) == "Good morning."
+        assert packet(client, 1, 2) == ""
+        assert packet(client, 92, url=other) == " Everyone."
+        assert packet(client, 3) == "开会。"
     system = backend.calls[0][1][0]
-    assert len(backend.calls) == 10
-    assert_context(backend.calls[2], [1], [], system)
-    assert_context(backend.calls[3], [1, 3], [WAIT], system)
-    assert_context(backend.calls[-1], [7], [], system)
-    np.testing.assert_array_equal(backend.audio_calls[3][0], np.concatenate([
-        backend.audio_calls[0][-1], backend.audio_calls[1][-1]]))
+    assert_context(backend.calls[4], [91, 92], [greeting], system)
+    assert_context(backend.calls[5], [2], [], system)
 
 
 @pytest.mark.parametrize("candidate,status", [
@@ -272,12 +327,14 @@ def test_merged_wait_at_session_start_is_reviewed_once_until_real_direct():
 ])
 def test_failed_merged_review_keeps_primary_prompt(candidate, status):
     first = DIRECT + "Old."
-    backend = Backend([first, WAIT, WAIT, candidate, WAIT])
+    backend = Backend([first, WAIT, WAIT, candidate, WAIT, WAIT, DIRECT + "New."])
     with client_for(backend, threshold=2, recovery_mode="merged_audio") as client:
         assert packet(client, 1, 2, 3) == "Old."
         assert latest(client)["recovery"]["status"] == status
         assert packet(client, 4) == ""
-    assert_context(backend.calls[-1], range(1, 5), [first, WAIT, WAIT], backend.calls[0][1][0])
+        assert_context(backend.calls[-1], range(1, 5), [first, WAIT, WAIT], backend.calls[0][1][0])
+        assert packet(client, 5) == "New."
+        assert latest(client)["recovery"]["start_turn"] == 4
 
 
 def test_merged_review_crosses_a_window_cut_and_later_expires_as_one_audio_item():
@@ -312,7 +369,8 @@ def test_merged_review_omits_pause_padding_from_middle_and_end_of_source_audio()
         result = session.step(wave, final_chunk=len(wave) < 16000)
     assert result["turn"] == 4 and result["recovery"]["status"] == "wait"
     assert (result["start_seconds"], result["end_seconds"]) == pytest.approx((2.2, 2.5))
-    assert (result["window_start_seconds"], result["retained_audio_seconds"]) == pytest.approx((1, 1.5))
+    assert not result["recovery"]["merged_history"]
     session.step(source[0])
-    for call in (backend.audio_calls[4], backend.audio_calls[5]):
-        np.testing.assert_array_equal(call[0], np.concatenate(source[1:]))
+    np.testing.assert_array_equal(backend.audio_calls[4][0], np.concatenate(source[1:]))
+    np.testing.assert_array_equal(backend.audio_calls[5][0], np.concatenate([*source[2:], source[0]]))
+    assert_context(backend.calls[5], [round(float(source[2][0]) * 32768)], [], backend.calls[0][1][0])

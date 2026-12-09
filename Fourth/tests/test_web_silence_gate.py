@@ -8,7 +8,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.protocol import DIRECT, WAIT
 from fourth_asr.runtime.streaming import ReplayBackend, SAMPLE_RATE
-from fourth_asr.service_session import FourthStreamOptions, FourthStreamSession
+from fourth_asr.service_session import FourthStreamOptions, FourthStreamSession, WebStreamSession
 
 
 class Detector:
@@ -74,6 +74,33 @@ def test_one_quiet_turn_releases_delayed_tail_then_skips_quiet_and_eos():
     assert end["text"] == WAIT and end["end_seconds"] == 4
     assert end["silence_gate"]["decision"] == "end_quiet" and session.closed
     assert len(model.calls) == 2
+
+
+def test_vad_skip_breaks_sliding_window_and_eos_does_not_replay_failed_reviews():
+    model = Recorder([WAIT] * 7)
+    detector = Detector(["speech", "quiet", "quiet", "speech", "speech"])
+    session = WebStreamSession(model, FourthStreamOptions(enable_recovery=True, recovery_wait_turns=2),
+                               silence_detector=detector)
+    results = [session.step(np.full(SAMPLE_RATE, i / 10, dtype=np.float32)) for i in range(1, 6)]
+    assert [r.get("recovery", {}).get("start_turn") for r in results] == [None, 1, None, None, 4]
+    assert [r["silence_gate"]["decision"] for r in results] == ["speech", "tail", "skip", "speech", "speech"]
+    assert results[4]["recovery"]["phase"] == "initial"
+    assert len(model.calls) == 6
+    # Resume normal inference after the skipped silence, with only its preroll.
+    np.testing.assert_array_equal(model.calls[3][0], np.full(SAMPLE_RATE, .3, dtype=np.float32))
+    assert len(model.calls[3]) == 2
+    assert session.step(end_of_audio=True)["text"] == WAIT and len(model.calls) == 6
+
+
+def test_one_turn_window_decodes_fresh_once_and_slides_to_the_next_audio():
+    model = Recorder([WAIT, DIRECT + "继续。", WAIT])
+    session = WebStreamSession(model, FourthStreamOptions(enable_recovery=True, recovery_wait_turns=1))
+    chunk = np.zeros(SAMPLE_RATE, dtype=np.float32)
+    assert session.step(chunk)["recovery"]["phase"] == "initial"
+    assert session.step(chunk)["recovery"]["phase"] == "sliding"
+    assert len(session.history) == 1 and session.history[0].reply == DIRECT + "继续。"
+    assert session.step(end_of_audio=True)["text"] == WAIT
+    assert [len(audios) for audios in model.calls] == [1, 1, 1]
 
 
 def test_window_rotation_keeps_preroll_after_a_compacted_silence_interval():

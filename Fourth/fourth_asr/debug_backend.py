@@ -20,11 +20,13 @@ CANDIDATE_LABELS = {
 class DebugBackend:
     """Wrap one session.step() so retries and recovery refer to the same source turn."""
 
-    def __init__(self, backend, callback=None, *, length_observer=None, call_observer=None):
+    def __init__(self, backend, callback=None, *, length_observer=None, call_observer=None,
+                 first_call_kind="primary"):
         self.backend = backend
         self.callback = callback
         self.length_observer = length_observer
         self.call_observer = call_observer
+        self.first_call_kind = first_call_kind
         self.saw_length = False
         self.primary_attempts = 0
         self.forced_attempts = 0
@@ -51,7 +53,7 @@ class DebugBackend:
                 logger.exception("Failed to summarize ASR model call")
 
     def generate(self, messages, audios):
-        kind = "primary"
+        kind = self.first_call_kind
         if self.primary_attempts:
             kind = "retry" if self.saw_length else "wait_review"
         self.primary_attempts += 1

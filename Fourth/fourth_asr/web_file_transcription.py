@@ -7,7 +7,7 @@ import numpy as np
 import soundfile as sf
 
 from .runtime.media import MediaCursor, MediaStore
-from .service_session import FourthStreamSession
+from .service_session import WebStreamSession
 
 
 def annotate_file_result(row, cursor, source_start, source_end):
@@ -73,7 +73,7 @@ def iter_web_file_turns(path, backend, options, *, silence_detector=None, activi
         cursor = MediaCursor(store.claim(upload.media_id))
         if trace is not None:
             trace["stage"] = "start_session"
-        session = resources.enter_context(closing(FourthStreamSession(
+        session = resources.enter_context(closing(WebStreamSession(
             backend, options, silence_detector=silence_detector, activity=activity)))
 
         while True:

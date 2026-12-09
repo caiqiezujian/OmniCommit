@@ -10,9 +10,9 @@ ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-06324
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
 # 第 5 次连续自然 WAIT 当轮复核最近 5 轮，让模型自行决定 WAIT 或 DIRECT。
-# 复核也给 WAIT 时，等模型提交有效正文后重新计数。复核引擎临时出错时，从下一轮重新累计。
 RECOVERY_WAIT_TURNS=5
-# 方案 1 merged_audio：将这几轮拼成一段音频。复核有效时，下一轮从“整段音频 + 复核结果”接着推。
+# 方案 1 merged_audio：若复核仍给 WAIT，下一轮独立解码前移一轮的新窗口。
+# 复核出字后，下一轮从“本次合并音频 + 已提交正文”继续增量推理。
 # 方案 2 per_turn：复核输入逐秒排列，中间保留 WAIT。下一轮沿用原会议窗口和本轮最终回复。
 RECOVERY_MODE=merged_audio
 

@@ -35,9 +35,10 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
                         help="Auto-detect the trained action format from the merged checkpoint")
     parser.add_argument("--recovery", dest="enable_recovery", action=argparse.BooleanOptionalAction,
                         default=FourthStreamOptions.enable_recovery,
-                        help="After consecutive WAITs, prefill DIRECT on the next audio turn's only decode")
+                        help="After consecutive WAITs, decode a merged audio window without earlier history; "
+                             "slide one turn on each new input until text is accepted")
     parser.add_argument("--recovery-wait-turns", type=int, default=FourthStreamOptions.recovery_wait_turns,
-                        help="Minimum number of consecutive completed WAIT turns before forcing DIRECT")
+                        help="Consecutive model WAITs to trigger review and number of audio turns per window")
     # Accept older Web configurations that still specify speech-detector settings.
     parser.add_argument("--recovery-voiced-seconds", "--recovery-overlap-seconds", "--recovery-window-seconds",
                         type=float, dest="_legacy_recovery_seconds", help=argparse.SUPPRESS)
@@ -76,6 +77,7 @@ def parse_web_settings(argv=None, *, path_base=None, protocol_detector=detect_mo
         elif args.protocol == "auto":
             args.protocol = "speaker"
         args.enable_recovery = args.protocol in ("speaker", "explicit") and args.enable_recovery
+        args.recovery_mode = "merged_audio"
         options = runtime_options(args, FourthStreamOptions)
     except (OSError, ValueError, ImportError, RuntimeError) as exc:
         parser.error(str(exc))

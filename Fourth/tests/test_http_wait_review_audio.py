@@ -71,11 +71,18 @@ def test_backfills_original_turns_across_window_roll_and_records_later_direct_ga
     assert [entry["轮"] for entry in trigger["回补音频"]] == list(range(2, 7))
     review = rows[5]["连续WAIT复核"]
     assert (review["状态"], review["复核方式"]) == ("wait", recovery_mode)
-    assert review["已将复核音频合为一轮历史"] == (recovery_mode == "merged_audio")
+    assert not review["已将复核音频合为一轮历史"]
+    if recovery_mode == "merged_audio":
+        recovered = rows[6]["连续WAIT复核"]
+        assert (review["复核阶段"], review["首次候选"]) == ("首次达到阈值", WAIT)
+        assert recovered["复核阶段"] == "滑窗前移" and "首次候选" not in recovered
+        assert (recovered["状态"], recovered["复核音频轮次"]) == ("accepted", [3, 7])
+        assert recovered["已将复核音频合为一轮历史"]
     assert rows[5]["新增音频_s"] == [5, 6]
     if mode == "detailed":
         trace = list(map(json.loads, (journal.parent / "trace.jsonl").read_text(encoding="utf-8").splitlines()))
-        call, = [r for r in trace if r["event"] == "model_call" and r["kind"] == "wait_review"]
+        call, = [r for r in trace if r["event"] == "model_call" and r["kind"] == "wait_review"
+                 and r["turn"] == 6]
         assert call["audio_samples"] == ([5 * SAMPLE_RATE] if recovery_mode == "merged_audio" else [SAMPLE_RATE] * 5)
         detail, = [r["turn_result"]["recovery"] for r in trace if r["event"] == "turn_finished" and r["turn"] == 6]
         assert detail["input_mode"] == recovery_mode and detail["merged_history"] == review["已将复核音频合为一轮历史"]

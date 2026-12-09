@@ -39,6 +39,30 @@ def start(ws, kind, **kwargs):
     assert ws.receive_json()["protocol"] == "fourth"
 
 
+def test_web_and_http_send_the_original_speaker_prompt():
+    from fastapi.testclient import TestClient
+    from fourth_asr.http_service import create_app as create_http_app
+
+    expected = {"role": "system", "content": (
+        "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
+        "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers."
+    )}
+    options = FourthStreamOptions(protocol="speaker", number_format="normalized")
+    pcm = bytes(32000)
+    web = Recorder([WAIT])
+    with TestClient(create_app(lambda: web, options)) as client, client.websocket_connect("/stream") as ws:
+        start(ws, "microphone")
+        ws.send_bytes(pcm)
+        assert ws.receive_json()["action"] == "WAIT"
+        assert web.messages[0] == expected
+
+    http = Recorder([WAIT])
+    with TestClient(create_http_app(lambda: http, options)) as client:
+        response = client.post("/v1/meetings/test/chunks", content=pcm, headers={"Content-Type": "audio/pcm"})
+        assert response.status_code == 200
+        assert http.messages[0] == expected
+
+
 @pytest.mark.parametrize("kind", ["microphone", "system"])
 def test_web_incremental_text_and_eos(kind):
     backend = Recorder(["中文。Let's", " meet.", WAIT, WAIT])

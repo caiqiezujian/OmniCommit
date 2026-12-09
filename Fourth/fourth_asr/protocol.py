@@ -28,6 +28,9 @@ class FourthProtocol:
         return (WAIT, self.prefix) if self.prefix else (WAIT,)
 
     def system_prompt(self, number_format="verbatim"):
+        return self.meeting_system_prompt(number_format)
+
+    def meeting_system_prompt(self, number_format="verbatim"):
         numbers = {"verbatim": "Preserve spoken numbers.", "normalized": "Use digits for numbers."}
         if number_format not in numbers:
             raise ValueError("number_format must be verbatim or normalized")

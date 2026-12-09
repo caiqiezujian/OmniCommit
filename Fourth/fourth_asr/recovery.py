@@ -1,8 +1,22 @@
-"""Select retained consecutive WAIT turns for a single forced DIRECT decode."""
+"""Prepare audio windows and validate text for consecutive WAIT recovery."""
 import unicodedata
 
+import numpy as np
+
 from .protocol import SPK_CHANGE, WAIT
+from .runtime.audio_identity import snapshot_audio
 from .runtime.streaming import SAMPLE_RATE
+
+
+def merge_wait_audio(prior, pcm, source_samples):
+    """Join real samples in turn order; padding in a short chunk is not elapsed time."""
+    if not prior:
+        return pcm
+    parts = [turn.audio[:round((turn.end - turn.start) * SAMPLE_RATE)] for turn in prior]
+    merged = np.concatenate([*parts, pcm[:source_samples]])
+    if len(merged) < len(pcm):
+        merged = np.pad(merged, (0, len(pcm) - len(merged)))
+    return snapshot_audio(merged)
 
 
 def _lexemes(text):

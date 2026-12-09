@@ -80,3 +80,10 @@ test('one inline recovery row shows its source turns and result', () => {
   assert.match(details.textContent, /单路恢复 · 第 4–9 轮 · 已提交/);
   assert.match(details.textContent, /Nine\./);
 });
+
+test('sliding review shows the window actually heard and its WAIT outcome', () => {
+  const row = {type: 'result', event: 'audio', turn: 6, action: 'WAIT', display_text: '',
+    recovery: {mode: 'wait_review', phase: 'sliding', start_turn: 2, end_turn: 6, status: 'wait'}};
+  const [details] = context.logEntry(row, null, 'live').children;
+  assert.match(details.textContent, /滑窗前移 · 第 2–6 轮 · 继续等待/);
+});
