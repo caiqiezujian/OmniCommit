@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if (( $# < 3 )); then
-  echo "Usage: bash train_sft.sh MCORE_MODEL TRAIN_JSONL OUTPUT_DIR [--gpu-ids 0,1,2,3,4,5,6,7] [--packed-no-flash | --packed-sdpa | --compat-old-driver] [--tokens-file FILE] [--vocab-update full] [native Megatron options...]" >&2
+  echo "Usage: bash train_sft.sh MCORE_MODEL TRAIN_JSONL_OR_FOURTH_CACHE OUTPUT_DIR [--gpu-ids 0,1,2,3,4,5,6,7] [--packed-no-flash | --packed-sdpa | --compat-old-driver] [--tokens-file FILE] [--vocab-update full] [native Megatron options...]" >&2
   exit 2
 fi
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +17,21 @@ shift 3
 GPU_LIST="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 ATTENTION_MODE=""
 TOKENS_PATH="${DATASET_PATH}.tokens.txt"
+CHECK_INPUT="$DATASET_PATH"
+DATA_ARGS=(--dataset "$DATASET_PATH")
+SPLIT_RATIO=0.01
+if [[ -d "$DATASET_PATH" ]]; then
+  for name in fourth_cache.json state.json dataset_info.json tokens.txt check.jsonl; do
+    if [[ ! -f "$DATASET_PATH/$name" ]]; then
+      echo "Incomplete Fourth length cache: missing $DATASET_PATH/$name" >&2
+      exit 2
+    fi
+  done
+  DATA_ARGS=(--cached_dataset "$DATASET_PATH")
+  TOKENS_PATH="$DATASET_PATH/tokens.txt"
+  CHECK_INPUT="$DATASET_PATH/check.jsonl"
+  SPLIT_RATIO=0
+fi
 EXTRA_ARGS=()
 while (( $# )); do
   case "$1" in
@@ -50,9 +65,16 @@ case "$GPU_COUNT" in
   4) MICRO_BATCH=4 ;;
   *) echo "This recipe supports 8 or 4 local GPUs (global batch 16, EP=2). Got $GPU_COUNT." >&2; exit 2 ;;
 esac
-if [[ ! -d "$MODEL_PATH" || ! -f "$DATASET_PATH" || ! -f "$TOKENS_PATH" ]]; then
+if [[ ! -d "$MODEL_PATH" || ! -f "$CHECK_INPUT" || ! -f "$TOKENS_PATH" ]]; then
   echo "Missing model directory, training JSONL or token inventory. Paths must exist inside this container." >&2
   exit 2
+fi
+if [[ -d "$DATASET_PATH" ]]; then
+  if ! cmp -s "$TOKENS_PATH" "$DATASET_PATH/tokens.txt"; then
+    echo "Use the same ordered token inventory used to prepare the cache." >&2
+    exit 2
+  fi
+  echo "[train] Loading precomputed packing lengths from $DATASET_PATH"
 fi
 export CUDA_VISIBLE_DEVICES="$GPU_LIST"
 export ENABLE_AUDIO_OUTPUT=0
@@ -98,14 +120,14 @@ elif [[ "$ATTENTION_MODE" == "--packed-no-flash" || "$ATTENTION_MODE" == "--comp
 fi
 
 echo "[train] template=$template | checker=$checker | plugin=$plugin"
-python3 "$checker" "$DATASET_PATH" --rows 2 --tokens-file "$TOKENS_PATH" --framework
+python3 "$checker" "$CHECK_INPUT" --rows 2 --tokens-file "$TOKENS_PATH" --framework
 echo "[train] vocab-update=full (word_embeddings and output_layer)"
 echo "[train] MCore model=$MODEL_PATH | GPUs=$GPU_LIST | output=$OUTPUT_PATH"
 OMNICOMMIT_PACKED_NO_FLASH="$PACKED_NO_FLASH" python3 -m torch.distributed.run \
   --nproc_per_node "$GPU_COUNT" --nnodes 1 --master_port "${MASTER_PORT:-29571}" \
   --module swift.cli._megatron.sft \
   --load "$MODEL_PATH" \
-  --dataset "$DATASET_PATH" \
+  "${DATA_ARGS[@]}" \
   --external_plugins "$plugin" \
   --template "$template" \
   --train_type lora \
@@ -117,7 +139,7 @@ OMNICOMMIT_PACKED_NO_FLASH="$PACKED_NO_FLASH" python3 -m torch.distributed.run \
   --sequence_parallel true "${PACKING_ARGS[@]}" \
   --freeze_llm false --freeze_vit true --freeze_aligner true \
   --load_from_cache_file false \
-  --split_dataset_ratio 0.01 \
+  --split_dataset_ratio "$SPLIT_RATIO" \
   --expert_model_parallel_size 2 \
   --moe_permute_fusion true --moe_grouped_gemm true \
   --moe_shared_expert_overlap true --moe_aux_loss_coeff 1e-3 \
