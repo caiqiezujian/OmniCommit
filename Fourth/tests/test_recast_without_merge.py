@@ -45,7 +45,7 @@ def test_original_end_times_and_actions_through_training_reader(tmp_path):
     assert (out / "rejected.jsonl").read_bytes() == b""
     assert row["recast"]["merged_units"] == 0
     assert [m["content"] for m in row["messages"] if m["role"] == "assistant"] == [
-        DIRECT + "3.", DIRECT + "14收到了。" + SPK_CHANGE + " Yes.", WAIT,
+        DIRECT + "3.", DIRECT + "14" + SPK_CHANGE + "收到了。" + SPK_CHANGE + " Yes.", WAIT,
         DIRECT + " See you." + SPK_CHANGE + "再见。", WAIT,
     ]
     assert row["messages"][-2]["content"] == EOS
@@ -56,3 +56,44 @@ def test_original_end_times_and_actions_through_training_reader(tmp_path):
     checked = subprocess.run([sys.executable, str(FOURTH / "SFT-Scripts/check_sft.py"), str(train), "--decode"],
                              capture_output=True, check=True)
     assert json.loads(checked.stdout)["checked_rows"] == 1
+
+
+def test_tagged_language_and_speaker_boundaries_after_wait(tmp_path):
+    audio = tmp_path / "tagged.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(3 * 16000 * 2))
+
+    segments = [
+        (0, 500, "<zh><spk1>会议"),
+        (500, 900, "<zh><spk1>用 Zoom。"),   # Explicitly still zh.
+        (1800, 2100, "<en>Yes."),             # First en text is due after WAIT.
+        (2100, 2300, "<en><spk1> OK."),
+        (2300, 2500, "<zh>收到。"),
+        (2500, 2700, "<spk2>好。"),           # Only the speaker changes.
+        (2700, 3000, "<en><spk1>Bye."),      # Both change together.
+    ]
+    record = {
+        "audios": [audio.name],
+        "messages": [{"role": "assistant", "content": "".join(s[2] for s in segments)}],
+        "output": {"segments": [{"source_text": text} for _, _, text in segments]},
+        "timestamps": [{"start_ms": a, "end_ms": b} for a, b, _ in segments],
+    }
+    source = tmp_path / "timestamped.jsonl"
+    source.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    for entry, extra, third_reply in [
+        ("recast_1s", ["--continuation-gap-ms", "300"],
+         DIRECT + SPK_CHANGE + "Yes. OK." + SPK_CHANGE + "收到。" + SPK_CHANGE + "好。" + SPK_CHANGE + "Bye."),
+        ("build_sft", ["--release-on", "merged-unit"],
+         DIRECT + "Yes. OK.收到。" + SPK_CHANGE + "好。" + SPK_CHANGE + "Bye."),
+    ]:
+        out = tmp_path / entry
+        subprocess.run([sys.executable, str(FOURTH / f"Data-Scripts/{entry}.py"), str(source),
+                        "--output-dir", str(out), *extra], check=True)
+        assert not (out / "rejected.jsonl").read_bytes()
+        row = json.loads((out / "train.1000ms.jsonl").read_bytes())
+        replies = [m["content"] for m in row["messages"] if m["role"] == "assistant"]
+        assert replies == [DIRECT + "会议用 Zoom。", WAIT, third_reply, WAIT]
+        changes = [e["turn"] for e in row["recast"]["events"] if e["kind"] == "speaker_change"]
+        assert changes == [3]

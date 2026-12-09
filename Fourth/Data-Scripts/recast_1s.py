@@ -1,10 +1,163 @@
 #!/usr/bin/env python3
-"""Build 1-second Fourth SFT turns using the original timestamped segment boundaries."""
-from build_sft import main as build_sft
+"""Build Fourth 1 s SFT. A change of annotated language or speaker marks new speech."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+import soundfile as sf
+
+from build_sft import checked_changes, json_line, normalize_source_record
+from fourth_asr.annotation_tail import project_open_tail
+from fourth_asr.continuation_punctuation import revise_continuation_periods
+from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT, FourthProtocol
+from fourth_asr.recast import build_sft_row, end_frame
+from fourth_asr.semantic_preparation import prepare_units
+from fourth_asr.timestamped_source import reference_spans, synthesis_boundaries
+
+
+class RecastProtocol(FourthProtocol):
+    def render_reply(self, spans, state=None):
+        if not spans:
+            return WAIT, state
+        parts = []
+        for lang, speaker, text in spans:
+            if text.strip():
+                current = (lang, speaker)
+                if state is not None and current != state:
+                    parts.append(SPK_CHANGE)
+                state = current
+            parts.append(text)
+        return self.format_text("".join(parts)), state
+
+
+POLICY = RecastProtocol("speaker", DIRECT, speaker_changes=True)
+
+
+def recast_record(record, root, args):
+    record = normalize_source_record(record)
+    paths = record.get("audios")
+    if not isinstance(paths, list) or len(paths) != 1 or not isinstance(paths[0], str) or not paths[0].strip():
+        raise ValueError("expected exactly one source WAV in audios")
+    path = (root / paths[0]).resolve(strict=True)
+    try:
+        info = sf.info(str(path))
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot read audio metadata for {path}: {exc}") from exc
+    frames, rate = info.frames, info.samplerate
+    if frames <= 0 or rate <= 0:
+        raise ValueError("empty or invalid audio")
+    duration = frames * 1000 / rate
+    units, stats = prepare_units(record, duration, chunk_ms=1000, short_ms=0, release_on="source-segment")
+    reference = reference_spans(record)
+    expected = POLICY.parse_reply(POLICY.render_reply(reference)[0])
+    last = max(u.end_ms for u in units)
+    short_tail = frames - end_frame(last, frames, rate) < rate
+    open_end = args.tail_policy == "annotated-prefix" or (args.tail_policy == "short-open" and short_tail)
+    stripped = False
+    if open_end:
+        if short_tail:
+            units, expected, stripped = project_open_tail(units, reference[-1][2], expected)
+        frames = end_frame(max(u.end_ms for u in units), frames, rate)
+    if args.continuation_gap_ms is not None:
+        barriers = synthesis_boundaries(record, units, stats)
+        revised, edits = revise_continuation_periods(units, args.continuation_gap_ms, protected=barriers)
+        stats.update(edits)
+        if revised is not units:
+            before = [s for u in units for s in u.spans]
+            if POLICY.parse_reply(POLICY.render_reply(before)[0]) != expected:
+                raise ValueError("source text disagrees before punctuation edits")
+            units = revised
+            expected = POLICY.parse_reply(POLICY.render_reply([s for u in units for s in u.spans])[0])
+    row = build_sft_row(units, path, frames, rate, 1000, args.number_format,
+                        protocol=POLICY, release_completed=True, open_end=open_end)
+    n = len(row["audios"])
+    replies = row["messages"][2:2 + 2*n:2]
+    changes = checked_changes(expected, replies, POLICY)
+    waits = sum(m["content"] == WAIT for m in replies)
+    events = [{"turn": t, "kind": "speaker_change"} for t in changes]
+    events.append({"turn": n, "kind": "annotation_end" if open_end else "audio_end"})
+    meta = row["recast"] = dict(source_audio=str(path), chunk_ms=1000, merged_units=0, events=events)
+    if args.tail_policy != "keep":
+        meta.update(source_frames=info.frames, supervised_frames=frames, terminal_period_removed=stripped)
+    if args.continuation_gap_ms is not None:
+        meta.update(internal_periods_removed=edits["internal_periods_removed"],
+                    internal_periods_to_comma=edits["internal_periods_to_comma"])
+    stats.update(audio_turns=n, wait_audio_turns=waits, direct_audio_turns=n-waits,
+                 speaker_change_turns=len(changes), speaker_change_markers=expected.count(SPK_CHANGE),
+                 open_ended_rows=int(open_end), terminal_periods_removed=int(stripped),
+                 switch_deferred_turns=0, punctuation_deferred_turns=0)
+    covered = 0
+    gaps = []
+    for stamp in sorted(record["timestamps"], key=lambda t: t["start_ms"]):
+        gaps.append((covered, stamp["start_ms"]))
+        covered = max(covered, stamp["end_ms"])
+    gaps.append((covered, duration))
+    return row, stats, max(gaps, key=lambda g: g[1] - g[0])
 
 
 def main(argv=None):
-    return build_sft(argv, source_segments_only=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--audio-root", type=Path)
+    parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
+    parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"), default="keep")
+    parser.add_argument("--continuation-gap-ms", type=int)
+    parser.add_argument("--protocol", choices=("speaker", "explicit"), default="speaker",
+                        help="explicit is a legacy alias for speaker")
+    args = parser.parse_args(argv)
+    if args.continuation_gap_ms is not None and args.continuation_gap_ms < 0:
+        parser.error("--continuation-gap-ms must be nonnegative")
+    if not args.input.is_file():
+        parser.error(f"missing input: {args.input}")
+    out = args.output_dir
+    out.mkdir(parents=True, exist_ok=True)
+    train, rejected, summary = (out / s for s in ("train.1000ms.jsonl", "rejected.jsonl", "summary.json"))
+    tokens = [out / "token.txt", out / "train.1000ms.jsonl.tokens.txt"]
+    for target in (train, rejected, summary, *tokens):
+        if target.exists():
+            parser.error(f"output exists: {target}; choose a fresh --output-dir")
+    stats = Counter()
+    kept = bad = 0
+    longest = None
+    root = args.audio_root or args.input.parent
+    with args.input.open("rb") as src, train.open("xb") as dst, rejected.open("x", encoding="utf-8") as errors:
+        for line, raw in enumerate(src, 1):
+            try:
+                record = json.loads(raw)
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+                row, counts, (start, end) = recast_record(record, root, args)
+                payload = json_line(row).encode("utf-8")
+            except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError) as exc:
+                errors.write(json.dumps({"line": line, "error": str(exc)}) + "\n")
+                errors.flush()
+                bad += 1
+            else:
+                dst.write(payload)
+                kept += 1
+                stats.update(counts)
+                if end > start and (longest is None or end-start > longest["duration_ms"]):
+                    longest = dict(line=line, start_ms=start, end_ms=end, duration_ms=end-start)
+            if line == 1 or line % 1000 == 0:
+                dst.flush()
+                print(f"Rows {line} | kept {kept} | rejected {bad}", file=sys.stderr, flush=True)
+    for target in tokens:
+        with target.open("x", encoding="utf-8", newline="\n") as f:
+            f.write("".join(t + "\n" for t in POLICY.tokens))
+    report = dict(input=str(args.input.resolve()), number_format=args.number_format, release_on="source-segment",
+                  kept=kept, rejected=bad, chunk_ms=[1000], by_chunk_ms={"1000": stats},
+                  longest_unannotated_gap=longest, protocol="speaker", tail_policy=args.tail_policy,
+                  speaker_change_rule="language_or_speaker")
+    if args.continuation_gap_ms is not None:
+        report["continuation_gap_ms"] = args.continuation_gap_ms
+    with summary.open("x", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print(f"Finished | kept {kept} | rejected {bad} | {summary}", file=sys.stderr)
+    return 0 if kept else 1
 
 
 if __name__ == "__main__":
