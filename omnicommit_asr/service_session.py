@@ -209,8 +209,10 @@ class MeetingStreamSession(ASRStreamSession):
 class WebStreamSession(MeetingStreamSession):
     """Review consecutive model WAITs using an independent, moving audio window."""
 
-    def __init__(self, backend, options=None, **kwargs):
+    def __init__(self, backend, options=None, *, audio_prompt_reminder=False, **kwargs):
         super().__init__(backend, options, **kwargs)
+        if audio_prompt_reminder:
+            self.audio_user_content = "<audio>\nTranscribe in the original language. Do not translate."
         self._wait_audio = (deque(maxlen=self.options.recovery_wait_turns - 1)
                             if self.recovery is not None else None)
         self.recovery = None

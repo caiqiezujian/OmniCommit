@@ -15,6 +15,8 @@ def parse_web_settings(argv=None, *, protocol_detector=detect_model_protocol):
     parser = argparse.ArgumentParser(description="Start the OmniCommit streaming ASR Web service.")
     add_runtime_arguments(parser)
     add_web_arguments(parser)
+    parser.add_argument("--audio-prompt-reminder", action="store_true",
+                        help="Append an original-language transcription reminder after each Web audio input")
     parser.add_argument("--silero-vad-model", type=Path, metavar="ONNX",
                         help="Gate sustained silence before decoding using a local streaming Silero ONNX on CPU")
     parser.add_argument("--silero-quiet-threshold", type=float, default=.10,

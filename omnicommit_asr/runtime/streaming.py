@@ -105,6 +105,7 @@ class AudioTurn:
 class StreamSession:
     retryable_errors = ()
     requires_eos_after_short_tail = True
+    audio_user_content = "<audio>"
 
     def __init__(self, backend, options=None):
         self.backend = backend
@@ -151,12 +152,12 @@ class StreamSession:
         messages = [{"role": "system", "content": self._context_system_prompt()}]
         audios = []
         for i, turn in enumerate(history):
-            messages.append({"role": "user", "content": "<audio>"})
+            messages.append({"role": "user", "content": self.audio_user_content})
             omit = turn.omit_wait_in_prompt or (omit_wait_from is not None and i >= omit_wait_from)
             if not omit or turn.reply != WAIT:
                 messages.append({"role": "assistant", "content": turn.reply})
             audios.append(turn.audio)
-        messages.append({"role": "user", "content": EOS if end_of_audio else "<audio>"})
+        messages.append({"role": "user", "content": EOS if end_of_audio else self.audio_user_content})
         if current_audio is not None:
             audios.append(current_audio)
         return messages, audios

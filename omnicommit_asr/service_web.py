@@ -22,7 +22,8 @@ from .web_file_transcription import decode_file_turn
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
-               max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10):
+               max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10,
+               audio_prompt_reminder=False):
     if auto_reference_factory is not None:
         raise ValueError("OmniCommit reports speaker changes without identity references")
     from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -39,6 +40,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     vad_model = None
     recovery = options.protocol in ("explicit", "speaker") and options.enable_recovery
     protocol_settings = {"action_protocol": options.protocol, "gap_recovery": recovery,
+                         "audio_prompt_reminder": audio_prompt_reminder,
                          "gap_asr": "omni" if recovery else "disabled",
                          "recovery_wait_turns": options.recovery_wait_turns,
                          "silence_gate": "silero" if silero_vad_model is not None else "off"}
@@ -182,7 +184,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                                      end_seconds=init.get("file_end_seconds"))
                 source_heard = cursor.start_seconds
             session = WebStreamSession(backend, selected,
-                                          silence_detector=vad_model.new_stream() if vad_model else None)
+                                       audio_prompt_reminder=audio_prompt_reminder,
+                                       silence_detector=vad_model.new_stream() if vad_model else None)
             active.add(session)
             admitted = True
             await websocket.send_json({"type": "ready", "protocol": "fourth",

@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from omnicommit_asr.runtime.streaming import GenerationTruncated, ReplayBackend
-from omnicommit_asr.protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
+from omnicommit_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT, get_protocol
 from omnicommit_asr.service_backend import read_export_protocol
 from omnicommit_asr.service_session import ASRStreamOptions, WebStreamSession
 from omnicommit_asr.service_web import create_app
@@ -35,7 +35,8 @@ def test_cli_selects_checkpoint_protocol_before_model_load(tmp_path, monkeypatch
         main(["--model", str(tmp_path), "--protocol", other])
 
 
-def test_websocket_reviews_fresh_sliding_windows_then_reuses_the_accepted_pair():
+@pytest.mark.parametrize("audio_prompt_reminder", [False, True])
+def test_websocket_reviews_fresh_sliding_windows_then_reuses_the_accepted_pair(audio_prompt_reminder):
     from fastapi.testclient import TestClient
 
     class Recorder(ReplayBackend):
@@ -45,7 +46,8 @@ def test_websocket_reviews_fresh_sliding_windows_then_reuses_the_accepted_pair()
 
     requests = []
     backend = Recorder([WAIT] * 7 + [DIRECT + "Guten Morgen.", DIRECT + " Weiter.", WAIT])
-    app = create_app(lambda: backend, ASRStreamOptions(protocol="explicit", enable_recovery=True))
+    options = ASRStreamOptions(protocol="explicit", enable_recovery=True)
+    app = create_app(lambda: backend, options, audio_prompt_reminder=audio_prompt_reminder)
     with TestClient(app) as client:
         health = client.get("/health").json()
         assert health["action_protocol"] == "explicit" and health["gap_recovery"]
@@ -71,6 +73,13 @@ def test_websocket_reviews_fresh_sliding_windows_then_reuses_the_accepted_pair()
             ws.send_json({"type": "end"})
             final = ws.receive_json()
             assert final["text"] == WAIT and final["display_text"] == "" and "recovery" not in final
+            audio_content = "<audio>"
+            if audio_prompt_reminder:
+                audio_content += "\nTranscribe in the original language. Do not translate."
+            assert len(requests) == 10
+            for messages, audios in requests[:-1]:
+                assert [m["content"] for m in messages if m["role"] == "user"] == [audio_content] * len(audios)
+            assert [m["content"] for m in requests[-1][0] if m["role"] == "user"] == [audio_content] * 2 + [EOS]
 
 
 def test_websocket_speaker_crossings_across_wait_and_within_one_reply():

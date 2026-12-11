@@ -13,6 +13,8 @@ SILERO_VAD_MODEL=''
 SILERO_QUIET_THRESHOLD=0.10
 
 WEB_ARGS=(
+  # 取消下一行注释，每次在音频后提醒模型按原语言转录。注释或删除该行即可关闭。
+  # --audio-prompt-reminder
   --backend vllm
   --protocol speaker
   --chunk-ms 1000

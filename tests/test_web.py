@@ -58,11 +58,13 @@ def test_web_and_http_send_the_fixed_speaker_prompt(number_format):
         assert ws.receive_json()["action"] == "WAIT"
         assert web.messages[0] == expected
 
-    http = Recorder([WAIT])
+    http = Recorder([WAIT, WAIT])
     with TestClient(create_http_app(lambda: http, options)) as client:
-        response = client.post("/v1/meetings/test/chunks", content=pcm, headers={"Content-Type": "audio/pcm"})
-        assert response.status_code == 200
-        assert http.messages[0] == expected
+        for turn in (1, 2):
+            response = client.post("/v1/meetings/test/chunks", content=pcm, headers={"Content-Type": "audio/pcm"})
+            assert response.status_code == 200
+            assert http.messages[0] == expected
+            assert [m["content"] for m in http.messages if m["role"] == "user"] == ["<audio>"] * turn
 
 
 @pytest.mark.parametrize("kind", ["microphone", "system"])
