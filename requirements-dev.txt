@@ -1,5 +1,0 @@
--r requirements-data.txt
--r requirements-eval.txt
--r requirements-web.txt
-pytest>=7,<9
-httpx>=0.27,<1

@@ -1,0 +1,90 @@
+# 在 Flex_web 容器的仓库根目录运行 bash start_http.sh，启动器会读取本文件并在后台运行。
+# 修改配置后需要重启 HTTP 服务。相对路径从 仓库根目录开始计算。
+# 只有不指定模型目录时才读取本配置，bash start_http.sh --foreground 可用同一配置前台启动。
+
+# 允许服务使用的 CUDA 设备编号。例如填 1 就使用容器里编号为 1 的卡。
+CUDA_VISIBLE_DEVICES=6
+# 已合并的 Fourth 模型目录，须包含权重、分词器和协议清单 omnicommit_tokens.json。
+ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
+
+# 连续 WAIT 恢复开关。true 开启，false 关闭。
+RECOVERY_ENABLED=true
+# 按实际音频时长累计。例：3 秒 WAIT 再来 2 秒 WAIT，当包复核这 5 秒。
+# 若仍是 WAIT，下一包移除最早一包，再移除超出 8 秒上限的旧整包。
+RECOVERY_WAIT_SECONDS=5
+
+# 检出换人时，本包返回前面所有说话段，最后一段最多留到下一包。
+# 下一包即使给 WAIT 也释放旧段。false 表示立即返回该包的完整正文。
+HTTP_SPEAKER_DELAY_ENABLED=true
+
+# 跨轮重复看“有几轮说了同一句”。每个有正文的轮次最多计一次，跳过 WAIT，忽略换人标记。
+# 例如「我知道」→ WAIT →「我知道，我知道」→ WAIT →「我知道」：最后一轮是第 3 次。
+# 正文换成另一句话就重新计数。达到阈值时先扣住候选，用上次出字后的连续 WAIT 音频和本轮音频，
+# 以 DIRECT 开头重推一次。如果本轮此前已因触顶缩短历史并重推过，就直接拦住重复正文。
+# 重推仍是原句就记为 WAIT，得到新正文则提交新正文。阈值至少为 2。
+REPETITION_TURNS=3
+
+# 普通解码每次最多生成的 token 数。一个 HTTP 音频包对应一轮；达到 WAIT 阈值时会额外合听。
+MAX_NEW_TOKENS=64
+# 跨轮正文重复时预填 DIRECT 重推的 token 上限。连续 WAIT 的自由复核使用 MAX_NEW_TOKENS。
+# vLLM 实际使用本值与 MAX_NEW_TOKENS 中较小的一个。
+FORCED_MAX_NEW_TOKENS=64
+# 单轮重复看“一次解码里连说了几遍”。例如同一轮生成「对的吧，」连续 10 遍，
+# vLLM 可以在生成过程中提前停止，本轮写入 WAIT。遇到换人标记，从标记后检查。
+# 设为 0 关闭单轮检查，开启时至少为 2。跨轮规则由上面的 REPETITION_TURNS 单独控制。
+HTTP_REPEAT_EARLY_STOP_COUNT=10
+
+# readable 写每个会议的 events.jsonl；detailed 另写模型输入与回复的 trace.jsonl。
+# “返回”的 src 是调用方实际收到的正文。
+HTTP_EVENT_LOG_MODE=readable
+# 开启复核并配置 --debug-dir 时，第一次达到上述复核阈值会自动把触发的几轮补存到
+# 会议号目录的 audio/，文件名含场次标识和轮号；此后每轮保存至本场结束。
+# 下面的开关控制原有第 11 轮 WAIT 留档策略。
+HTTP_SAVE_WAIT_AUDIO=false
+
+# 启动器传给 HTTP 服务的参数。引用上面变量的参数，只需在上面改值。
+HTTP_ARGS=(
+  # 监听所有本机 IPv4 网卡。客户端用服务器实际 IP 和下面的端口连接。
+  --host 0.0.0.0
+  # HTTP 监听端口。客户端连接地址形如 http://服务器IP:18892。
+  --port 18892
+  # 推理后端。vllm 使用异步引擎调度多个会议的解码请求。
+  --backend vllm
+  # 模型的输出协议，需与所载模型匹配。speaker 支持 DIRECT、WAIT 和换人标记。
+  # 普通解码和 WAIT 复核共用上面的 HTTP 换人回包配置。auto 可从模型清单选择协议。
+  --protocol speaker
+  # 单场会议送给模型的音频历史窗口，单位秒。长会议会滚动窗口，会议可以继续。
+  --window-seconds 60
+  # 超过窗口时按整包移出旧音频，目标移出时长为下面的秒数。
+  --discard-seconds 50
+  # 单次推理的总 token 预算，需容纳系统提示、历史音频展开后的 token、历史文本和预留输出。
+  --max-context-tokens 4352
+  # 将上方的普通输出上限、强制输出上限和单轮重复阈值交给服务。
+  --max-new-tokens "$MAX_NEW_TOKENS"
+  --forced-max-new-tokens "$FORCED_MAX_NEW_TOKENS"
+  --repeat-early-stop-count "$HTTP_REPEAT_EARLY_STOP_COUNT"
+  # 允许 vLLM 复用相同输入前缀的 KV 缓存。窗口裁剪后按实际前缀匹配。关闭用 --no-prefix-caching。
+  --prefix-caching
+  # 连续 WAIT 复核按秒触发，跨包重复按有正文的包计数。
+  --recovery-wait-seconds "$RECOVERY_WAIT_SECONDS"
+  --repetition-turns "$REPETITION_TURNS"
+  # 同时保留多少个会议的状态和历史。两次发包之间的会议也占名额。
+  --max-meetings 16
+  # 同时允许多少个会议请求处于上传或处理阶段。全局满额时，新请求会收到 429。
+  # 同一会议须顺序发包，上一包仍在处理时再次发包会收到 409 in_flight。
+  --max-in-flight 8
+  # vLLM 同时调度的解码序列数。最多 4 路，有空位即可调度下一路。
+  --batch-size 4
+  # 一次处理一个完整音频包，最长 8 秒，超过设定值返回 413。
+  --max-packet-seconds 8
+  # 全服务共用的请求日志，记录会议号、请求号、状态码和耗时等，按大小轮转。
+  --request-log logs/http-requests.jsonl
+  # 按会议和会话分别保存调试记录的根目录。逐轮结果见对应目录下的 events.jsonl。
+  --debug-dir logs/http-debug
+)
+# 将复核开关转换为 HTTP 启动参数。
+case "$RECOVERY_ENABLED" in
+  true) HTTP_ARGS+=(--recovery) ;;
+  false) HTTP_ARGS+=(--no-recovery) ;;
+  *) echo 'RECOVERY_ENABLED must be true or false' >&2; return 2 ;;
+esac

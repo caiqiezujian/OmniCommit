@@ -17,6 +17,7 @@ outputs/
 checkpoints/
 models/
 logs/
+formal_logs/
 tmp/
 *.jsonl
 *.wav

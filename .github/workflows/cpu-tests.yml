@@ -1,4 +1,4 @@
-name: CPU data and protocol tests
+name: ASR service tests
 on: [push, pull_request]
 jobs:
   test:
@@ -8,28 +8,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements-dev.txt -r Third/requirements-web.txt
-      - name: OmniCommit tests
-        run: python -m pytest -q
-      - name: Second streaming ASR tests
-        run: python -m pytest -q Second/tests
-      - name: Third standalone deployment
-        run: |
-          cp -a Third "$RUNNER_TEMP/Third"
-          cd "$RUNNER_TEMP/Third"
-          python -m pytest -q tests
-      - name: Fourth standalone training, export and serving
-        run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install safetensors peft==0.15.2 transformers==4.52.4 -r Fourth/requirements-web.txt
-          cp -a Fourth "$RUNNER_TEMP/Fourth"
-          cd "$RUNNER_TEMP/Fourth"
-          python -m pytest -q tests
-      - name: Meeting page and transcript export
-        run: node tests/test_web_ui_contract.mjs
-      - name: Check training, export and server launchers
-        run: |
-          find SFT-Scripts Second/SFT-Scripts Third/SFT-Scripts Fourth -name '*.sh' -print0 | xargs -0 -n 1 bash -n
-          bash -n start_server.sh
-          bash -n Second/start_server.sh
-          bash -n Third/start_server.sh
+      - run: python -m pip install -r requirements-web.txt pytest httpx
+      - run: python -m pytest -q tests
+      - run: node --test tests/*.mjs
+      - run: for script in *.sh; do bash -n "$script" || exit; done
