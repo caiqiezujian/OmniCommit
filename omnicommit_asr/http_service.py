@@ -31,10 +31,10 @@ from .http_debug import (DebugArchive, TurnJournal, REJECTIONS, response_fields,
 from .http_logging import request_event
 from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
 from .http_vllm import capture_decode_timings
-from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key
+from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key, wait_review_rejection
 from .http_speaker_delivery import SpeakerOutbox
 from .protocol import DIRECT, SPK_CHANGE, WAIT
-from .recovery import merge_wait_audio, novel_continuation
+from .recovery import merge_wait_audio
 from .runtime.streaming import ContextBudgetError, GenerationTruncated, SAMPLE_RATE
 from .service_session import MeetingStreamSession
 
@@ -231,7 +231,7 @@ class HTTPStreamSession(MeetingStreamSession):
                 return retry, primary
             else:
                 candidate = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
-                _, reason = novel_continuation(candidate, self.committed_tail, has_overlap=False)
+                reason = wait_review_rejection(candidate, self.committed_tail)
                 if reason:
                     info.update(status="rejected", reason=reason)
                 else:

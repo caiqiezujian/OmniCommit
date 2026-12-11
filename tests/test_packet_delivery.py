@@ -42,6 +42,33 @@ def receive(client, seconds):
     return response.json()["src"]
 
 
+@pytest.mark.parametrize("sliding", [False, True], ids=["initial", "sliding"])
+@pytest.mark.parametrize(("committed", "candidate"), [
+    ("好的。", "的确如此。"),
+    ("Check the blue folder.", "Blue folder, second shelf."),
+])
+def test_wait_review_delivers_partial_overlap_verbatim_and_keeps_it_in_history(sliding, committed, candidate):
+    recovered = DIRECT + candidate
+    replies = [DIRECT + committed, WAIT, WAIT]
+    if sliding:
+        replies.append(WAIT)  # Initial review also waits.
+    model = PacketBackend([*replies, recovered, WAIT])
+    options = ASRStreamOptions(protocol="speaker", enable_recovery=True)
+    with TestClient(create_app(lambda: model, options)) as client:
+        assert receive(client, 1) == committed
+        assert receive(client, 2) == ""
+        response = receive(client, 3)
+        if sliding:
+            assert response == ""
+            response = receive(client, 1)
+        assert response == candidate
+        assert receive(client, 2) == ""
+    # The initial review uses 2+3 seconds. The slide advances to the 3+1 window.
+    reviewed_samples = (4 if sliding else 5) * SAMPLE_RATE
+    assert model.calls[-2] == ([reviewed_samples], [])
+    assert model.calls[-1] == ([reviewed_samples, 2 * SAMPLE_RATE], [recovered])
+
+
 def test_multiple_switches_deliver_all_ready_words_and_only_hold_last(tmp_path):
     mark = SPK_CHANGE
     first = DIRECT + "第一句。" + mark + "第二句。" + mark + "第三句，"

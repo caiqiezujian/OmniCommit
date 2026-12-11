@@ -1,10 +1,21 @@
-"""Count consecutive substantive turns made up of the same whole phrase."""
+"""Text repetition checks for HTTP transcription."""
 from collections import deque
 
 from .recovery import _lexemes
 
 
 DEFAULT_REPETITION_TURNS = 3
+
+
+def wait_review_rejection(candidate, committed_tail):
+    """Keep the complete new utterance even if its opening repeats earlier words."""
+    words = [word for word, _ in _lexemes(candidate)]
+    if not words:
+        return "no_words"
+    previous = [word for word, _ in _lexemes(committed_tail)]
+    if previous[-len(words):] == words:
+        return "already_committed"
+    return None
 
 
 def phrase_key(display_text):
