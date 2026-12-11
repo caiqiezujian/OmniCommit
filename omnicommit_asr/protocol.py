@@ -6,6 +6,7 @@ WAIT = "<|WAIT|>"
 DIRECT = "<|DIRECT|>"
 SPK_CHANGE = "<|SPK_CHANGE|>"
 EOS = "<end_of_audio>"
+SPEAKER_SYSTEM_PROMPT = "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers. Transcribe in the original language. Do not translate."
 
 
 def _check_text(text):
@@ -34,10 +35,9 @@ class ASRProtocol:
         numbers = {"verbatim": "Preserve spoken numbers.", "normalized": "Use digits for numbers."}
         if number_format not in numbers:
             raise ValueError("number_format must be verbatim or normalized")
-        action = f" Begin new text with {self.prefix}." if self.prefix else ""
         if self.speaker_changes:
-            return (f"Transcribe new speech. Use {DIRECT} for text, {WAIT} to wait, "
-                    f"and insert {SPK_CHANGE} when the speaker changes. {numbers[number_format]}")
+            return SPEAKER_SYSTEM_PROMPT
+        action = f" Begin new text with {self.prefix}." if self.prefix else ""
         return f"Transcribe new speech in its original language.{action} Emit {WAIT} if nothing is ready. {numbers[number_format]}"
 
     def parse_reply(self, reply):

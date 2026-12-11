@@ -39,15 +39,17 @@ def start(ws, kind, **kwargs):
     assert ws.receive_json()["protocol"] == "fourth"
 
 
-def test_web_and_http_send_the_original_speaker_prompt():
+@pytest.mark.parametrize("number_format", ["normalized", "verbatim"])
+def test_web_and_http_send_the_fixed_speaker_prompt(number_format):
     from fastapi.testclient import TestClient
     from omnicommit_asr.http_service import create_app as create_http_app
 
     expected = {"role": "system", "content": (
         "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
         "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers."
+        " Transcribe in the original language. Do not translate."
     )}
-    options = ASRStreamOptions(protocol="speaker", number_format="normalized")
+    options = ASRStreamOptions(protocol="speaker", number_format=number_format)
     pcm = bytes(32000)
     web = Recorder([WAIT])
     with TestClient(create_app(lambda: web, options)) as client, client.websocket_connect("/stream") as ws:
