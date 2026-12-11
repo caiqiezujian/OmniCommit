@@ -94,7 +94,12 @@ def _finite_number(value):
 
 def reference_spans(record):
     """Ordered reference states and exact transcript, independent of release units."""
-    chars = _characters(reference_text(record))
+    return tagged_spans(reference_text(record))
+
+
+def tagged_spans(text):
+    """Group tagged text by its effective language and speaker, keeping whitespace."""
+    chars = _characters(text)
     return tuple((lang, speaker, "".join(ch for _, _, ch in group))
                  for (lang, speaker), group in groupby(chars, key=lambda c: c[:2]))
 

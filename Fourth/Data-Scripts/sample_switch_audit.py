@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从 Fourth 最终训练行中随机抽取人工听审包。修改下面的路径后直接运行。"""
+"""从训练集与时间戳的交集中，随机抽取标注有语种或说话人切换的录音供听审。"""
 from array import array
 from collections import Counter
 from contextlib import closing, ExitStack
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import sqlite3
 import sys
@@ -15,7 +16,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import decode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT
-from fourth_asr.timestamped_source import reference_spans
+from fourth_asr.timestamped_source import LANGUAGE, SPEAKER, TAG, tagged_spans
 
 TRAIN_JSONL = Path("/data/yb/Code/OmniCommit/datasets/fourth_source_1s_new/train.1000ms.jsonl")
 TIMESTAMP_JSONL = Path("/data/yb/Code/OmniCommit/datasets/timestamped.jsonl")
@@ -117,23 +118,82 @@ def train_transcript(row, refs):
     return "".join(texts), switches, issues
 
 
-def reference_transcript(row):
-    pieces = []
-    last = None
-    for language, speaker, body in reference_spans(row):
+def timestamp_piece(stamp):
+    """Use the marked parent once. Some older exports store attribution only in child spans."""
+    raw = next((stamp[k] for k in ("source_text", "text", "text_plain")
+                if isinstance(stamp.get(k), str) and stamp[k]), None)
+    if raw is not None and TAG.search(raw):
+        return raw
+    children = stamp.get("spans")
+    if isinstance(children, list) and children:
+        parts = [timestamp_piece(child) for child in children if isinstance(child, dict)]
+        if len(parts) != len(children) or any(part is None for part in parts):
+            raise ValueError("missing timestamp child text")
+        marked = "".join(parts)
+        if raw is not None and TAG.sub("", marked) != raw:
+            raise ValueError("timestamp child text differs from parent")
+        return marked
+    if raw is None:
+        return None
+    headers = "".join(f"<{stamp[k]}>" for k in ("language", "speaker") if stamp.get(k))
+    return headers + raw
+
+
+def timestamp_transcript(row):
+    times = row.get("timestamps")
+    if not isinstance(times, list) or not times or not all(isinstance(t, dict) for t in times):
+        raise ValueError("missing timestamp segments")
+    if any("index" in t for t in times):
+        indices = [t.get("index") for t in times]
+        if any(type(i) is not int for i in indices) or sorted(indices) != list(range(1, len(times) + 1)):
+            raise ValueError("timestamp indices must cover 1..N")
+        times = sorted(times, key=lambda t: t["index"])
+    pieces = [timestamp_piece(t) for t in times]
+    if None in pieces:
+        # Legacy files have one timing-only record per output segment.
+        annotation = row.get("output")
+        if isinstance(annotation, str):
+            annotation = json.loads(annotation)
+        segments = annotation.get("segments") if isinstance(annotation, dict) else None
+        if not isinstance(segments, list) or len(segments) != len(times):
+            raise ValueError("no corresponding output segments for timing-only timestamps")
+        for i, part in enumerate(pieces):
+            if part is None:
+                segment = segments[i]
+                raw = segment.get("source_text") if isinstance(segment, dict) else None
+                if not isinstance(raw, str) or not raw:
+                    raise ValueError("missing text for timing-only timestamp")
+                pieces[i] = timestamp_piece({**times[i], "source_text": raw})
+    marked = "".join(pieces)
+    expected, languages = [], set()
+    previous = None
+    # A segment can mark only <zh> inline yet specify the new speaker in its metadata.
+    # Use those explicit fields for selection without rewriting the displayed transcript.
+    attributed = []
+    for stamp, piece in zip(times, pieces):
+        for field, pattern in (("language", LANGUAGE), ("speaker", SPEAKER)):
+            value = stamp.get(field)
+            if isinstance(value, str) and re.fullmatch(pattern, value) and not re.search(f"<{pattern}>", piece):
+                attributed.append(f"<{value}>")
+        attributed.append(piece)
+    for language, speaker, body in tagged_spans("".join(attributed)):
         if body.strip():
-            current = (language, speaker)
-            if last is not None and last != current:
-                pieces.append(SPK_CHANGE)
-            last = current
-        pieces.append(body)
-    return "".join(pieces)
+            current = language, speaker
+            if previous is not None and current != previous:
+                expected.append(SPK_CHANGE)
+            previous = current
+            languages.add(language)
+        expected.append(body)
+    scene = None
+    if len(languages) > 1:
+        scene = "multilingual"
+    elif SPK_CHANGE in expected:
+        scene = "single_language_multispeaker"
+    return marked, "".join(expected), scene
 
 
 def compare_switches(text, reference):
     """Only compare marker positions when both transcripts have identical plain text."""
-    if reference is None:
-        return "no_reference"
     if text.count(SPK_CHANGE) != reference.count(SPK_CHANGE):
         return "count_mismatch"
     if text == reference:
@@ -162,8 +222,9 @@ def run(train_jsonl, timestamp_jsonl, output_dir, *, count=3000, seed=42, audio_
     (out / "audios").mkdir()
     root = Path(audio_root).resolve() if audio_root is not None else stamp_path.parent
     rng = random.Random(seed)
-    stats = Counter(exported=0, drawn=0, unmatched=0, initial_draw_unmatched=0)
+    stats = Counter(exported=0, drawn=0, unmatched=0, initial_draw_unmatched=0, skipped_no_switch=0)
     checks = Counter()
+    scenes = Counter()
     with ExitStack() as stack:
         train = stack.enter_context(train_path.open("rb"))
         stamps = stack.enter_context(stamp_path.open("rb"))
@@ -181,7 +242,7 @@ def run(train_jsonl, timestamp_jsonl, output_dir, *, count=3000, seed=42, audio_
         stats["train_rows"] = len(lines)
         out_train, out_stamps = (stack.enter_context((out / f).open("xb")) for f in ("train.jsonl", "timestamps.jsonl"))
         review, misses = (stack.enter_context((out / f).open("x", encoding="utf-8")) for f in ("review.jsonl", "unmatched.jsonl"))
-        print(f"[3/3] 从 {len(lines):,} 条非空训练行随机抽取，目标 {count:,} 条配对音频", flush=True)
+        print(f"[3/3] 从 {len(lines):,} 条训练行随机配对，目标 {count:,} 条时间戳有换人或换语种的录音", flush=True)
         while lines and stats["exported"] < count:
             # Partial Fisher-Yates: uniform draws without replacement, including all-WAIT rows.
             i = rng.randrange(len(lines))
@@ -209,8 +270,10 @@ def run(train_jsonl, timestamp_jsonl, output_dir, *, count=3000, seed=42, audio_
                 stamps.seek(offset)
                 raw_stamp = stamps.readline()
                 annotation = json.loads(raw_stamp)
-                if not isinstance(annotation.get("timestamps"), list):
-                    raise ValueError(f"timestamp row {stamp_line} lacks timestamps array")
+                marked, expected, scene = timestamp_transcript(annotation)
+                if scene is None:
+                    stats["skipped_no_switch"] += 1
+                    continue
                 if not Path(key).is_file():
                     raise FileNotFoundError(f"missing training WAV: {key}")
             except (ValueError, FileNotFoundError) as exc:
@@ -222,32 +285,32 @@ def run(train_jsonl, timestamp_jsonl, output_dir, *, count=3000, seed=42, audio_
             meta = row.get("recast")
             if isinstance(meta, dict) and meta.get("source_audio", source) != source:
                 issues.append("recast.source_audio differs from the WAV used by the audio turns")
-            try:
-                reference = reference_transcript(annotation)
-            except (ValueError, TypeError, KeyError) as exc:
-                reference = None
-                issues.append(f"reference transcript: {exc}")
-            check = compare_switches(text, reference)
+            check = compare_switches(text, expected)
             checks[check] += 1
+            scenes[scene] += 1
             sample = stats["exported"] + 1
             local = f"audios/{sample:06d}{Path(source).suffix.lower()}"
             shutil.copyfile(key, out / local)
             raw_line(out_train, raw)
             raw_line(out_stamps, raw_stamp)
             write_line(review, {"sample": sample, **info, "timestamp_line": stamp_line,
-                                "match": method, "audio": local, "timestamp_audio": annotation["audios"][0],
+                                "match": method, "audio": str(out / local), "timestamp_audio": annotation["audios"][0],
                                 "supervised_end_seconds": refs[-1]["end"],
-                                "train_text": text, "reference_text": reference, "train_switch_turns": switches,
+                                "train_text": text, "timestamp_text": marked, "train_switch_turns": switches,
                                 "train_switch_count": text.count(SPK_CHANGE),
-                                "reference_switch_count": reference.count(SPK_CHANGE) if reference is not None else None,
+                                "timestamp_switch_count": expected.count(SPK_CHANGE),
                                 "switch_check": check, "issues": issues})
             stats["exported"] = sample
             if sample % 100 == 0:
                 print(f"[导出] {sample:,}/{count:,}，未配对 {stats['unmatched']:,}", flush=True)
     summary = dict(stats, requested=count, seed=seed, train_jsonl=str(train_path), timestamp_jsonl=str(stamp_path),
-                   match_acoustic=match_acoustic, switch_checks=dict(checks), complete=stats["exported"] == count)
+                   match_acoustic=match_acoustic, switch_checks=dict(checks), switch_scenes=dict(scenes),
+                   complete=stats["exported"] == count)
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[结束] 已导出 {stats['exported']:,}/{count:,}；抽到但未配对 {stats['unmatched']:,} 条。{out}", flush=True)
+    print(f"[结束] 已导出 {stats['exported']:,}/{count:,}，多语种 {scenes['multilingual']:,}，"
+          f"单语多说话人 {scenes['single_language_multispeaker']:,}，跳过无切换 {stats['skipped_no_switch']:,}，"
+          f"未配对 {stats['unmatched']:,}。{out}",
+          flush=True)
     return summary
 
 

@@ -65,22 +65,25 @@ def test_shuffled_source_and_same_filename_keep_original_rows_and_full_text(tmp_
     assert len({row["audio"] for row in results}) == 2
     for result, original, stamp in zip(results, originals, timestamps):
         path = Path(decode_chunk_ref(original["audios"][0])["path"])
-        assert not Path(result["audio"]).is_absolute()
-        assert (out / result["audio"]).read_bytes() == path.read_bytes()
+        copied = Path(result["audio"])
+        assert copied.is_absolute() and copied.parent == out / "audios"
+        assert copied.read_bytes() == path.read_bytes()
+        assert "reference_text" not in result
+        assert result["timestamp_text"] == "".join(item["source_text"] for item in stamp["timestamps"])
         if path == a:
             assert (original, stamp) == (first, stamp_a)
-            assert result["train_text"] == result["reference_text"] == target
+            assert result["train_text"] == target
         else:
             assert path == b
             assert (original, stamp) == (second, stamp_b)
             assert result["train_text"] == "试试 OK."
-            assert result["reference_text"] == "试试" + SPK_CHANGE + " OK."
+            assert result["switch_check"] == "count_mismatch"
 
 
 def test_seed_repeats_random_training_selection(tmp_path):
     paths = [write_wav(tmp_path / f"rec{i}.wav", 87 + i, seconds=1) for i in range(12)]
     train = dump(tmp_path / "train-input.jsonl", [train_row(p, [DIRECT + "yes"]) for p in paths])
-    stamps = dump(tmp_path / "stamps.jsonl", [timestamp_row(p, ["<en><spk1>yes"]) for p in reversed(paths)])
+    stamps = dump(tmp_path / "stamps.jsonl", [timestamp_row(p, ["<en><spk1>OK", "<en><spk2>yes"]) for p in reversed(paths)])
     picks = []
     for seed, out in [(42, tmp_path / "one"), (42, tmp_path / "two"), (17, tmp_path / "three")]:
         audit.run(train, stamps, out, count=4, seed=seed)
@@ -98,13 +101,13 @@ def test_duplicate_switch_markers_and_all_wait_are_auditable(tmp_path):
     bad_body = "Hello." + SPK_CHANGE + SPK_CHANGE + "你好。"
     train = dump(tmp_path / "training.jsonl", [train_row(duplicate, [DIRECT + bad_body]), train_row(silent, [WAIT])])
     stamped = dump(tmp_path / "stamped.jsonl", [timestamp_row(duplicate, ["<en><spk1>Hello.", "<zh><spk1>你好。"]),
-                                                timestamp_row(silent, ["<zh><spk1>疑似漏字"])])
+                                                timestamp_row(silent, ["<zh><spk1>疑似", "<zh><spk2>漏字"])])
     out = tmp_path / "audit"
     audit.run(train, stamped, out, count=2, seed=2)
     rows = {r["train_text"]: r for r in load(out / "review.jsonl")}
     assert set(rows) == {bad_body, ""}
-    assert rows[bad_body]["reference_text"] == "Hello." + SPK_CHANGE + "你好。"
-    assert rows[""]["reference_text"] == "疑似漏字"
+    assert rows[bad_body]["timestamp_text"] == "<en><spk1>Hello.<zh><spk1>你好。"
+    assert rows[""]["timestamp_text"] == "<zh><spk1>疑似<zh><spk2>漏字"
 
 
 def test_incomplete_and_ambiguous_links_do_not_replace_reference_by_guess(tmp_path):
@@ -113,7 +116,8 @@ def test_incomplete_and_ambiguous_links_do_not_replace_reference_by_guess(tmp_pa
     train = dump(tmp_path / "input.jsonl", [train_row(p, [DIRECT + p.stem]) for p in [*paths, missing_wav]])
     # Two usable files, one ambiguous timestamp path, two absent timestamp records, one absent WAV.
     stamps = dump(tmp_path / "stamps.jsonl",
-                  [timestamp_row(p, ["<en><spk1>" + p.stem]) for p in (paths[0], paths[1], paths[2], missing_wav)]
+                  [timestamp_row(p, ["<en><spk1>" + p.stem, "<en><spk2> OK."])
+                   for p in (paths[0], paths[1], paths[2], missing_wav)]
                   + [timestamp_row(paths[2], ["<zh><spk2>冲突"])])
     out = tmp_path / "audit"
     audit.run(train, stamps, out, count=6, seed=13)
@@ -126,7 +130,8 @@ def test_noisy_reference_lookup_preserves_wav_actually_used_for_training(tmp_pat
     clean = write_wav(tmp_path / "source" / "meeting.wav", 120, seconds=1)
     noisy = write_wav(tmp_path / "aug" / "acoustic_meeting.wav", 800, seconds=1)
     train = dump(tmp_path / "train-input.jsonl", [train_row(noisy, [DIRECT + "Hi."])])
-    stamps = dump(tmp_path / "stamps.jsonl", [timestamp_row(clean, ["<en><spk1>Hi."])])
+    tagged = ["<en><spk1>Hi.", "<en><spk2> Hey."]
+    stamps = dump(tmp_path / "stamps.jsonl", [timestamp_row(clean, tagged)])
     strict = audit.run(train, stamps, tmp_path / "strict", count=1)
     assert strict["exported"] == 0
     out = tmp_path / "with-noise"
@@ -135,7 +140,7 @@ def test_noisy_reference_lookup_preserves_wav_actually_used_for_training(tmp_pat
     assert (out / row["audio"]).read_bytes() == noisy.read_bytes()
     assert row["timestamp_audio"] == str(clean)
     other_clean = write_wav(tmp_path / "other" / clean.name, 372, seconds=1)
-    dump(stamps, [timestamp_row(p, ["<en><spk1>Hi."]) for p in (clean, other_clean)])
+    dump(stamps, [timestamp_row(p, tagged) for p in (clean, other_clean)])
     ambiguous = audit.run(train, stamps, tmp_path / "two-clean-wavs", count=1, match_acoustic=True)
     assert ambiguous["exported"] == 0
     unmatched, = load(tmp_path / "two-clean-wavs" / "unmatched.jsonl")
@@ -149,5 +154,70 @@ def test_equal_switch_counts_do_not_hide_misplaced_marker(tmp_path):
     out = tmp_path / "audit"
     audit.run(train, stamps, out, count=1)
     row, = load(out / "review.jsonl")
-    assert row["train_switch_count"] == row["reference_switch_count"] == 1
+    assert row["train_switch_count"] == row["timestamp_switch_count"] == 1
     assert row["switch_check"] == "position_mismatch"
+
+
+def test_timestamps_decide_eligibility_and_text_even_if_other_fields_disagree(tmp_path):
+    a = write_wav(tmp_path / "switch.wav", 17, seconds=2)
+    b = write_wav(tmp_path / "same.wav", 23, seconds=2)
+    target = "我知道。 等一下"  # Missing marker and final punctuation must stay visible for review.
+    train = dump(tmp_path / "train.jsonl", [
+        train_row(a, [DIRECT + "我知道。", DIRECT + " 等一下"]),
+        train_row(b, [DIRECT + "Hello" + SPK_CHANGE + " again."]),
+    ])
+    switched = timestamp_row(a, ["<zh><spk1>我知道。", "<zh><spk1> 等", "<zh><spk2>一下。"])
+    switched["output"] = {"segments": [{"source_text": "<en><spk1>stale"}]}
+    switched["messages"][0]["content"] = "<en><spk1>stale"
+    # A real switch within a single timestamp and valid indices out of physical order.
+    first, second, third = switched["timestamps"]
+    first["index"] = 1
+    second.update(index=2, end_ms=third["end_ms"], source_text=second["source_text"] + third["source_text"])
+    switched["timestamps"] = [second, first]
+    unchanged = timestamp_row(b, ["<en><spk1>Hello", "<en><spk1> again."])
+    unchanged["messages"][0]["content"] = "<zh><spk1>前<en><spk1>after."
+    unchanged["output"] = {"segments": [{"source_text": "<zh><spk1>前"}, {"source_text": "<en><spk1>after."}]}
+    stamps = dump(tmp_path / "source.jsonl", [unchanged, switched])
+    out = tmp_path / "audit"
+    summary = audit.run(train, stamps, out, count=2, seed=1)
+    assert summary["exported"] == 1 and not summary["complete"]
+    row, = load(out / "review.jsonl")
+    assert (row["train_audio"], row["train_text"]) == (str(a), target)
+    assert row["timestamp_text"] == "<zh><spk1>我知道。<zh><spk1> 等<zh><spk2>一下。"
+    assert row["timestamp_switch_count"] == 1
+
+
+def test_timestamp_child_attribution_and_timing_only_legacy_rows(tmp_path):
+    nested = write_wav(tmp_path / "nested.wav", 32, seconds=1)
+    legacy = write_wav(tmp_path / "legacy.wav", 45, seconds=1)
+    train = dump(tmp_path / "train.jsonl", [train_row(p, [WAIT]) for p in (nested, legacy)])
+    nested_stamp = {
+        "audios": [str(nested)], "timestamps": [{
+            "start_ms": 0, "end_ms": 950, "text_plain": "好 Yes.",
+            "spans": [
+                {"language": "zh", "speaker": "spk3", "text_plain": "好", "start_ms": 0, "end_ms": 450},
+                {"language": "en", "speaker": "spk3", "text_plain": " Yes.", "start_ms": 450, "end_ms": 950},
+            ],
+        }],
+    }
+    legacy_stamp = timestamp_row(legacy, ["<en><spk1>Hello", "<en><spk2> there."])
+    for stamp in legacy_stamp["timestamps"]:
+        del stamp["source_text"]
+    legacy_stamp["output"] = json.dumps(legacy_stamp["output"])
+    stamps = dump(tmp_path / "stamps.jsonl", [nested_stamp, legacy_stamp])
+    out = tmp_path / "audit"
+    audit.run(train, stamps, out, count=2)
+    assert {r["timestamp_text"] for r in load(out / "review.jsonl")} == {
+        "<zh><spk3>好<en><spk3> Yes.",
+        "<en><spk1>Hello<en><spk2> there.",
+    }
+
+
+def test_partial_inline_tag_uses_timestamp_speaker_for_selection_only():
+    marked, expected, scene = audit.timestamp_transcript({"timestamps": [
+        {"source_text": "<zh><spk1>好"},
+        {"source_text": "<zh>明天见。", "speaker": "spk2"},
+    ]})
+    assert scene == "single_language_multispeaker"
+    assert marked == "<zh><spk1>好<zh>明天见。"
+    assert expected == "好" + SPK_CHANGE + "明天见。"
