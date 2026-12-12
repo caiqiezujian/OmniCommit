@@ -688,7 +688,7 @@ class Meeting:
         session.backend = observer
         started = time.perf_counter()
         try:
-            with capture_decode_timings(enabled=trace.detailed) as decodes:
+            with capture_decode_timings() as decodes:
                 result = session.step(audio, final_chunk=final_chunk)
         except Exception as exc:
             recovery = session.failed_wait_review
@@ -696,7 +696,7 @@ class Meeting:
             if recovery:
                 fields["连续WAIT复核"] = wait_review_fields(recovery, "轮失败", "")
             fields["新增音频_s"] = interval
-            fields["实际模型调用"] = journal.calls
+            fields["实际模型调用"] = journal.calls_with_timings(decodes)
             if observer.marked_candidates:
                 fields["说话人切换"] = dict(observer.marked_candidates, 本步采纳="")
             trace.note("轮失败", 轮=turn, 动作="轮失败", 模型正文="", 原因=exception_message(exc),
@@ -715,7 +715,7 @@ class Meeting:
         if observer.marked_candidates:
             committed = result["text"].removeprefix(DIRECT) if result["action"] == "DIRECT" else ""
             row["说话人切换"] = dict(observer.marked_candidates, 本步采纳=committed)
-        row["实际模型调用"] = journal.calls
+        row["实际模型调用"] = journal.calls_with_timings(decodes)
         latest = session.history[-1] if session.history and session.history[-1].number == turn else None
         row["本步写入模型历史"] = ({"音频_s": [round(latest.start, 7), round(latest.end, 7)],
                                  "回复": latest.reply} if latest is not None else None)
@@ -892,6 +892,8 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return {"ready": backend is not None and getattr(backend, "ready", True), "service": "omnicommit_asr",
                 "scheduling_mode": getattr(backend, "scheduling_mode", "synchronous"),
                 "backend": getattr(backend, "backend_name", type(backend).__name__),
+                "enforce_eager": getattr(backend, "enforce_eager", None),
+                "cudagraph_mode": getattr(backend, "cudagraph_mode", None),
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
                 "forced_max_new_tokens": getattr(backend, "forced_max_new_tokens", None),
                 "repeat_early_stop_count": getattr(backend, "repeat_early_stop_count", repeat_early_stop_count),

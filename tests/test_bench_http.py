@@ -37,7 +37,8 @@ def test_real_http_meetings_and_slo_counts(tmp_path, capsys, failure, wire_forma
 
         def do_GET(self):
             if self.path == "/health":
-                self.send_json(200, dict(ready=True, service="omnicommit_asr", decode_unit="whole_packet", max_packet_seconds=8.0))
+                self.send_json(200, dict(ready=True, service="omnicommit_asr", decode_unit="whole_packet",
+                                         max_packet_seconds=8.0, enforce_eager=False, cudagraph_mode="PIECEWISE"))
             else:
                 polls.append(self.path)
                 self.send_json(404, dict(error="unexpected path"))
@@ -96,6 +97,9 @@ def test_real_http_meetings_and_slo_counts(tmp_path, capsys, failure, wire_forma
     header, *tiers = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
     assert header["packet_ms"] == 10 and header["max_packet_ms"] == 8000
     assert header["wire_format"] == wire_format
+    assert header["enforce_eager"] is False and header["cudagraph_mode"] == "PIECEWISE"
+    assert header["meeting_prefix"].startswith("bench-")
+    assert all(key.startswith(header["meeting_prefix"]) for key in blocks)
     assert len(ended) == len(set(ended)) == (0 if failure == "first_429" else 3)
     assert len({data[0] for data in blocks.values()}) == 3
     for n, summary in enumerate(tiers, 1):

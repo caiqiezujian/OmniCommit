@@ -34,7 +34,8 @@ class VLLMBackend(AssistantPrefixDecoder):
                  tensor_parallel_size=1, gpu_memory_utilization=.85,
                  max_audio_turns=80, max_audio_seconds=5.0,
                  enable_prefix_caching=True, mm_processor_cache_gb=1.0, image_slots=1, dtype="auto",
-                 manifest_validator=validate_manifest, max_batch_size=1, engine_factory=None):
+                 manifest_validator=validate_manifest, max_batch_size=1, engine_factory=None,
+                 enforce_eager=True):
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         print("[OmniCommit vLLM] " + json.dumps(runtime_versions()), file=sys.stderr, flush=True)
         import vllm
@@ -78,7 +79,7 @@ class VLLMBackend(AssistantPrefixDecoder):
             raise ValueError("Tokenizer audio wrapper differs from FLEX/SWIFT SFT layout")
         options = dict(model=str(path), dtype=dtype, tensor_parallel_size=tensor_parallel_size,
             gpu_memory_utilization=gpu_memory_utilization, max_model_len=max_context_tokens,
-            max_num_seqs=max_batch_size, enforce_eager=True, enable_prefix_caching=enable_prefix_caching,
+            max_num_seqs=max_batch_size, enforce_eager=enforce_eager, enable_prefix_caching=enable_prefix_caching,
             limit_mm_per_prompt={"audio":{"count":max_audio_turns,
                 "length":round(max_audio_seconds*16000)},"image":image_slots,"video":0},
             mm_processor_cache_gb=mm_processor_cache_gb, seed=0)
@@ -93,6 +94,11 @@ class VLLMBackend(AssistantPrefixDecoder):
             self.llm = engine_factory(**options)
             config = self.llm.vllm_config
         try:
+            # Report resolved engine settings. Allowing graphs does not guarantee capture.
+            resolved = getattr(config.model_config, "enforce_eager", None)
+            self.enforce_eager = resolved if isinstance(resolved, bool) else enforce_eager
+            mode = getattr(getattr(config, "compilation_config", None), "cudagraph_mode", None)
+            self.cudagraph_mode = getattr(mode, "name", mode)
             self.enable_prefix_caching = config.cache_config.enable_prefix_caching
             self.mm_processor_cache_gb = config.model_config.multimodal_config.mm_processor_cache_gb
             # Counting must not mutate the live engine's mirrored MM sender cache.

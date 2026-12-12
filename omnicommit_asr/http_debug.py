@@ -45,6 +45,15 @@ class TurnJournal:
         self.retry = None
         self.calls = []
 
+    def calls_with_timings(self, decodes):
+        # Only pair complete per-turn lists. Never assign one retry's timing to another.
+        if not decodes or len(decodes) != len(self.calls):
+            return self.calls
+        keys = ("在途解码数", "提示准备_ms", "引擎等待及生成_ms", "vLLM排队_ms",
+                "调度至首token_ms", "首至末token_ms", "生成token", "输入token", "命中缓存token")
+        return [{**call, **{k: timing[k] for k in keys if k in timing}}
+                for call, timing in zip(self.calls, decodes)]
+
     def observe_call(self, kind, messages, audios, prefix, raw, error):
         """Read the actual backend inputs, including shortened history and omitted replies."""
         by_audio = {id(t.audio): t for t in self.session.history}

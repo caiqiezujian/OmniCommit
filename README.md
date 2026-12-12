@@ -19,6 +19,21 @@ python3 -m pip install -r requirements-web.txt
 
 HTTP 默认在后台运行。需要在终端直接排查启动问题时，用 `bash start_http.sh --foreground`。两个服务在同一台机器上运行时，应分别配置端口，并预留各自加载模型所需的显存。使用本地 CA 时，客户端信任证书目录中的 `root-ca.crt` 后即可打开 HTTPS 页面。
 
+### HTTP 推理速度对照
+
+新版 `http_config.sh` 配置了 `HTTP_ENFORCE_EAGER=false`，允许 vLLM 编译并使用 CUDA Graph。首次启动可能更慢，也可能需要更多显存。遇到编译失败或显存不足时，改为 `true` 再重启。旧配置缺少这一项时仍使用原来的 Eager 模式。直接指定模型路径会跳过配置文件，此时可传 `--no-enforce-eager` 试用加速。Web 保持原模式。
+
+启动后可用 `curl -fsS http://127.0.0.1:18892/health | python3 -m json.tool` 查看引擎返回的 `enforce_eager` 和 `cudagraph_mode`。其中 `NONE` 表示图模式关闭。其他模式表示配置允许使用图，单次请求是否用到图还取决于运行时调度。
+
+在测试服务上，分别用 `true` 和 `false` 启动，保持模型、分包、并发和测试音频相同。可先用其他音频预热。下例使用至少 390 秒的 16 kHz 单声道 PCM16 WAV，每档并发的每路取 30 秒不重叠的音频。
+
+```bash
+python3 tools/bench_http.py meeting.wav --url http://127.0.0.1:18892 \
+  --concurrency 1 4 8 --seconds 30 --packet-ms 3000 --slo-ms 1000
+```
+
+对比各档的 `post_latency_ms.p95` 和 `timely_percent_of_planned`（计划请求中 1 秒内成功返回的占比），同时核对错误数和正文。首行的 `meeting_prefix` 可用于查找本次测试的会议日志。普通 `events.jsonl` 的「逐轮 → 实际模型调用」分开记录首解和复核。排队、调度至首 token、首至末 token 都包含在引擎耗时内，不要重复相加。生成超过一个 token 时，用「首至末token_ms」除以「生成token − 1」可估算每个后续 token 的平均耗时。引擎未提供的时间戳会省略。
+
 ## Web 逐轮转录
 
 麦克风、系统声音和上传文件都按配置步长转录，默认每秒调用一次模型。静音也交给模型判断。连续 5 轮返回 `WAIT` 后，第 6 轮按原历史追加新音频，系统提示词仍只在上下文开头出现。模型给出换人标记时，网页按原规则换行展示。

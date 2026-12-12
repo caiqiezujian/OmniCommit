@@ -95,6 +95,8 @@ class HttpVLLMWorker:
         self._backend = backend = factory()
         try:
             self.backend_name = type(backend).__name__
+            self.enforce_eager = getattr(backend, "enforce_eager", None)
+            self.cudagraph_mode = getattr(backend, "cudagraph_mode", None)
             self.max_new_tokens = getattr(backend, "max_new_tokens", None)
             if self.max_new_tokens is not None:
                 self.forced_max_new_tokens = min(self.forced_max_new_tokens, self.max_new_tokens)

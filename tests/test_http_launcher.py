@@ -19,9 +19,9 @@ import pytest
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4", "--idle-timeout-seconds", "600",
                   "--save-wait-audio", "--recovery-wait-seconds", "3",
-                  "--no-speaker-delay",
+                  "--no-speaker-delay", "--no-enforce-eager",
                   "--forced-max-new-tokens", "80", "--repeat-early-stop-count", "8"], (768, 4608), 80, 8),
-    ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0"], (48, 4352), 48, 0),
+    ("explicit", ["--max-new-tokens", "48", "--repeat-early-stop-count", "0", "--enforce-eager"], (48, 4352), 48, 0),
 ])
 def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         tmp_path, monkeypatch, protocol, extra, expected_budgets, expected_forced, expected_repeats):
@@ -84,6 +84,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     assert engine.call_args.kwargs["max_audio_turns"] == 60
     assert engine.call_args.kwargs["max_audio_seconds"] == 8.0
     assert engine.call_args.kwargs["max_batch_size"] == 6
+    assert engine.call_args.kwargs["enforce_eager"] is ("--no-enforce-eager" not in extra)
     run.assert_called_once_with("app", host="127.0.0.1", port=18892, workers=1)
     assert json.loads(request_log.read_text(encoding="utf-8"))["event"] == "test_event"
 
@@ -128,15 +129,15 @@ def shell_launcher(tmp_path):
         encoding="utf-8",
     )
 
-    def run(*arguments):
+    def run(*arguments, expected_code=0):
         script = (recipe / "start_http.sh").relative_to(tmp_path).as_posix()
         proc = subprocess.run(
             [str(bash), script, *arguments], cwd=tmp_path, capture_output=True, text=True,
             timeout=30, env={**os.environ, "PYTHON": Path(sys.executable).as_posix(),
                              "CUDA_VISIBLE_DEVICES": "2", "MSYS2_ARG_CONV_EXCL": "*"},
         )
-        assert proc.returncode == 0, proc.stderr
-        return proc.stdout
+        assert proc.returncode == expected_code, proc.stderr
+        return proc.stderr if expected_code else proc.stdout
 
     return root, recipe, run
 
@@ -152,6 +153,7 @@ def test_foreground_loads_the_shipped_http_config(shell_launcher):
     assert "--chunk-ms" not in args and "--speaker-delay-turns" not in args
     assert float(args[args.index("--max-packet-seconds") + 1]) == 8
     assert "--recovery" in args and "--no-recovery" not in args
+    assert args.count("--no-enforce-eager") == 1 and "--enforce-eager" not in args
     assert args[args.index("--recovery-wait-seconds") + 1] == "5"
     assert "--speaker-delay" in args and "--no-speaker-delay" not in args
     assert args[args.index("--repetition-turns") + 1] == "3"
@@ -168,6 +170,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     config = (root / "http_config.sh").read_bytes()
     config = config.replace(b"HTTP_EVENT_LOG_MODE=readable", b"HTTP_EVENT_LOG_MODE=detailed")
     config = config.replace(b"HTTP_SAVE_WAIT_AUDIO=false", b"HTTP_SAVE_WAIT_AUDIO=true")
+    config = config.replace(b"HTTP_ENFORCE_EAGER=false", b"HTTP_ENFORCE_EAGER=true")
     config = config.replace(b"RECOVERY_ENABLED=true", b"RECOVERY_ENABLED=false")
     config = config.replace(b"RECOVERY_WAIT_SECONDS=5", b"RECOVERY_WAIT_SECONDS=3")
     config = config.replace(b"HTTP_SPEAKER_DELAY_ENABLED=true", b"HTTP_SPEAKER_DELAY_ENABLED=false")
@@ -179,6 +182,7 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     _, _, args = json.loads(run("--foreground"))
     assert args[args.index("--event-log-mode") + 1] == "detailed"
     assert args.count("--save-wait-audio") == 1
+    assert args.count("--enforce-eager") == 1 and "--no-enforce-eager" not in args
     assert "--no-recovery" in args and "--recovery" not in args
     assert args[args.index("--recovery-wait-seconds") + 1] == "3"
     assert "--no-speaker-delay" in args and "--speaker-delay" not in args
@@ -186,6 +190,13 @@ def test_enabling_audio_capture_in_the_shipped_http_config(shell_launcher):
     assert args[args.index("--max-new-tokens") + 1] == "100"
     assert args[args.index("--forced-max-new-tokens") + 1] == "40"
     assert args[args.index("--repeat-early-stop-count") + 1] == "0"
+
+
+def test_invalid_eager_setting_prevents_http_startup(shell_launcher):
+    root, recipe, run = shell_launcher
+    config = (root / "http_config.sh").read_bytes()
+    (recipe / "http_config.sh").write_bytes(config.replace(b"HTTP_ENFORCE_EAGER=false", b"HTTP_ENFORCE_EAGER=typo"))
+    assert "HTTP_ENFORCE_EAGER must be true or false" in run("--foreground", expected_code=2)
 
 
 def test_editing_http_config_preserves_arguments_containing_spaces(shell_launcher):

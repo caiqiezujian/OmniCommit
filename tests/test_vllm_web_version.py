@@ -24,11 +24,33 @@ def test_engine_accepts_the_web_release_and_cuda_build(tmp_path, monkeypatch, ve
         VLLMBackend(tmp_path)
 
 
+def test_http_graph_experiment_keeps_web_in_eager_mode(tmp_path, monkeypatch):
+    from omnicommit_asr import service_backend
+    from omnicommit_asr.runtime import vllm_backend
+    from omnicommit_asr.web_settings import parse_web_settings
+
+    engine = Mock()
+    monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
+    parser, args, _ = parse_web_settings(["--model", str(tmp_path)], protocol_detector=lambda _: "speaker")
+    assert "--enforce-eager" not in parser.format_help()
+    service_backend.build_backend(args)
+    assert engine.call_args.kwargs["enforce_eager"] is True
+
+
 @pytest.mark.parametrize("collect_metrics", [False, True])
-def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, monkeypatch, collect_metrics):
+@pytest.mark.parametrize("options, resolved, graph_mode", [
+    ({}, None, None),
+    ({"enforce_eager": False}, False, "FULL_AND_PIECEWISE"),
+    ({"enforce_eager": False}, True, "NONE"),
+])
+def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(
+        tmp_path, monkeypatch, collect_metrics, options, resolved, graph_mode):
     sync_llm = Mock(side_effect=AssertionError("HTTP loaded the offline engine"))
     args_cls = Mock()
     native = Mock()
+    config = native.from_engine_args.return_value.vllm_config
+    config.model_config.enforce_eager = resolved
+    config.compilation_config.cudagraph_mode = SimpleNamespace(name=graph_mode) if graph_mode else None
     counter = Mock()
     sampling = Mock()
     tokenizer = Mock(all_special_tokens=["<|im_end|>", "<|endoftext|>"])
@@ -49,12 +71,15 @@ def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(tmp_path, mon
     (tmp_path / "omnicommit_tokens.json").write_text('{"token_ids":{"<|WAIT|>":42}}', encoding="utf-8")
     engine_factory = partial(create_async_engine, collect_request_metrics=collect_metrics)
     backend = VLLMBackend(tmp_path, engine_factory=engine_factory, manifest_validator=lambda *a: {"<|WAIT|>"},
-                          max_audio_turns=60, max_audio_seconds=1, max_batch_size=4)
+                          max_audio_turns=60, max_audio_seconds=1, max_batch_size=4, **options)
     sync_llm.assert_not_called()
     native.from_engine_args.assert_called_once_with(args_cls.return_value)
     assert backend.llm is native.from_engine_args.return_value
     args = args_cls.call_args.kwargs
     assert args["disable_log_stats"] is (not collect_metrics)
+    assert args["enforce_eager"] is options.get("enforce_eager", True)
+    assert backend.enforce_eager is (resolved if resolved is not None else args["enforce_eager"])
+    assert backend.cudagraph_mode == graph_mode
     assert args["max_num_seqs"] == 4 and args["enable_prefix_caching"]
     assert args["limit_mm_per_prompt"]["audio"] == {"count": 60, "length": 16000}
     assert sampling.call_args.kwargs["output_kind"] == 2

@@ -154,6 +154,8 @@ class AsyncEngineFixture:
         self.backend, _ = engine_fixture()
         self.backend.llm = self
         self.backend.engine_dead_error = DeadCore
+        self.backend.enforce_eager = False
+        self.backend.cudagraph_mode = "FULL_AND_PIECEWISE"
         self.backend.max_batch_size = 2
         self.backend.max_audio_turns = 6
         texts = {0: "<|WAIT|>", 1: DIRECT + "long reply", 2: DIRECT + "new meeting", 3: "continuation"}
@@ -227,6 +229,7 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm(tmp_path):
             assert engine.entered[2].wait(3), "vLLM must see the third request even while its slots are occupied"
             health = client.get("/health").json()
             assert health["scheduling_mode"] == "async_llm" and health["batch_wait_ms"] == 0
+            assert health["enforce_eager"] is False and health["cudagraph_mode"] == "FULL_AND_PIECEWISE"
             assert health["batch_stats"]["in_flight_decodes"] == 3
             assert post("B", 2).status_code == 409
             finish_short.set_result(None)
@@ -255,6 +258,11 @@ def test_http_newcomer_can_finish_before_long_reply_with_async_vllm(tmp_path):
         assert call["生成token"] == 2 and call["命中缓存token"] == 0
         assert (call["vLLM排队_ms"], call["调度至首token_ms"], call["首至末token_ms"]) == (2, 1, 0)
         assert all(call[k] >= 0 for k in ("主机投递等待_ms", "提示准备_ms", "引擎等待及生成_ms", "输出解析_ms"))
+        summary, = first["实际模型调用"]
+        assert summary["方式"] == "当前分块首解"
+        for field in ("在途解码数", "提示准备_ms", "引擎等待及生成_ms", "vLLM排队_ms", "调度至首token_ms",
+                      "首至末token_ms", "生成token", "输入token", "命中缓存token"):
+            assert summary[field] == call[field]
 
 
 def test_http_length_event_precedes_blocked_retry_and_keeps_candidate_out_of_transcript(tmp_path):
@@ -323,6 +331,11 @@ def test_http_length_event_precedes_blocked_retry_and_keeps_candidate_out_of_tra
         assert final["动作"] == "WAIT"
         assert final["重试"]["动作"] == "WAIT" and final["重试"]["历史范围_s"] == [1, 2]
         assert final["重试"]["耗时_ms"] >= 0
+        first, retry = final["实际模型调用"]
+        assert (first["方式"], first["生成token"], first["输入token"]) == ("当前分块首解", 256, 4)
+        assert (retry["方式"], retry["生成token"], retry["输入token"]) == ("缩短前置音频重试", 1, 3)
+        assert retry["vLLM排队_ms"] == 2 and retry["命中缓存token"] == 0
+        assert not path.with_name("trace.jsonl").exists()
         assert post("A", 2).json() == {"src": "new meeting"}
         history = [part["text"] for msg in prompts[-1] if msg["role"] == "assistant" for part in msg["content"]]
         assert history == [DIRECT + "new meeting", "<|WAIT|>"]
@@ -339,6 +352,17 @@ def test_engine_timing_omits_unavailable_stamps_and_keeps_real_zero_duration():
     assert _native_durations(stats) == {"首至末token_ms": 0.}
     stats.scheduled_ts, stats.last_token_ts = 12., float("nan")
     assert _native_durations(stats) == {}
+
+
+def test_readable_timing_does_not_guess_missing_metrics_or_mismatch_retries():
+    from omnicommit_asr.http_debug import TurnJournal
+
+    journal = TurnJournal(None, None, 1, [0, 1])
+    journal.calls.append({"方式": "当前分块首解"})
+    partial = [{"生成token": 1, "命中缓存token": 0, "方式": "普通"}]
+    assert journal.calls_with_timings(partial) == [{"方式": "当前分块首解", "生成token": 1, "命中缓存token": 0}]
+    journal.calls.append({"方式": "连续WAIT复核"})
+    assert journal.calls_with_timings(partial) == [{"方式": "当前分块首解"}, {"方式": "连续WAIT复核"}]
 
 
 def test_async_request_failures_are_isolated_and_prefill_is_supported():

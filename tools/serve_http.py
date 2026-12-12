@@ -20,6 +20,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_runtime_arguments(parser, include_legacy_policies=False)
     parser.set_defaults(backend="vllm", number_format="normalized", max_new_tokens=64)
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=True,
+                        help="Force vLLM eager execution (default). --no-enforce-eager permits CUDA graphs.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18892)
     parser.add_argument("--request-log", type=Path, default=DEFAULT_REQUEST_LOG, metavar="FILE",

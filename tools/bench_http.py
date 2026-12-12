@@ -204,11 +204,13 @@ def main(argv=None):
     except (ValueError, HTTPException, OSError, KeyError, wave.Error, EOFError) as exc:
         parser.error(str(exc))
 
+    run = uuid4().hex
     print(json.dumps(dict(url=args.url, wav=str(args.audio), meeting_seconds=frames / RATE, packet_ms=packet_ms,
+                          meeting_prefix=f"bench-{run}-", enforce_eager=health.get("enforce_eager"),
+                          cudagraph_mode=health.get("cudagraph_mode"),
                           max_packet_ms=limit_ms, wire_format=args.wire_format,
                           slo_ms=args.slo_ms, warmup="none")), flush=True)
     step = RATE * packet_ms // 1000
-    run = uuid4().hex
     failed = False
     first_meeting = 0
     for tier, size in enumerate(args.concurrency):

@@ -7,6 +7,10 @@ CUDA_VISIBLE_DEVICES=6
 # 已合并的 Fourth 模型目录，须包含权重、分词器和协议清单 omnicommit_tokens.json。
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
+# 仅影响 HTTP 的 vLLM。false 允许 vLLM 编译并在支持时使用 CUDA Graph。
+# 首次启动可能更慢、占用更多显存。兼容性问题或显存不足时改回 true，重启恢复原模式。
+HTTP_ENFORCE_EAGER=false
+
 # 连续 WAIT 恢复开关。true 开启，false 关闭。
 RECOVERY_ENABLED=true
 # 按实际音频时长累计。例：3 秒 WAIT 再来 2 秒 WAIT，当包复核这 5 秒。
@@ -34,7 +38,8 @@ FORCED_MAX_NEW_TOKENS=64
 # 设为 0 关闭单轮检查，开启时至少为 2。跨轮规则由上面的 REPETITION_TURNS 单独控制。
 HTTP_REPEAT_EARLY_STOP_COUNT=10
 
-# readable 写每个会议的 events.jsonl；detailed 另写模型输入与回复的 trace.jsonl。
+# readable 在 events.jsonl 的“实际模型调用”中记录各次推理的耗时和 token 数。
+# detailed 另写包含完整模型输入与回复的 trace.jsonl。
 # “返回”的 src 是调用方实际收到的正文。
 HTTP_EVENT_LOG_MODE=readable
 # 开启复核并配置 --debug-dir 时，第一次达到上述复核阈值会自动把触发的几轮补存到

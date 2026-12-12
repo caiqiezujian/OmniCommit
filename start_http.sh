@@ -10,6 +10,13 @@ if (( $# == 0 )); then
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
   source ./http_config.sh
   export CUDA_VISIBLE_DEVICES
+  if [[ -v HTTP_ENFORCE_EAGER ]]; then
+    case "$HTTP_ENFORCE_EAGER" in
+      true) HTTP_ARGS+=(--enforce-eager) ;;
+      false) HTTP_ARGS+=(--no-enforce-eager) ;;
+      *) echo 'HTTP_ENFORCE_EAGER must be true or false' >&2; exit 2 ;;
+    esac
+  fi
   if [[ -v HTTP_SPEAKER_DELAY_ENABLED ]]; then
     case "$HTTP_SPEAKER_DELAY_ENABLED" in
       true) HTTP_ARGS+=(--speaker-delay) ;;
