@@ -188,7 +188,7 @@ def test_file_range_uses_negotiated_window_relative_to_range_start():
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
 def test_file_gap_keeps_websocket_open_and_reports_whole_source_interval():
     class Capped:
-        replies = iter(["Before", WAIT, None, None, " after.", WAIT])
+        replies = iter(["Before", WAIT, None, " after.", WAIT])
         def generate(self, messages, audios):
             text = next(self.replies)
             if text is None:
@@ -209,7 +209,9 @@ def test_file_gap_keeps_websocket_open_and_reports_whole_source_interval():
                 ws.send_json(dict(type="file_next", release_seconds=release))
                 rows.append(ws.receive_json())
             assert [r["action"] for r in rows] == ["DIRECT", "WAIT", None, "DIRECT"]
+            assert rows[3]["display_text"] == " after."
             gap = rows[2]["truncation"]
+            assert "retry" not in gap
             assert (gap["start_seconds"], gap["end_seconds"]) == (1, 3)
             assert (gap["source_start_seconds"], gap["source_end_seconds"]) == (5, 7)
             assert rows[2]["source_start_seconds"] == 6 and rows[3]["source_end_seconds"] == 8

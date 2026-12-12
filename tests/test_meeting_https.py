@@ -25,7 +25,7 @@ def replay_server(tmp, tls_args):
     replies = tmp / "replies.json"
     replies.write_text(json.dumps(["<|DIRECT|>hello", "<|WAIT|>"]), encoding="utf-8")
     executable = ROOT / "tools" / "serve_web.py"
-    command = [sys.executable, "-u", str(executable), "--backend", "replay", "--no-recovery",
+    command = [sys.executable, "-u", str(executable), "--backend", "replay",
                "--host", "127.0.0.1", "--port", "0", "--chunk-ms", "1000", "--replies", str(replies),
                *map(str, tls_args)]
     log = tmp / "server.log"
@@ -129,7 +129,7 @@ def test_restart_reuses_root_and_leaf_and_renews_only_leaf_on_host_change(tmp_pa
 ])
 def test_invalid_tls_cli_exits_before_serving(tmp_path, extra, message):
     cmd = [sys.executable, str(ROOT / "tools" / "serve_web.py"),
-           "--backend", "replay", "--no-recovery", *extra]
+           "--backend", "replay", *extra]
     result = subprocess.run(cmd, cwd=tmp_path, capture_output=True, timeout=15)
     assert result.returncode == 2
     assert message in result.stderr.decode(errors="replace").lower()

@@ -6,7 +6,6 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from functools import partial
 import json
 import math
 from pathlib import Path
@@ -22,8 +21,7 @@ from .web_file_transcription import decode_file_turn
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
-               max_window_seconds=None, silero_vad_model=None, silero_quiet_threshold=.10,
-               audio_prompt_reminder=False):
+               max_window_seconds=None):
     if auto_reference_factory is not None:
         raise ValueError("OmniCommit reports speaker changes without identity references")
     from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -37,15 +35,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omnicommit-model")
     active = set()
     backend = None
-    vad_model = None
-    recovery = options.protocol in ("explicit", "speaker") and options.enable_recovery
-    protocol_settings = {"action_protocol": options.protocol, "gap_recovery": recovery,
-                         "audio_prompt_reminder": audio_prompt_reminder,
-                         "gap_asr": "omni" if recovery else "disabled",
-                         "recovery_wait_turns": options.recovery_wait_turns,
-                         "silence_gate": "silero" if silero_vad_model is not None else "off"}
-    if silero_vad_model is not None:
-        protocol_settings["silero_quiet_threshold"] = silero_quiet_threshold
+    protocol_settings = {"action_protocol": options.protocol, "decode_policy": "single_pass"}
     media_store = MediaStore(max_slots=max(2, max_sessions * 2))
 
     def window_settings(selected):
@@ -61,17 +51,13 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal backend, vad_model
+        nonlocal backend
         async def expire_uploads():
             while True:
                 await asyncio.sleep(60)
                 media_store.expire()
         expiry_task = None
         try:
-            if silero_vad_model is not None:
-                from .silero_vad import SileroVadModel
-                vad_model = await asyncio.get_running_loop().run_in_executor(
-                    executor, partial(SileroVadModel, silero_vad_model, quiet_threshold=silero_quiet_threshold))
             backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
             expiry_task = asyncio.create_task(expire_uploads())
             yield
@@ -183,9 +169,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 cursor = MediaCursor(upload, start_seconds=init.get("file_start_seconds", 0),
                                      end_seconds=init.get("file_end_seconds"))
                 source_heard = cursor.start_seconds
-            session = WebStreamSession(backend, selected,
-                                       audio_prompt_reminder=audio_prompt_reminder,
-                                       silence_detector=vad_model.new_stream() if vad_model else None)
+            session = WebStreamSession(backend, selected)
             active.add(session)
             admitted = True
             await websocket.send_json({"type": "ready", "protocol": "fourth",

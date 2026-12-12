@@ -15,9 +15,17 @@ python3 -m pip install -r requirements-web.txt
 | 服务 | 先修改 | 启动命令 | 如何确认启动成功 |
 | --- | --- | --- | --- |
 | HTTP 接口 | `http_config.sh` 中的 GPU、`ASR_MODEL` 和监听端口 | `bash start_http.sh` | 查看 `logs/http-server.log`，然后访问 `/health` |
-| Web 会议页 | `web_config.sh` 中的 GPU、`ASR_MODEL`、端口、HTTPS 地址、证书目录及 VAD 路径 | `bash start_server.sh` | 在浏览器打开启动日志给出的 HTTPS 地址 |
+| Web 会议页 | `web_config.sh` 中的 GPU、`ASR_MODEL`、端口、HTTPS 地址、证书目录 | `bash start_server.sh` | 在浏览器打开启动日志给出的 HTTPS 地址 |
 
-HTTP 默认在后台运行。需要在终端直接排查启动问题时，用 `bash start_http.sh --foreground`。两个服务在同一台机器上运行时，应分别配置端口，并预留各自加载模型所需的显存。Web 启用 Silero 时需要可读的 ONNX 文件和 `onnxruntime`。使用本地 CA 时，客户端信任证书目录中的 `root-ca.crt` 后即可打开 HTTPS 页面。
+HTTP 默认在后台运行。需要在终端直接排查启动问题时，用 `bash start_http.sh --foreground`。两个服务在同一台机器上运行时，应分别配置端口，并预留各自加载模型所需的显存。使用本地 CA 时，客户端信任证书目录中的 `root-ca.crt` 后即可打开 HTTPS 页面。
+
+## Web 逐轮转录
+
+麦克风、系统声音和上传文件都按配置步长转录，默认每秒调用一次模型。静音也交给模型判断。连续 5 轮返回 `WAIT` 后，第 6 轮按原历史追加新音频，系统提示词仍只在上下文开头出现。模型给出换人标记时，网页按原规则换行展示。
+
+只有空白或换人标记的 `DIRECT` 按 `WAIT` 处理。达到生成上限时，页面标记待核对区间，服务丢弃未完成的候选，下一轮从空历史继续。正常的窗口裁剪和 KV 前缀缓存保持不变。
+
+升级时请使用新版 `web_config.sh`，将自己的 GPU、模型路径和 HTTPS 配置填回去。旧版 Web 的 Silero、连续 WAIT 复核和每轮提示词参数已移除。Web 的 `/health` 会显示 `"decode_policy":"single_pass"`。
 
 ## HTTP 收包和回包
 
