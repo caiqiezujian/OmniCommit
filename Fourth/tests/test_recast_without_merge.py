@@ -1,15 +1,19 @@
-"""The standalone 1 s builder must release the original timestamped segments intact."""
+"""Check source-segment fidelity and one-turn switch deferral in the 1 s builder."""
 import json
 from pathlib import Path
 import subprocess
 import sys
 import wave
 
+import pytest
+
 
 FOURTH = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(FOURTH))
+sys.path[:0] = [str(FOURTH), str(FOURTH / "Data-Scripts")]
 from fourth_asr.chunk_refs import decode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT
+from fourth_asr.sft_checks import validate_row
+from recast_1s import main as recast
 
 
 def test_original_end_times_and_actions_through_training_reader(tmp_path):
@@ -45,7 +49,7 @@ def test_original_end_times_and_actions_through_training_reader(tmp_path):
     assert (out / "rejected.jsonl").read_bytes() == b""
     assert row["recast"]["merged_units"] == 0
     assert [m["content"] for m in row["messages"] if m["role"] == "assistant"] == [
-        DIRECT + "3.", DIRECT + "14" + SPK_CHANGE + "收到了。" + SPK_CHANGE + " Yes.", WAIT,
+        DIRECT + "3.", DIRECT + "14" + SPK_CHANGE + "收到了。", DIRECT + SPK_CHANGE + " Yes.",
         DIRECT + " See you." + SPK_CHANGE + "再见。", WAIT,
     ]
     assert row["messages"][-2]["content"] == EOS
@@ -56,6 +60,99 @@ def test_original_end_times_and_actions_through_training_reader(tmp_path):
     checked = subprocess.run([sys.executable, str(FOURTH / "SFT-Scripts/check_sft.py"), str(train), "--decode"],
                              capture_output=True, check=True)
     assert json.loads(checked.stdout)["checked_rows"] == 1
+
+
+def run_recast(tmp_path, segments, duration_ms, *options):
+    with wave.open(str(tmp_path / "sample.wav"), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(duration_ms * 16 * 2))
+    record = {
+        "audios": ["sample.wav"],
+        "messages": [{"role": "assistant", "content": "".join(s[2] for s in segments)}],
+        "output": {"segments": [{"source_text": s[2]} for s in segments]},
+        "timestamps": [dict(start_ms=s[0], end_ms=s[1], **(s[3] if len(s) > 3 else {}))
+                       for s in segments],
+    }
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    out = tmp_path / "training"
+    assert recast([str(source), "--output-dir", str(out), *options]) == 0
+    row = json.loads((out / "train.1000ms.jsonl").read_bytes())
+    validate_row(row, decode=True)
+    n = len(row["audios"])
+    replies = [m["content"] for m in row["messages"][2:2+2*n:2]]
+    deferred = [e["turn"] for e in row["recast"]["events"] if e["kind"] == "switch_deferred"]
+    stats = json.loads((out / "summary.json").read_bytes())["by_chunk_ms"]["1000"]
+    assert stats["switch_deferred_turns"] == len(deferred)
+    assert stats["wait_audio_turns"] == replies.count(WAIT)
+    return replies, deferred
+
+
+@pytest.mark.parametrize("audio,expected,deferred", [
+    ("A B B", "A - +BB", [2]),
+    ("AB B", "A +BB", [1]),
+    ("A B C C", "A - +B +CC", [2, 3]),
+    ("AB C C", "A +B +CC", [1, 2]),
+    ("AB B C C", "A +BB - +CC", [1, 3]),
+    ("AB BC C", "A +BB +CC", [1, 2]),
+    ("A B A A", "A - +B +AA", [2, 3]),
+    ("ABC C", "A+B +CC", [1]),
+    ("AB - -", "A +B -", [1]),
+    ("A B C", "A - +B+C", [2]),
+    ("AB", "A+B", []),
+    ("A A A", "A A A", []),
+])
+def test_speaker_changes_on_one_second_grid(tmp_path, audio, expected, deferred):
+    # Each space separates audio turns. '+' denotes a marker and '-' silence/WAIT.
+    turns = audio.split()
+    segments = []
+    for i, turn in enumerate(turns):
+        if turn == "-":
+            continue
+        for j, who in enumerate(turn):
+            start = i * 1000 + j * 300
+            speaker = "ABC".index(who) + 1
+            segments.append((start, start + 250, f"<zh><spk{speaker}>{who}"))
+    replies, actual = run_recast(tmp_path, segments, len(turns) * 1000)
+    assert replies == [WAIT if t == "-" else DIRECT + t.replace("+", SPK_CHANGE)
+                       for t in expected.split()]
+    assert actual == deferred
+
+
+def test_natural_wait_not_extended_and_short_final_audio_flushes(tmp_path):
+    replies, deferred = run_recast(tmp_path, [
+        (0, 1000, "<zh><spk1>几点？"),
+        (1000, 3800, "<ko><spk2>내일 아홉 시요."),
+        (4100, 4300, "<zh><spk1>好。"),
+        (5000, 5150, "<ko><spk2>네."),
+    ], 6000, "--tail-policy", "annotated-prefix")
+    # The existing short open-tail rule removes the final period, not the word.
+    assert replies == [DIRECT + "几点？", WAIT, WAIT, DIRECT + SPK_CHANGE + "내일 아홉 시요.",
+                       WAIT, DIRECT + SPK_CHANGE + "好。" + SPK_CHANGE + "네"]
+    assert deferred == [5]
+
+
+def test_mixed_parent_uses_child_onset_without_early_release(tmp_path):
+    spans = [dict(language="zh", speaker="spk1", text_plain="好。", start_ms=0, end_ms=600),
+             dict(language="en", speaker="spk2", text_plain=" Yes.", start_ms=1200, end_ms=1500)]
+    replies, deferred = run_recast(tmp_path, [
+        (0, 1700, "<zh><spk1>好。<en><spk2> Yes.", {"spans": spans}),
+        (1800, 1900, "<en><spk2> Go"),
+        (2000, 2500, "<en><spk2> ahead."),
+    ], 3000)
+    assert replies == [WAIT, DIRECT + "好。", DIRECT + SPK_CHANGE + " Yes. Go ahead."]
+    assert deferred == [2]
+
+
+def test_overlap_preserves_order_and_does_not_add_a_second_wait(tmp_path):
+    replies, deferred = run_recast(tmp_path, [
+        (0, 1900, "<zh><spk1>稍等一下。"),
+        (700, 950, "<zh><spk2>好。"),
+        (2050, 2800, "<en><spk2> OK."),
+    ], 4000)
+    assert replies == [WAIT, DIRECT + "稍等一下。" + SPK_CHANGE + "好。",
+                       WAIT, DIRECT + SPK_CHANGE + " OK."]
+    assert deferred == [3]
 
 
 def test_tagged_language_and_speaker_boundaries_after_wait(tmp_path):

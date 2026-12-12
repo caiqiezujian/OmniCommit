@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Fourth 1 s SFT. A change of annotated language or speaker marks new speech."""
+"""Build Fourth 1 s SFT, deferring a new speaker's opening until the next audio turn."""
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
@@ -36,6 +36,53 @@ class RecastProtocol(FourthProtocol):
 
 
 POLICY = RecastProtocol("speaker", DIRECT, speaker_changes=True)
+
+
+def switch_onset_turns(units):
+    """One onset per SPK_CHANGE in transcript order, independent of release time."""
+    previous = None
+    for unit in units:
+        # Child timestamps can locate a switch inside a mixed segment. They
+        # never make text available before the original segment is complete.
+        for part in unit.children or (unit,):
+            for lang, speaker, text in part.spans:
+                if not text.strip():
+                    continue
+                current = (lang, speaker)
+                if previous is not None and current != previous:
+                    # Onsets exactly on a second boundary belong to the new turn.
+                    yield int(part.start_ms // 1000) + 1
+                previous = current
+
+
+def defer_switches(units, replies):
+    """Move only a newly started final span, never a previously held prefix."""
+    onsets = iter(switch_onset_turns(units))
+    deferred = []
+    pending = ""
+    for turn, reply in enumerate(replies, 1):
+        raw = reply["content"]
+        if not pending and SPK_CHANGE not in raw:
+            continue
+        body = "" if raw == WAIT else raw.removeprefix(DIRECT)
+        hold = ""
+        if SPK_CHANGE in body:
+            # If several speakers have already finished, only the last can wait.
+            for _ in range(body.count(SPK_CHANGE)):
+                onset = next(onsets, None)
+                if onset is None:
+                    raise ValueError("Missing onset for speaker change")
+            if onset == turn and turn < len(replies):
+                body, marker, last = body.rpartition(SPK_CHANGE)
+                hold = marker + last
+                deferred.append(turn)
+        # Even an otherwise silent turn must deliver the previous opening.
+        outgoing = pending + body
+        reply["content"] = POLICY.format_text(outgoing) if outgoing else WAIT
+        pending = hold
+    if next(onsets, None) is not None:
+        raise ValueError("Missing speaker change for annotated onset")
+    return deferred
 
 
 def recast_record(record, root, args):
@@ -77,9 +124,12 @@ def recast_record(record, root, args):
                         protocol=POLICY, release_completed=True, open_end=open_end)
     n = len(row["audios"])
     replies = row["messages"][2:2 + 2*n:2]
+    deferred = defer_switches(units, replies)
     changes = checked_changes(expected, replies, POLICY)
     waits = sum(m["content"] == WAIT for m in replies)
     events = [{"turn": t, "kind": "speaker_change"} for t in changes]
+    events.extend({"turn": t, "kind": "switch_deferred"} for t in deferred)
+    events.sort(key=lambda event: event["turn"])
     events.append({"turn": n, "kind": "annotation_end" if open_end else "audio_end"})
     meta = row["recast"] = dict(source_audio=str(path), chunk_ms=1000, merged_units=0, events=events)
     if args.tail_policy != "keep":
@@ -90,7 +140,7 @@ def recast_record(record, root, args):
     stats.update(audio_turns=n, wait_audio_turns=waits, direct_audio_turns=n-waits,
                  speaker_change_turns=len(changes), speaker_change_markers=expected.count(SPK_CHANGE),
                  open_ended_rows=int(open_end), terminal_periods_removed=int(stripped),
-                 switch_deferred_turns=0, punctuation_deferred_turns=0)
+                 switch_deferred_turns=len(deferred), punctuation_deferred_turns=0)
     covered = 0
     gaps = []
     for stamp in sorted(record["timestamps"], key=lambda t: t["start_ms"]):
@@ -188,7 +238,7 @@ def main(argv=None):
     report = dict(input=str(args.input.resolve()), number_format=args.number_format, release_on="source-segment",
                   kept=kept, rejected=bad, chunk_ms=[1000], by_chunk_ms={"1000": stats},
                   longest_unannotated_gap=longest, protocol="speaker", tail_policy=args.tail_policy,
-                  speaker_change_rule="language_or_speaker")
+                  speaker_change_rule="language_or_speaker", switch_delay_from_onset_turns=1)
     if args.continuation_gap_ms is not None:
         report["continuation_gap_ms"] = args.continuation_gap_ms
     with summary.open("x", encoding="utf-8") as f:
