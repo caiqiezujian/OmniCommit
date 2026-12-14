@@ -50,7 +50,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
 
     run = Mock(side_effect=lambda *a, **kw: request_event("test_event"))
     monkeypatch.setattr(uvicorn, "run", run)
-    expected_audio_seconds = 16.0 if protocol == "speaker" and "--no-speaker-delay" not in extra else 8.0
+    expected_audio_seconds = 24.0 if protocol == "speaker" and "--no-speaker-delay" not in extra else 8.0
 
     def inspect(factory, options, **limits):
         assert "idle_timeout_seconds" not in limits
@@ -93,8 +93,8 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
 
 
 @pytest.mark.parametrize("enabled, max_packet_seconds, protocol, delay, expected_seconds", [
-    (True, 8, "speaker", True, 16),
-    (False, 8, "auto", True, 16),
+    (True, 8, "speaker", True, 24),
+    (False, 8, "auto", True, 24),
     (True, 8, "speaker", False, 8),
     (False, 8, "plain", True, 8),
     (True, 3, "explicit", True, 8),

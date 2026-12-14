@@ -14,6 +14,7 @@ CANDIDATE_LABELS = {
     "repetition": "跨轮重复重推",
     "recovery": "连续WAIT恢复",
     "wait_review": "连续WAIT复核",
+    "speaker_probe": "换人预判",
     "speaker_merge": "换人合并解码",
     "speaker_incremental": "换人增量解码",
     "speaker_fallback": "换人回退单包解码",
@@ -29,7 +30,7 @@ class DebugBackend:
         self.callback = callback
         self.length_observer = length_observer
         self.call_observer = call_observer
-        self.first_call_kind = first_call_kind
+        self.next_kind = first_call_kind
         self.saw_length = False
         self.primary_attempts = 0
         self.forced_attempts = 0
@@ -56,11 +57,8 @@ class DebugBackend:
                 logger.exception("Failed to summarize ASR model call")
 
     def generate(self, messages, audios):
-        kind = self.first_call_kind
-        if self.primary_attempts and kind in ("speaker_merge", "speaker_incremental"):
-            kind = "speaker_fallback"
-        elif self.primary_attempts:
-            kind = "retry" if self.saw_length else "wait_review"
+        kind = self.next_kind or ("retry" if self.saw_length else "wait_review")
+        self.next_kind = None
         self.primary_attempts += 1
         return self._call(messages, audios, kind, prefix="")
 

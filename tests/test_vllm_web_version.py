@@ -71,7 +71,7 @@ def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(
     (tmp_path / "omnicommit_tokens.json").write_text('{"token_ids":{"<|WAIT|>":42}}', encoding="utf-8")
     engine_factory = partial(create_async_engine, collect_request_metrics=collect_metrics)
     backend = VLLMBackend(tmp_path, engine_factory=engine_factory, manifest_validator=lambda *a: {"<|WAIT|>"},
-                          max_audio_turns=60, max_audio_seconds=1, max_batch_size=4, **options)
+                          max_audio_turns=60, max_audio_seconds=24, max_batch_size=4, **options)
     sync_llm.assert_not_called()
     native.from_engine_args.assert_called_once_with(args_cls.return_value)
     assert backend.llm is native.from_engine_args.return_value
@@ -81,7 +81,7 @@ def test_http_engine_uses_async_args_and_keeps_multimodal_sampling(
     assert backend.enforce_eager is (resolved if resolved is not None else args["enforce_eager"])
     assert backend.cudagraph_mode == graph_mode
     assert args["max_num_seqs"] == 4 and args["enable_prefix_caching"]
-    assert args["limit_mm_per_prompt"]["audio"] == {"count": 60, "length": 16000}
+    assert args["limit_mm_per_prompt"]["audio"] == {"count": 60, "length": 3 * 8 * 16000}
     assert sampling.call_args.kwargs["output_kind"] == 2
     assert sampling.call_args.kwargs["stop_token_ids"] == [12, 13, 42]
     counter.assert_called_once_with(backend.llm.vllm_config.model_config, tokenizer, mm_processor_cache=None)

@@ -38,7 +38,7 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
     options = ASRStreamOptions(protocol="speaker", chunk_seconds=1., enable_recovery=True)
     marked = SPK_CHANGE in candidate
     if marked:
-        replies[-1] = candidate + "nine"  # The review audio and packet 9 form one input.
+        replies.append(candidate + "nine")  # Probe packet 9, then re-decode it with the review audio.
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     with TestClient(app) as client:
         for i in range(1, 10):
@@ -58,13 +58,16 @@ def test_wait_review_journal_and_next_http_prompt(tmp_path, candidate, status):
     if SPK_CHANGE in candidate:
         assert rows[7]["说话人切换"] == {"连续WAIT复核": SPK_CHANGE + "eight", "本步采纳": SPK_CHANGE + "eight"}
     calls = [r for r in read_archive(tmp_path) if r["event"] == "model_call"]
-    assert [r["turn"] for r in calls] == [*range(1, 9), 8, 9]
-    assert [r["kind"] for r in calls] == ["primary"] * 8 + ["wait_review", "speaker_merge" if marked else "primary"]
+    assert [r["turn"] for r in calls] == [*range(1, 9), 8, 9] + ([9] if marked else [])
+    assert [r["kind"] for r in calls] == ["primary"] * 8 + ["wait_review"] + (
+        ["speaker_probe", "speaker_merge"] if marked else ["primary"])
     assert calls[8]["prefix"] == "" and calls[8]["audio_samples"] == [5 * 16000]
     assert [m["content"] for m in calls[8]["messages"] if m["role"] == "assistant"] == []
     previous = [m["content"] for m in calls[9]["messages"] if m["role"] == "assistant"]
     if marked:
-        assert calls[9]["audio_samples"] == [6 * 16000] and previous == []
+        assert calls[9]["audio_samples"] == [5 * 16000, 16000] and previous == [candidate]
+        assert calls[10]["audio_samples"] == [6 * 16000]
+        assert not any(m["role"] == "assistant" for m in calls[10]["messages"])
     else:
         assert len(calls[9]["audio_samples"]) == (2 if status == "accepted" else 9)
         assert previous == ([candidate] if status == "accepted" else replies[:3] + [WAIT] * 5)
@@ -237,7 +240,7 @@ def test_empty_direct_returns_wait_and_preserves_the_next_http_prefix(tmp_path, 
 def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
     valid = DIRECT + "甲说。" + SPK_CHANGE + "乙说。"
     raw = valid + SPK_CHANGE + " "
-    replies = [WAIT] * 3 + [raw, valid + "继续。", WAIT]
+    replies = [WAIT] * 3 + [raw, DIRECT + "继续。", valid + "继续。", WAIT]
     options = ASRStreamOptions(protocol="speaker", chunk_seconds=.5, enable_recovery=False)
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path, event_log_mode="detailed")
     with TestClient(app) as client:
@@ -250,7 +253,8 @@ def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
         assert post_samples(client, np.zeros(STEP, dtype="f4")).json() == {"src": ""}
         assert client.post(URL + "/end").json() == {"src": ""}
     trace = read_archive(tmp_path)
-    call, = for_request(trace, followup, "model_call")
+    probe, call = for_request(trace, followup, "model_call")
+    assert [m["content"] for m in probe["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [valid]
     assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [DIRECT + "甲说。"]
     assert call["audio_samples"] == [STEP] * 5
     last = [r for r in trace if r["event"] == "model_call"][-1]
@@ -274,11 +278,11 @@ def test_readable_prefix_distinguishes_omitted_wait_from_wait_and_bounds_history
 
 def test_mid_chunk_marker_journal_separates_primary_history_from_http_text(tmp_path):
     marked, shared = DIRECT + SPK_CHANGE + "我", DIRECT + "清楚" + SPK_CHANGE + "明白"
-    replies = [marked, marked + "说", shared, WAIT]
+    replies = [marked, DIRECT + "说", marked + "说", shared, WAIT, WAIT]
     options = ASRStreamOptions(protocol="speaker", chunk_seconds=1, enable_recovery=False)
     app = create_app(lambda: ReplayBackend(replies), options, debug_dir=tmp_path)
     with TestClient(app) as client:
-        for expected in ["", SPK_CHANGE + "我说", "清楚", SPK_CHANGE + "明白"]:
+        for expected in ["", SPK_CHANGE + "我说", "清楚", "", SPK_CHANGE + "明白"]:
             assert post_samples(client, np.zeros(16000, dtype="f4")).json()["src"] == expected
     rows = read_events(next(tmp_path.rglob("events.jsonl")))
     third = [r for r in rows if r.get("包") == 3]
@@ -288,12 +292,19 @@ def test_mid_chunk_marker_journal_separates_primary_history_from_http_text(tmp_p
     assert decision["本次返回正文"] == third[-1]["src"] == "清楚"
     fourth, = [r for r in rows if r.get("包") == 4 and r["事件"] == "逐轮"]
     call, = fourth["实际模型调用"]
-    assert call["方式"] == "换人增量解码" and call["本次待识别音频_s"] == [3, 4]
+    assert call["方式"] == "换人预判" and call["本次待识别音频_s"] == [3, 4]
     assert call["最近前置音频和回复"] == [
         {"轮": 2, "音频_s": [0, 2], "回复": marked + "说"},
-        {"轮": 3, "音频_s": [2, 3], "回复": DIRECT + "清楚"}]
+        {"轮": 3, "音频_s": [2, 3], "回复": shared}]
     assert fourth["本步写入模型历史"] == {"音频_s": [3, 4], "回复": WAIT}
-    released, = [r for r in rows if r.get("包") == 4 and r["事件"] == "换人回包"]
+    delayed, = [r for r in rows if r.get("包") == 4 and r["事件"] == "换人回包"]
+    assert delayed["本包结束后暂存"] == SPK_CHANGE + "明白"
+    assert "释放的暂存正文" not in delayed
+    fifth, = [r for r in rows if r.get("包") == 5 and r["事件"] == "逐轮"]
+    call, = fifth["实际模型调用"]
+    assert call["方式"] == "换人增量解码" and call["本次待识别音频_s"] == [3, 5]
+    assert call["最近前置音频和回复"][-1] == {"轮": 3, "音频_s": [2, 3], "回复": DIRECT + "清楚"}
+    released, = [r for r in rows if r.get("包") == 5 and r["事件"] == "换人回包"]
     assert released["恢复的历史回复"] == shared
 
 

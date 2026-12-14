@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 from .http_repetition import RepeatedTurns
-from .protocol import SPK_CHANGE
+from .protocol import DIRECT, SPK_CHANGE
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,21 @@ class PendingSpeaker:
     opening: str  # Already sent, possibly including several speakers.
     text: str     # Includes the last speaker marker.
     before: SpeakerState
+    waited: bool = False
+
+    @property
+    def full_reply(self):
+        return DIRECT + self.opening + self.text
+
+    @property
+    def history_size(self):
+        """The boundary turn and, at most, one real model WAIT."""
+        return 2 if self.waited else 1
+
+    @property
+    def merge_count(self):
+        """Count prior waves to replace. Never replay the already-sent opening."""
+        return self.history_size - int(bool(self.opening))
 
     @property
     def mode(self):

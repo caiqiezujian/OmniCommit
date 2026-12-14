@@ -54,6 +54,15 @@ class TurnJournal:
         return [{**call, **{k: timing[k] for k in keys if k in timing}}
                 for call, timing in zip(self.calls, decodes)]
 
+    def _audio_interval(self, kind):
+        if kind == "wait_review":
+            return [round(self.session.wait_review_start_seconds, 7), self.interval[1]]
+        if kind in ("speaker_merge", "speaker_incremental"):
+            count = self.session.pending_speaker.merge_count
+            if count:
+                return [round(self.session.history[-count].start, 7), self.interval[1]]
+        return self.interval
+
     def observe_call(self, kind, messages, audios, prefix, raw, error):
         """Read the actual backend inputs, including shortened history and omitted replies."""
         by_audio = {id(t.audio): t for t in self.session.history}
@@ -70,14 +79,10 @@ class TurnJournal:
             history.append(turn)
             following = messages[i + 1]
             replies.append(following["content"] if following["role"] == "assistant" else None)
-        interval = self.interval
-        if kind == "wait_review":
-            interval = [round(self.session.wait_review_start_seconds, 7), self.interval[1]]
-        elif kind == "speaker_merge":
-            interval = [round(self.session.history[-1].start, 7), self.interval[1]]
+        interval = self._audio_interval(kind)
         label = {"primary": "当前分块首解", "retry": "缩短前置音频重试", "repetition": "重复正文重试",
                  "speaker_merge": "换人合并解码", "speaker_fallback": "换人回退单包解码",
-                 "speaker_incremental": "换人增量解码",
+                 "speaker_probe": "换人预判", "speaker_incremental": "换人增量解码",
                  "wait_review": "连续WAIT复核", "recovery": "连续WAIT恢复"}[kind]
         call = {"方式": label, "本次待识别音频_s": interval, **history_log_fields(history, replies=replies),
                 "模型原始输出": raw}
@@ -124,8 +129,8 @@ class TurnJournal:
             fields["复核方式"] = "merged_audio"
             start = self.session.wait_review_start_seconds
             fields["复核音频_s"] = [round(start, 7), self.interval[1]]
-        if kind == "speaker_merge":
-            fields["换人合并音频_s"] = [round(self.session.history[-1].start, 7), self.interval[1]]
+        if kind in ("speaker_merge", "speaker_incremental") and self.session.pending_speaker.merge_count:
+            fields["换人合并音频_s"] = self._audio_interval(kind)
         if prefix:
             fields["预填前缀"] = prefix
         last_spoken = next((reply for reply in reversed(replies) if reply["文本"] != WAIT), None)

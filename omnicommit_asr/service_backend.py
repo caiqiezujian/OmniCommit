@@ -51,10 +51,10 @@ def build_backend(args, *, engine_factory=None):
     from .runtime.stream_cli import build_backend as load_backend
     options = {}
     if hasattr(args, "max_packet_seconds"):
-        # The HTTP upload and WAIT review limits stay at 8 s. A speaker
-        # re-decode can combine that full window with another 8 s packet.
+        # Only speaker re-decoding may combine the initial audio (including
+        # an 8 s WAIT review), one WAIT packet and the next packet.
         joint_speaker = getattr(args, "speaker_delay", False) and args.protocol in ("speaker", "auto")
-        options["max_audio_item_seconds"] = 16.0 if joint_speaker else 8.0
+        options["max_audio_item_seconds"] = 24.0 if joint_speaker else 8.0
     elif getattr(args, "enable_recovery", False):
         options["max_audio_item_seconds"] = args.chunk_seconds * args.recovery_wait_turns
     return load_backend(args, manifest_validator=validate_manifest, engine_factory=engine_factory, **options)
