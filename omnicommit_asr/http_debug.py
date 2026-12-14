@@ -73,7 +73,11 @@ class TurnJournal:
         interval = self.interval
         if kind == "wait_review":
             interval = [round(self.session.wait_review_start_seconds, 7), self.interval[1]]
+        elif kind == "speaker_merge":
+            interval = [round(self.session.history[-1].start, 7), self.interval[1]]
         label = {"primary": "当前分块首解", "retry": "缩短前置音频重试", "repetition": "重复正文重试",
+                 "speaker_merge": "换人合并解码", "speaker_fallback": "换人回退单包解码",
+                 "speaker_incremental": "换人增量解码",
                  "wait_review": "连续WAIT复核", "recovery": "连续WAIT恢复"}[kind]
         call = {"方式": label, "本次待识别音频_s": interval, **history_log_fields(history, replies=replies),
                 "模型原始输出": raw}
@@ -120,6 +124,8 @@ class TurnJournal:
             fields["复核方式"] = "merged_audio"
             start = self.session.wait_review_start_seconds
             fields["复核音频_s"] = [round(start, 7), self.interval[1]]
+        if kind == "speaker_merge":
+            fields["换人合并音频_s"] = [round(self.session.history[-1].start, 7), self.interval[1]]
         if prefix:
             fields["预填前缀"] = prefix
         last_spoken = next((reply for reply in reversed(replies) if reply["文本"] != WAIT), None)
@@ -322,6 +328,7 @@ def turn_fields(result):
         reason = repetition.get("reason")
         if reason:
             decision["原因"] = {"still_repeated": "重推仍只重复原句", "no_text": "重推无正文",
+                               "speaker_pending": "换人待发期间保留原历史，拦截重复正文",
                                "retry_already_used": "本轮已做过解码重试"}.get(reason, reason)
         row["重复处理"] = decision
     recovery = result.get("recovery")

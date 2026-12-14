@@ -16,6 +16,7 @@ import pytest
 
 @pytest.mark.parametrize("protocol, extra, expected_budgets, expected_forced, expected_repeats", [
     ("speaker", [], (64, 4352), 64, 10),
+    ("speaker", ["--no-speaker-delay"], (64, 4352), 64, 10),
     ("explicit", ["--max-new-tokens", "768", "--max-context-tokens", "4608", "--response-timeout-ms", "900",
                   "--event-log-mode", "detailed", "--repetition-turns", "4", "--idle-timeout-seconds", "600",
                   "--save-wait-audio", "--recovery-wait-seconds", "3",
@@ -49,6 +50,7 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
 
     run = Mock(side_effect=lambda *a, **kw: request_event("test_event"))
     monkeypatch.setattr(uvicorn, "run", run)
+    expected_audio_seconds = 16.0 if protocol == "speaker" and "--no-speaker-delay" not in extra else 8.0
 
     def inspect(factory, options, **limits):
         assert "idle_timeout_seconds" not in limits
@@ -62,12 +64,13 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
         assert limits["event_log_mode"] == ("detailed" if "--event-log-mode" in extra else "readable")
         assert limits["save_wait_audio"] == ("--save-wait-audio" in extra)
         assert limits["speaker_delay_enabled"] == ("--no-speaker-delay" not in extra)
+        assert limits["max_packet_seconds"] == 8.0
         adapter = factory()
         try:
             assert adapter.scheduling_mode == "async_llm" and adapter.max_batch_size == 6
             assert adapter.forced_max_new_tokens == expected_forced
             assert adapter.repeat_early_stop_count == expected_repeats
-            assert adapter.max_audio_seconds == 8.0
+            assert adapter.max_audio_seconds == expected_audio_seconds
         finally:
             adapter.close()
         return "app"
@@ -82,27 +85,30 @@ def test_http_launcher_uses_trained_protocol_and_sizes_model_for_batching(
     factory = engine.call_args.kwargs["engine_factory"]
     assert factory.func is vllm_backend.create_async_engine and factory.keywords["collect_request_metrics"] is True
     assert engine.call_args.kwargs["max_audio_turns"] == 60
-    assert engine.call_args.kwargs["max_audio_seconds"] == 8.0
+    assert engine.call_args.kwargs["max_audio_seconds"] == expected_audio_seconds
     assert engine.call_args.kwargs["max_batch_size"] == 6
     assert engine.call_args.kwargs["enforce_eager"] is ("--no-enforce-eager" not in extra)
     run.assert_called_once_with("app", host="127.0.0.1", port=18892, workers=1)
     assert json.loads(request_log.read_text(encoding="utf-8"))["event"] == "test_event"
 
 
-@pytest.mark.parametrize("enabled, max_packet_seconds, expected_seconds", [
-    (True, 8, 8),
-    (False, 8, 8),
-    (True, 3, 8),
-    (True, None, 2.5),
-    (False, None, 0),
+@pytest.mark.parametrize("enabled, max_packet_seconds, protocol, delay, expected_seconds", [
+    (True, 8, "speaker", True, 16),
+    (False, 8, "auto", True, 16),
+    (True, 8, "speaker", False, 8),
+    (False, 8, "plain", True, 8),
+    (True, 3, "explicit", True, 8),
+    (True, None, "speaker", True, 2.5),
+    (False, None, "speaker", True, 0),
 ])
 def test_backend_reserves_separate_web_and_http_audio_capacity(
-        enabled, max_packet_seconds, expected_seconds, monkeypatch):
+        enabled, max_packet_seconds, protocol, delay, expected_seconds, monkeypatch):
     from omnicommit_asr import service_backend
     from omnicommit_asr.runtime import stream_cli
 
     monkeypatch.setattr(stream_cli, "build_backend", lambda args, **options: options)
-    args = SimpleNamespace(chunk_seconds=.5, enable_recovery=enabled, recovery_wait_turns=5)
+    args = SimpleNamespace(chunk_seconds=.5, enable_recovery=enabled, recovery_wait_turns=5,
+                           protocol=protocol, speaker_delay=delay)
     if max_packet_seconds is not None:
         args.max_packet_seconds = max_packet_seconds
     assert service_backend.build_backend(args).get("max_audio_item_seconds", 0) == expected_seconds

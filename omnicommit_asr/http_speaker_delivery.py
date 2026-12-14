@@ -1,25 +1,39 @@
-"""HTTP-only speaker delivery; keep at most the last marked span for one packet."""
+"""One unconfirmed speaker per HTTP meeting. No waveform or word-level cuts."""
 from dataclasses import dataclass
-from typing import Optional
 
+from .http_repetition import RepeatedTurns
 from .protocol import SPK_CHANGE
 
 
-@dataclass
-class SpeakerOutbox:
-    text: str = ""
-    source_packet: Optional[int] = None
+@dataclass(frozen=True)
+class SpeakerState:
+    """Text guards just before the replaceable audio/reply pair."""
+    tail: str
+    repeats: RepeatedTurns
 
-    def deliver(self, body, packet, *, flush=False):
-        previous = self.text
-        opening, marker, last = body.rpartition(SPK_CHANGE)
-        if marker and not flush:
-            if not opening.strip():
-                marker = opening + marker
-                opening = ""
-            self.text = marker + last
-            self.source_packet = packet
-            return previous + opening
-        self.text = ""
-        self.source_packet = None
-        return previous + body
+
+@dataclass(frozen=True)
+class PendingSpeaker:
+    source_packet: int
+    turn: int
+    opening: str  # Already sent, possibly including several speakers.
+    text: str     # Includes the last speaker marker.
+    before: SpeakerState
+
+    @property
+    def mode(self):
+        return "incremental" if self.opening else "merge"
+
+
+def split_speakers(body, *, continuing):
+    """Return (ready, pending). Only a genuinely later marker can delay again."""
+    if continuing and not body.lstrip().startswith(SPK_CHANGE):
+        # The first words complete the previously deferred speaker. Carry over
+        # the boundary, but never prepend that speaker's tentative words.
+        body = SPK_CHANGE + body
+    opening, marker, last = body.rpartition(SPK_CHANGE)
+    if not marker:
+        return body, ""
+    if not opening.strip():
+        return (body, "") if continuing else ("", body)
+    return opening, marker + last

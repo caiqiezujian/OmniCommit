@@ -36,7 +36,8 @@ def main(argv=None):
     parser.add_argument("--discard-seconds", type=float, default=ASRStreamOptions.discard_seconds)
     parser.add_argument("--protocol", choices=("auto", "speaker", "plain", "explicit"), default="auto")
     parser.add_argument("--speaker-delay", action=argparse.BooleanOptionalAction, default=True,
-                        help="Return ready speaker spans together. Hold a new speaker's last span until the next packet.")
+                        help="Defer only the last speaker for one packet. Merge audio for a lone leading "
+                             "change, otherwise keep the sent prefix and decode incrementally.")
     parser.add_argument("--recovery", action=argparse.BooleanOptionalAction, default=False,
                         help="Review consecutive WAIT audio in independent whole-packet windows")
     parser.add_argument("--recovery-wait-seconds", type=float, default=5.0,

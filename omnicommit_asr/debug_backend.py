@@ -14,6 +14,9 @@ CANDIDATE_LABELS = {
     "repetition": "跨轮重复重推",
     "recovery": "连续WAIT恢复",
     "wait_review": "连续WAIT复核",
+    "speaker_merge": "换人合并解码",
+    "speaker_incremental": "换人增量解码",
+    "speaker_fallback": "换人回退单包解码",
 }
 
 
@@ -54,7 +57,9 @@ class DebugBackend:
 
     def generate(self, messages, audios):
         kind = self.first_call_kind
-        if self.primary_attempts:
+        if self.primary_attempts and kind in ("speaker_merge", "speaker_incremental"):
+            kind = "speaker_fallback"
+        elif self.primary_attempts:
             kind = "retry" if self.saw_length else "wait_review"
         self.primary_attempts += 1
         return self._call(messages, audios, kind, prefix="")

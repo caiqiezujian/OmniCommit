@@ -39,6 +39,12 @@ class RepeatedTurns:
         self.phrase = ()
         self.turns.clear()
 
+    def copy(self):
+        saved = RepeatedTurns(self.threshold)
+        saved.phrase = self.phrase
+        saved.turns = self.turns.copy()
+        return saved
+
     def observe(self, number, display_text):
         phrase = phrase_key(display_text)
         if not phrase:

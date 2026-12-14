@@ -32,7 +32,7 @@ from .http_logging import request_event
 from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
 from .http_vllm import capture_decode_timings
 from .http_repetition import DEFAULT_REPETITION_TURNS, RepeatedTurns, phrase_key, wait_review_rejection
-from .http_speaker_delivery import SpeakerOutbox
+from .http_speaker_delivery import PendingSpeaker, SpeakerState, split_speakers
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 from .recovery import merge_wait_audio
 from .runtime.streaming import ContextBudgetError, GenerationTruncated, SAMPLE_RATE
@@ -87,6 +87,7 @@ class HTTPStreamSession(MeetingStreamSession):
         self._sliding_wait_review = False
         self.wait_review_start_seconds = None
         self.failed_wait_review = None
+        self.pending_speaker = None
 
     def _parse_generation(self, generated, end_of_audio):
         raw = generated["text"] if isinstance(generated, dict) else generated
@@ -122,8 +123,10 @@ class HTTPStreamSession(MeetingStreamSession):
         waiting["output_guard"] = guard
         return waiting
 
-    def step(self, *args, **kwargs):
+    def step(self, *args, speaker_packet=None, **kwargs):
         self.wait_review_start_seconds = None
+        delayed = speaker_packet is not None and self.protocol.speaker_changes
+        before = self._speaker_state() if delayed else None
         try:
             result = super().step(*args, **kwargs)
         except Exception:
@@ -132,6 +135,8 @@ class HTTPStreamSession(MeetingStreamSession):
         if result["event"] != "audio":
             self._reset_review_window()
             return result
+        if delayed:
+            self._deliver_speaker(result, speaker_packet, before)
         self._thank_you_wait_turn = (result["turn"]
                                      if result.get("output_guard", {}).get("reason") == "exact_thank_you"
                                      else None)
@@ -149,9 +154,142 @@ class HTTPStreamSession(MeetingStreamSession):
     def close(self):
         self._reset_review_window()
         self.failed_wait_review = None
+        self.pending_speaker = None
         super().close()
 
+    def _speaker_state(self):
+        return SpeakerState(self.committed_tail, self.repeated_turns.copy())
+
+    def _set_speaker_state(self, state, number=None, body=None):
+        # Replacing a reply must also replace its evidence for both text guards.
+        self._text_tail = state.tail
+        self.repeated_turns = state.repeats.copy()
+        if body:
+            self._text_tail = (state.tail + body.replace(SPK_CHANGE, " "))[-2048:]
+            self.repeated_turns.observe(number, body.replace(SPK_CHANGE, ""))
+
+    def _restore_pending(self):
+        pending = self.pending_speaker
+        if not self.history or self.history[-1].number != pending.turn:
+            return
+        body = pending.opening + pending.text
+        self.history[-1].reply = DIRECT + body
+        self._set_speaker_state(pending.before, pending.turn, body)
+
+    def flush_speaker(self):
+        """A pause can resume on this same history, so commit the released words."""
+        if not self.pending_speaker:
+            return ""
+        self._restore_pending()
+        text = self.pending_speaker.text
+        self.pending_speaker = None
+        return text
+
+    def _deliver_speaker(self, result, packet, before):
+        previous = self.pending_speaker
+        body = result["text"].removeprefix(DIRECT) if result["action"] == "DIRECT" else ""
+        if not previous and SPK_CHANGE not in body:
+            return
+        decision = result.setdefault("speaker_delivery", {})
+        continuing = decision.get("accepted", False)
+        if continuing and previous.mode == "merge":
+            before = previous.before
+        elif "_restored_state" in result:
+            before = result.pop("_restored_state")
+        elif result.get("repetition", {}).get("history_cropped"):
+            before = SpeakerState("", RepeatedTurns(self.repeated_turns.threshold))
+
+        # Some checkpoints replay the *entire* previous marked hypothesis.
+        # Never drop a single overlapping word, or require B to match a draft.
+        visible = body
+        if (continuing and previous.opening
+                and body.startswith(previous.opening + previous.text)):
+            visible = body[len(previous.opening):]
+            decision["echo_removed"] = previous.opening
+        ready, held = split_speakers(visible, continuing=continuing)
+        decision["src"] = (previous.text if previous and not continuing else "") + ready
+        self.pending_speaker = None
+        if held:
+            self.pending_speaker = PendingSpeaker(packet, self.turn_count, ready, held, before)
+        if body:
+            # A lone opening is provisional until replaced by joint audio.
+            # For A + change + B, the full audio stays paired with A alone.
+            kept = ready or held
+            if kept != body:
+                self.history[-1].reply = DIRECT + kept
+                self._set_speaker_state(before, self.turn_count, kept)
+
+    def speaker_mode(self, samples):
+        pending = self.pending_speaker
+        if not pending:
+            return None
+        if not self.history or self.history[-1].number != pending.turn:
+            return "fallback"
+        last = self.history[-1]
+        if abs(last.end - self.heard_seconds) > 1e-8:
+            return "fallback"
+        total = round((last.end - last.start) * SAMPLE_RATE) + samples
+        if (self.options.context_policy == "window"
+                and total > round(self.options.window_seconds * SAMPLE_RATE)):
+            return "fallback"
+        if pending.mode == "merge":
+            limit = getattr(self.backend, "max_audio_seconds", None) or 2 * self.max_input_seconds
+            if total > round(limit * SAMPLE_RATE):
+                return "fallback"
+        elif self.options.context_policy == "window" and self._audio_slots() < 2:
+            return "fallback"
+        return pending.mode
+
+    def _decode_speaker(self, history, pcm, source_samples):
+        """Resolve the previous boundary before considering any new ones."""
+        pending = self.pending_speaker
+        mode = self.speaker_mode(source_samples)
+        info = {"mode": mode, "accepted": False}
+        if mode == "fallback":
+            info["reason"] = "原音频已不连续或超出上下文容量"
+        else:
+            joint = mode == "merge"
+            previous = self.history[-1]
+            if joint:
+                audio = merge_wait_audio([previous], pcm, source_samples)
+                info["start_seconds"] = previous.start
+            try:
+                if joint:
+                    generated, parsed = self._generate_turn(history[:-1], audio, False)
+                else:
+                    generated, parsed = self._generate_turn(history, pcm, False)
+            except Exception as exc:
+                if isinstance(exc, MemoryError) or not getattr(self.backend, "ready", True):
+                    raise
+                info["reason"] = exception_message(exc)
+            else:
+                if joint and parsed["action"] == "DIRECT":
+                    self._set_speaker_state(pending.before)
+                generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
+                if parsed["action"] == "DIRECT":
+                    info["accepted"] = True
+                    if joint:
+                        parsed["_speaker_audio"] = audio
+                else:
+                    self._restore_pending()
+                    info["reason"] = "本轮WAIT，释放原暂存"
+                parsed.update(speaker_delivery=info, primary_model_wait=False)
+                return generated, parsed, history
+
+        # Failed joint/incremental attempt: put the original words back before
+        # decoding only the new packet. Never chain into a WAIT or repetition retry.
+        self._restore_pending()
+        restored = self._speaker_state()
+        if self.options.context_policy == "window":
+            history = self._reserve_audio_slot(history)
+        generated, parsed, history = self._decode_turn(history, pcm, False, single_attempt=True)
+        generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
+        parsed.update(speaker_delivery=info, _restored_state=restored, primary_model_wait=False)
+        return generated, parsed, history
+
     def _decode_live_audio(self, history, pcm, source_samples):
+        if self.pending_speaker:
+            return self._decode_speaker(history, pcm, source_samples)
         sliding = self._sliding_wait_review
         primary_wait = False
         if sliding:
@@ -242,6 +380,10 @@ class HTTPStreamSession(MeetingStreamSession):
         return generated, primary
 
     def _append_audio_turn(self, turn, parsed):
+        joint = parsed.pop("_speaker_audio", None)
+        if joint is not None:
+            self.history[-1] = replace(turn, start=parsed["speaker_delivery"]["start_seconds"], audio=joint)
+            return
         review_audio = parsed.pop("_merged_review_audio", None)
         if self._sliding_wait_review:
             # Retain original PCM for the next window, never the overlapping merged WAIT.
@@ -276,6 +418,14 @@ class HTTPStreamSession(MeetingStreamSession):
                 "current_turn": number, "history_start_turn": local_history[0].number if local_history else number,
                 "history_cropped": len(local_history) < len(history), "retry_wait_turns": [], "retry_attempted": False,
                 "retry_text": "", "retry_seconds": 0.}
+        if self.pending_speaker:
+            # The prior speaker must still be released. Cropping to the local
+            # WAIT suffix here would remove its original waveform and reply.
+            info.update(status="suppressed", reason="speaker_pending", history_cropped=False,
+                        history_start_turn=history[0].number if history else number)
+            waiting = self._model_reply(WAIT, False)
+            waiting["repetition"] = info
+            return generated, waiting, history
         if "recovery" in parsed:
             # This candidate already used the turn's second decode. Keep the
             # primary WAIT and its full history if the cross-turn guard fires.
@@ -359,24 +509,37 @@ class HTTPStreamSession(MeetingStreamSession):
             self._review_waits.popleft()
             self._sliding_wait_review = False
 
+    def _audio_slots(self):
+        limit = math.ceil(self.options.window_seconds / self.options.chunk_seconds)
+        return min(limit, getattr(self.backend, "max_audio_turns", None) or limit)
+
+    def _reserve_audio_slot(self, history):
+        limit = self._audio_slots()
+        return history[len(history) - limit + 1:] if len(history) >= limit else history
+
     def _history_for_audio(self, duration):
         if self._sliding_wait_review:
             # The independently bounded review window is the entire model input.
             return self.history
         history = super()._history_for_audio(duration)
         if self.options.context_policy == "window":
-            # Frequent short flushes can fill the audio slots before the time window.
-            limit = math.ceil(self.options.window_seconds / self.options.chunk_seconds)
-            limit = min(limit, getattr(self.backend, "max_audio_turns", None) or limit)
-            if len(history) >= limit:
-                return history[len(history) - limit + 1:]
+            mode = self.speaker_mode(round(duration * SAMPLE_RATE))
+            if mode in ("merge", "incremental") and not history:
+                # A normal discard may reach into the boundary packet. Keep
+                # that last whole pair when it and the new input still fit.
+                history = self.history[-1:]
+            if mode != "merge":
+                return self._reserve_audio_slot(history)
         return history
 
-    def _decode_turn(self, history, pcm, end_of_audio):
+    def _decode_turn(self, history, pcm, end_of_audio, *, single_attempt=False):
         if end_of_audio and self._sliding_wait_review:
             # No new audio arrived after the independent window's WAIT.
             return None, self._model_reply(WAIT, True), history
         try:
+            if single_attempt:
+                generated, parsed = self._generate_turn(history, pcm, end_of_audio)
+                return generated, parsed, history
             generated, parsed, selected = super()._decode_turn(history, pcm, end_of_audio)
             if parsed.get("output_guard") or "thank_you_confirmed_after" in parsed:
                 return generated, parsed, history
@@ -606,7 +769,6 @@ class Meeting:
     review_audio_samples: int = 0
     flushed: bool = False
     speaker_delay_enabled: bool = True
-    outbox: SpeakerOutbox = field(default_factory=SpeakerOutbox)
 
     def resume_after_packet_error(self):
         """Discard uncertain context while keeping this meeting's clock, ID and journal."""
@@ -621,6 +783,7 @@ class Meeting:
         fresh.heard_seconds = self.received_samples / SAMPLE_RATE
         fresh._last_gap_end = fresh.heard_seconds
         fresh.last_text_end = old.last_text_end
+        fresh.pending_speaker = old.pending_speaker
         self.session = fresh
         old.close()
         self.consecutive_waits = 0
@@ -670,8 +833,9 @@ class Meeting:
 
     def step(self, trace, audio, *, final_chunk=False):
         session = self.session
+        packet = (trace.packet_number or session.turn_count + 1) if self.speaker_delay_enabled else None
         if trace.archive is None:
-            return session.step(audio, final_chunk=final_chunk)
+            return session.step(audio, final_chunk=final_chunk, speaker_packet=packet)
         turn = session.turn_count + 1
         start_seconds = session.heard_seconds
         backend = session.backend
@@ -682,14 +846,16 @@ class Meeting:
         interval = [round(start_seconds, 7), round(start_seconds + len(audio) / SAMPLE_RATE, 7)]
         journal = TurnJournal(trace, session, turn, interval, review_history=session._review_waits)
         detail = (lambda event, **fields: trace.debug(event, turn=turn, **fields)) if trace.detailed else None
+        kind = "wait_review" if session._sliding_wait_review else "primary"
+        if session.pending_speaker:
+            kind = "speaker_" + session.speaker_mode(len(audio))
         observer = DebugBackend(backend, detail, length_observer=journal, call_observer=journal.observe_call,
-                                first_call_kind="wait_review" if session._sliding_wait_review
-                                else "primary")
+                                first_call_kind=kind)
         session.backend = observer
         started = time.perf_counter()
         try:
             with capture_decode_timings() as decodes:
-                result = session.step(audio, final_chunk=final_chunk)
+                result = session.step(audio, final_chunk=final_chunk, speaker_packet=packet)
         except Exception as exc:
             recovery = session.failed_wait_review
             fields = self.record_turn_audio(trace, turn, audio, model_wait=bool(recovery), recovery=recovery)
@@ -709,14 +875,15 @@ class Meeting:
         if change:
             trace.note("窗口裁剪", include_id=False, **change)
         model_wait = (result["action"] == "WAIT" and "recovery" not in result and "repetition" not in result
+                      and "speaker_delivery" not in result
                       and "output_guard" not in result
                       and result.get("silence_gate", {}).get("decision") != "skip")
         row = turn_fields(result)
+        latest = session.history[-1] if session.history and session.history[-1].number == turn else None
         if observer.marked_candidates:
-            committed = result["text"].removeprefix(DIRECT) if result["action"] == "DIRECT" else ""
+            committed = latest.reply.removeprefix(DIRECT) if latest and result["action"] == "DIRECT" else ""
             row["说话人切换"] = dict(observer.marked_candidates, 本步采纳=committed)
         row["实际模型调用"] = journal.calls_with_timings(decodes)
-        latest = session.history[-1] if session.history and session.history[-1].number == turn else None
         row["本步写入模型历史"] = ({"音频_s": [round(latest.start, 7), round(latest.end, 7)],
                                  "回复": latest.reply} if latest is not None else None)
         row["本轮耗时_ms"] = round((time.perf_counter() - started) * 1000, 1)
@@ -733,15 +900,38 @@ class Meeting:
         trace.debug("turn_finished", turn=turn, turn_result=result, decodes=decodes)
         return result
 
-    def response_text(self, body, trace, *, ending):
+    def response_text(self, body, trace, previous, *, ending, decision):
         if not self.speaker_delay_enabled or not self.session.protocol.speaker_changes:
             return body
-        previous, source_packet = self.outbox.text, self.outbox.source_packet
-        outgoing = self.outbox.deliver(body, trace.packet_number, flush=ending)
-        if trace.archive and (previous or self.outbox.text):
-            trace.note("换人回包", 上次暂存来源包=source_packet, 上次暂存=previous, 本包模型正文=body,
-                       本次返回正文=outgoing, 本包结束后暂存=self.outbox.text,
-                       待发说话段数=int(bool(self.outbox.text)))
+        outgoing = self.session.flush_speaker() if ending else decision.get("src", body)
+        pending = self.session.pending_speaker
+        if trace.archive and (previous or pending):
+            fields = {}
+            if previous:
+                mode = decision.get("mode")
+                if ending:
+                    fields["上次暂存处理"] = "收尾释放"
+                elif decision.get("accepted"):
+                    fields["上次暂存处理"] = "合并音频解码" if mode == "merge" else "增量解码"
+                else:
+                    fields["上次暂存处理"] = "恢复原文"
+                if "reason" in decision:
+                    fields["原因"] = decision["reason"]
+                if "echo_removed" in decision:
+                    fields["跳过已发送前文"] = decision["echo_removed"]
+                if ending or not decision.get("accepted"):
+                    fields["释放的暂存正文"] = previous.text
+                    if previous.opening:
+                        restored = next((t for t in reversed(self.session.history)
+                                         if t.number == previous.turn), None)
+                        if restored:
+                            fields["恢复的历史回复"] = restored.reply
+            if pending:
+                fields["下一包处理"] = "合并音频解码" if pending.mode == "merge" else "保留已发前文增量解码"
+            trace.note("换人回包", 上次暂存来源包=previous.source_packet if previous else None,
+                       上次暂存=previous.text if previous else "", 本包模型正文=body,
+                       本次返回正文=outgoing, 本包结束后暂存=pending.text if pending else "",
+                       待发说话段数=int(bool(pending)), **fields)
         return outgoing
 
     def process(self, audio, ending, trace, silence_ms=None):
@@ -749,6 +939,7 @@ class Meeting:
         turns = []
         body = ""
         code, status, error = 200, "flushed" if ending else "ok", None
+        previous = self.session.pending_speaker
         try:
             if not ending:
                 trace.active_turn = (self.session.turn_count + 1, time.monotonic())
@@ -759,7 +950,8 @@ class Meeting:
                 turns.append(turn)
                 if turn["action"] == "DIRECT":
                     body = turn["text"].removeprefix(self.session.protocol.prefix)
-            text = self.response_text(body, trace, ending=ending)
+            text = self.response_text(body, trace, previous, ending=ending,
+                                      decision=turns[0].get("speaker_delivery", {}) if turns else {})
         except Exception as exc:
             # Preserve a previous packet's pending speaker if this packet failed.
             text = ""
