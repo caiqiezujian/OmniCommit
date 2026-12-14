@@ -46,7 +46,8 @@ def runtime_options(args, options_class=StreamOptions):
     return options_class(**{name: getattr(args, name) for name in names if hasattr(args, name)})
 
 
-def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0, engine_factory=None):
+def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0, engine_factory=None,
+                  vllm_factory=None):
     if args.backend == "replay":
         replies = json.loads(args.replies.read_text(encoding="utf-8")) if args.replies else None
         if replies is not None and not isinstance(replies, list):
@@ -63,7 +64,8 @@ def build_backend(args, *, manifest_validator=None, max_audio_item_seconds=0.0, 
             max_audio_turns = math.ceil(args.max_window_seconds / args.chunk_seconds)
         else:
             max_audio_turns = math.ceil(args.max_context_seconds / args.chunk_seconds) + args.max_speakers + 2
-        return VLLMBackend(
+        factory = vllm_factory or VLLMBackend
+        return factory(
             args.model, max_context_tokens=args.max_context_tokens, max_new_tokens=args.max_new_tokens,
             tensor_parallel_size=args.tensor_parallel_size, gpu_memory_utilization=args.gpu_memory_utilization,
             max_audio_turns=max_audio_turns,

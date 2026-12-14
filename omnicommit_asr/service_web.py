@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -20,11 +21,13 @@ from .http_repetition import DEFAULT_REPETITION_TURNS
 from .runtime.media import MediaCursor, MediaStore
 from .runtime.streaming import SAMPLE_RATE, chunk_milliseconds
 from .service_session import WebStreamSession
+from .web_diagnostics import WebDiagnostics
 from .web_file_transcription import decode_file_turn
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
                max_window_seconds=None, decode_policy="single_pass", packet_seconds=None,
+               max_chunk_ms=8000, web_log_dir=None, save_audio=False, token_logprobs=0, model_path=None,
                max_packet_seconds=8., speaker_delay_enabled=True,
                repetition_turns=DEFAULT_REPETITION_TURNS,
                repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT):
@@ -42,6 +45,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         raise ValueError("Unknown Web decode policy")
     http_mode = decode_policy == "http"
     default_seconds = options.chunk_seconds
+    web_directory = Path(__file__).resolve().parents[1] / "web"
     protocol_settings = {"action_protocol": options.protocol, "decode_policy": decode_policy}
     if http_mode:
         from .web_http_session import WebHTTPSession
@@ -64,6 +68,19 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             gap_recovery=options.enable_recovery and options.protocol in ("speaker", "explicit"),
             recovery_wait_seconds=options.recovery_wait_seconds, recovery_window_seconds=8.,
             recovery_mode="merged_audio")
+    else:
+        if type(max_chunk_ms) is not int or not chunk_milliseconds(default_seconds) <= max_chunk_ms <= 8000:
+            raise ValueError("Invalid Web chunk limit")
+        if web_log_dir is not None:
+            web_log_dir = Path(web_log_dir).resolve()
+            if web_log_dir == web_directory or web_directory in web_log_dir.parents:
+                raise ValueError("Web diagnostics must be stored outside the public Web directory")
+        if save_audio and web_log_dir is None:
+            raise ValueError("Saving audio requires a Web diagnostics directory")
+        protocol_settings.update(diagnostic_logging=web_log_dir is not None,
+                                 save_audio=save_audio, token_logprobs=token_logprobs)
+        if options.context_policy == "window" and default_seconds >= 1:
+            protocol_settings.update(min_chunk_ms=1000, max_chunk_ms=max_chunk_ms)
     executor = ThreadPoolExecutor(max_workers=max_sessions if http_mode else 1,
                                   thread_name_prefix="omnicommit-model")
     active = set()
@@ -91,6 +108,11 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         expiry_task = None
         try:
             backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
+            if "max_chunk_ms" in protocol_settings:
+                capacity_ms = round(getattr(backend, "max_audio_seconds", max_chunk_ms / 1000) * 1000)
+                if capacity_ms < round(default_seconds * 1000):
+                    raise ValueError("Backend cannot decode the configured Web chunk length")
+                protocol_settings["max_chunk_ms"] = min(capacity_ms, max_chunk_ms)
             if http_mode:
                 protocol_settings.update(
                     scheduling_mode=getattr(backend, "scheduling_mode", "synchronous"),
@@ -113,7 +135,6 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     app = FastAPI(lifespan=lifespan)
     app.state.media_store = media_store
-    web_directory = Path(__file__).resolve().parents[1] / "web"
     app.mount("/web", StaticFiles(directory=web_directory), name="web")
 
     @app.get("/")
@@ -144,8 +165,14 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         decode_task = None
         try:
             upload = media_store.reserve()
+            # Compare runs of the same file without retaining the upload or trusting its name.
+            source = hashlib.blake2b(digest_size=16) if not http_mode and web_log_dir is not None else None
             async for chunk in request.stream():
                 upload.append(bytes(chunk))
+                if source is not None:
+                    source.update(chunk)
+            if source is not None:
+                upload.source_id = source.hexdigest()
             # Do not delete files while a cancelled FFmpeg worker is still using them.
             decode_task = asyncio.create_task(asyncio.to_thread(upload.decode))
             result = await asyncio.shield(decode_task)
@@ -182,6 +209,9 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         attempted_source_end = None
         task = None
         admitted = False
+        diagnostics = None
+        raw = binary = None
+        outcome = "disconnected"
 
         try:
             init = await asyncio.wait_for(websocket.receive_json(), timeout=10)
@@ -198,16 +228,19 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 raise ValueError("A file range requires an uploaded file session")
             send_seconds = default_seconds
             if "chunk_ms" in init:
-                if not http_mode:
+                if not http_mode and "max_chunk_ms" not in protocol_settings:
                     raise ValueError("This service uses a fixed chunk length")
                 ms = init["chunk_ms"]
-                if type(ms) is not int or not 1000 <= ms <= round(max_packet_seconds * 1000):
-                    raise ValueError(f"chunk_ms 须为 1000 至 {max_packet_seconds * 1000:g} 的整数")
+                upper_ms = round(max_packet_seconds * 1000) if http_mode else protocol_settings["max_chunk_ms"]
+                if type(ms) is not int or not 1000 <= ms <= upper_ms:
+                    raise ValueError(f"chunk_ms 须为 1000 至 {upper_ms} 的整数")
                 send_seconds = ms / 1000
             window_keys = ("window_seconds", "discard_seconds")
             overrides = {key: init[key] for key in window_keys if key in init}
             if overrides and options.context_policy != "window":
                 raise ValueError("Window settings require the window context policy")
+            if not http_mode:
+                overrides["chunk_seconds"] = send_seconds
             selected = replace(options, **overrides) if overrides else options
             if http_mode and selected.window_seconds < send_seconds:
                 raise ValueError("窗口长度不能小于每包时长。")
@@ -236,6 +269,12 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 session = WebStreamSession(backend, selected)
             active.add(session)
             admitted = True
+            session_info = {}
+            if not http_mode:
+                diagnostics = WebDiagnostics(web_log_dir, save_audio, source_kind)
+                session.diagnostics = diagnostics
+                session_info = await asyncio.to_thread(
+                    diagnostics.start, session, model_path, token_logprobs, cursor, init.get("source_file"))
             await websocket.send_json({"type": "ready", "protocol": "fourth",
                 "chunk_seconds": send_seconds,
                 **({"packet_plan_ms": plan} if plan else {}),
@@ -248,7 +287,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                             "verified": "Verified watermarks required before safe context eviction"}[options.context_policy],
                 "automatic_reference": "disabled",
                 "auto_reference": "disabled",
-                **settings, **protocol_settings})
+                **settings, **protocol_settings, **session_info})
             while True:
                 # HTTP meetings and file playback can stay paused until explicit end/disconnect.
                 receive = websocket.receive()
@@ -282,6 +321,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         if not flush_only and cursor is not None and not cursor.finished:
                             raise ValueError("Drain the played file audio before ending")
                         if not flush_only and cursor is not None and session.turn_count == 0:
+                            outcome = "empty"
                             await websocket.send_json({"type": "file_end_empty", "heard_seconds": 0,
                                                        "source_heard_seconds": source_heard})
                             break
@@ -336,17 +376,22 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                     attempted_source_end = None
                 result["new_segments"] = []
                 result["service_seconds"] = time.perf_counter() - submitted
+                if diagnostics is not None:
+                    await asyncio.to_thread(diagnostics.record, result, raw if cursor is not None else binary)
                 if cursor is not None:
                     result["file_complete"] = cursor.finished
                     if include_turn_audio and raw is not None:
                         # MediaCursor's exact 16 kHz PCM16, before the model pads a short final turn.
                         result["audio_pcm16_b64"] = base64.b64encode(raw).decode("ascii")
+                if result["event"] == "end_of_audio":
+                    outcome = "completed"
                 await websocket.send_json(dict(result, type="result"))
                 if result["event"] == "end_of_audio":
                     break
         except WebSocketDisconnect:
             pass
         except Exception as exc:
+            outcome = "error"
             try:
                 failure = {"type": "error", "error": str(exc),
                     "heard_seconds": session.heard_seconds if session else 0,
@@ -355,6 +400,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                     failure["source_heard_seconds"] = source_heard
                     if attempted_source_end is not None:
                         failure.update(source_start_seconds=source_heard, source_end_seconds=attempted_source_end)
+                if diagnostics is not None:
+                    await asyncio.to_thread(diagnostics.error, failure, raw if cursor is not None else binary, exc)
                 await websocket.send_json(failure)
             except Exception:
                 pass
@@ -373,6 +420,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 media_store.discard(upload.media_id)
             if admitted:
                 active.discard(session)
+            if diagnostics is not None:
+                await asyncio.to_thread(diagnostics.finish, outcome)
             try:
                 await websocket.close()
             except Exception:
@@ -402,8 +451,8 @@ def serve_web(parser, args, backend_factory, options, app_factory):
         parser.error(str(exc))
     import uvicorn
     app = app_factory(backend_factory, options, max_sessions=args.max_sessions)
-    packet_limit = args.max_packet_seconds if getattr(args, "decode_policy", None) == "http" else options.chunk_seconds
-    max_ms = round(packet_limit * 1000)
+    max_ms = (round(args.max_packet_seconds * 1000) if getattr(args, "decode_policy", None) == "http"
+              else getattr(args, "max_chunk_ms", round(options.chunk_seconds * 1000)))
     uvicorn.run(app, host=args.host, port=args.port, workers=1,
                 ws_max_size=max(65536, max_ms * 32),  # mono PCM16 at 16 kHz
                 ws_max_queue=4, ssl_certfile=certfile, ssl_keyfile=keyfile)

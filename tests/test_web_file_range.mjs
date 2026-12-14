@@ -9,7 +9,7 @@ const script = readFileSync(new URL('app.js', web), 'utf8');
 const audioScript = readFileSync(new URL('turn-audio.js', web), 'utf8');
 
 async function transcribe({start = '', end = '', follow = false, duration = 4,
-                           source = 'file', mediaDevices, secure = true,
+                           source = 'file', mediaDevices, secure = true, filename = 'source.wav',
                            service = {}, packetSeconds, ackSeconds, plan = '', ackPlan} = {}) {
   const fields = new Map();
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -22,7 +22,7 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
   for (const id of ['windowSeconds', 'discardSeconds']) {
     Object.defineProperty(field(id), 'valueAsNumber', {get() { return Number(this.value); }});
   }
-  field('file').files = [{name: 'source.wav'}];
+  field('file').files = [{name: filename}];
   field('fileStart').value = start;
   field('fileEnd').value = end;
   field('packetPlan').value = plan;
@@ -96,14 +96,20 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
   vm.runInContext(audioScript, context);
   vm.runInContext(script, context);
   await new Promise(setImmediate);
-  if (packetSeconds !== undefined) field('packetSeconds').value = String(packetSeconds);
+  if (packetSeconds !== undefined) {
+    field('packetSeconds').value = String(packetSeconds);
+    field('packetSeconds').onchange?.();
+  }
   await field('start').onclick();
   return {sent, playbackStarts, uploads, journal, field, status: field('status').textContent,
     audio: vm.runInContext('turnAudio', context)};
 }
 
 test('file review pairs the response PCM with its own turn and excludes PCM from the event journal', async () => {
-  const {sent, journal, audio, field} = await transcribe({start: '1', end: '2.125'});
+  const {sent, journal, audio, field} = await transcribe({start: '1', end: '2.125', service: {decode_policy: 'single_pass'}});
+  assert.match(field('health').textContent, /纯模型 · 每 1 秒解码一次/);
+  assert.equal(field('flush').hidden, true);
+  assert.equal(field('packetPlanSettings').hidden, true);
   assert.equal(field('packetSettings').hidden, true);
   assert.ok(!('chunk_ms' in sent[0]));
   assert.equal(sent[0].include_turn_audio, true);
@@ -111,6 +117,66 @@ test('file review pairs the response PCM with its own turn and excludes PCM from
   const wav = await audio.wav('test-session', 2, {previous: true});
   const bytes = Buffer.from(await wav.arrayBuffer()).subarray(44);
   assert.deepEqual(bytes, Buffer.concat([Buffer.alloc(32000, 1), Buffer.alloc(4000, 2)]));
+});
+
+test('single-pass file transcription refuses a stale chunk length before sending audio', async () => {
+  const {sent, status} = await transcribe({service: {decode_policy: 'single_pass'}, ackSeconds: 3});
+  assert.match(status, /分包时长/);
+  assert.ok(!sent.some(row => row.type === 'file_next'));
+});
+
+const pure = {decode_policy: 'single_pass', chunk_seconds: 1, min_chunk_ms: 1000, max_chunk_ms: 8000,
+  context_policy: 'window', window_seconds: 60, discard_seconds: 50, max_window_seconds: 120,
+  diagnostic_logging: true, token_logprobs: 3, save_audio: false};
+
+test('pure model packet sizes follow the advertised range and release a short file tail', async () => {
+  for (const follow of [false, true]) {
+    const {sent, status, field, journal, audio} = await transcribe({
+      service: pure, start: '0.5', end: '7.75', duration: 8, packetSeconds: 3,
+      plan: '2,1', follow, filename: 'C:\\fakepath\\sample.wav'});
+    assert.equal(status, '转录结束');
+    assert.equal(field('fixedStep').hidden, true);
+    assert.equal(field('packetSettings').hidden, false);
+    assert.equal(field('packetPlanSettings').hidden, true);
+    assert.equal(field('flush').hidden, true);
+    assert.equal(field('windowSeconds').min, '3');
+    assert.equal(field('queued').textContent, '0.0 s');
+    assert.match(field('health').textContent, /纯模型 · 每 3 秒解码一次/);
+    assert.match(field('diagnosticPolicy').textContent, /保存诊断日志和文件名.*不保存音频.*top-3/);
+    assert.deepEqual(field('packetSeconds').options.map(o => o.value), ['1','2','3','4','5','6','7','8']);
+    assert.equal(sent[0].chunk_ms, 3000);
+    assert.equal(sent[0].source_file, 'sample.wav');
+    assert.equal(sent[0].packet_plan_ms, undefined);
+    assert.deepEqual(journal.filter(r => r.type === 'result').map(r => r.source_end_seconds), [3.5, 6.5, 7.75]);
+    assert.equal((await audio.wav('test-session', 3)).size, 44 + 40000);
+    assert.equal(sent.at(-1).type, 'end');
+  }
+});
+
+test('pure model defaults respect fractional limits, logging preferences and server errors', async () => {
+  const service = {...pure, chunk_seconds: 1.25, max_chunk_ms: 3500,
+    diagnostic_logging: false, token_logprobs: 0};
+  const {field, sent} = await transcribe({service});
+  assert.deepEqual(field('packetSeconds').options.map(o => o.value), ['1','1.25','2','3','3.5']);
+  assert.equal(sent[0].chunk_ms, 1250);
+  assert.equal(sent[0].source_file, undefined);
+  assert.match(field('diagnosticPolicy').textContent, /已关闭.*未请求 logprob/);
+  const failed = await transcribe({service: {...pure, log_error: '磁盘已满'}});
+  assert.equal(failed.status, '转录结束');
+  assert.equal(failed.field('diagnosticError').hidden, false);
+  assert.match(failed.field('diagnosticError').textContent, /磁盘已满/);
+});
+
+test('pure model rejects unavailable sizes or undersized windows before upload and stale ACK before file_next', async () => {
+  for (const packetSeconds of [0, 9, 'bad', 5]) {
+    const run = await transcribe({service: {...pure, window_seconds: 4, discard_seconds: 3}, packetSeconds});
+    assert.equal(run.uploads, 0);
+    assert.equal(run.sent.length, 0);
+    assert.match(run.status, packetSeconds === 5 ? /窗口/ : /每包/);
+  }
+  const rejected = await transcribe({service: pure, packetSeconds: 8, ackSeconds: 1});
+  assert.equal(rejected.sent.length, 1);
+  assert.match(rejected.status, /未确认/);
 });
 
 const service = {decode_policy: 'http', chunk_seconds: 1.5, max_packet_seconds: 5,
@@ -123,6 +189,7 @@ test('HTTP mode keeps configured defaults and applies the selected packet size t
   assert.equal(first.field('packetSettings').hidden, false);
   assert.deepEqual(first.field('packetSeconds').options.map(o => o.value), ['1', '1.5', '2', '3', '4', '5']);
   assert.equal(first.sent[0].chunk_ms, 1500);
+  assert.equal(first.sent[0].source_file, undefined);
   assert.ok(!('packet_plan_ms' in first.sent[0]));
   assert.match(first.field('httpPolicy').textContent, /5 秒.*3 .*10 /);
   const {sent, status, audio} = await transcribe({service, packetSeconds: 3, duration: 6.25});

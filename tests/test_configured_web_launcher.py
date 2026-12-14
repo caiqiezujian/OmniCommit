@@ -41,7 +41,7 @@ def launch(tmp_path):
     return recipe, run
 
 
-def test_no_args_read_http_profile_with_web_network_settings(launch):
+def test_no_args_use_single_pass_with_web_network_settings(launch):
     _, run = launch
     proc = run()
     assert proc.returncode == 0, proc.stderr
@@ -55,12 +55,16 @@ def test_no_args_read_http_profile_with_web_network_settings(launch):
     assert not any(word in arg for arg in args for word in ("silero", "audio-prompt-reminder"))
     from omnicommit_asr.web_settings import parse_web_settings
     _, settings, options = parse_web_settings(args, protocol_detector=lambda _: "speaker")
-    assert settings.decode_policy == "http" and settings.max_sessions == 1
-    assert settings.speaker_delay and options.enable_recovery and options.recovery_wait_seconds == 5
-    assert settings.repetition_turns == 3 and settings.repeat_early_stop_count == 10
-    assert settings.max_new_tokens == settings.forced_max_new_tokens == 64
+    assert settings.decode_policy == "single_pass" and settings.max_sessions == 1
+    assert not options.enable_recovery and options.protocol == "speaker"
+    assert not any(hasattr(settings, key) for key in (
+        "speaker_delay", "repetition_turns", "repeat_early_stop_count",
+        "forced_max_new_tokens", "max_batch_size", "max_packet_seconds"))
+    assert settings.max_new_tokens == 64
     assert settings.enable_prefix_caching and not settings.enforce_eager
-    assert settings.max_batch_size == 4 and settings.max_packet_seconds == 8
+    assert (options.window_seconds, options.discard_seconds) == (60, 50)
+    assert settings.web_log_dir == Path("logs/web-debug") and not settings.save_audio
+    assert (settings.max_chunk_ms, settings.token_logprobs) == (8000, 3)
     assert options.chunk_seconds == settings.packet_seconds == 1
 
 
@@ -69,7 +73,7 @@ def test_web_config_can_toggle_policy_and_its_features(launch, policy):
     recipe, run = launch
     config = recipe / "web_config.sh"
     updated = (config.read_text(encoding="utf-8")
-               .replace("WEB_DECODE_POLICY=http", f"WEB_DECODE_POLICY={policy}")
+               .replace("WEB_DECODE_POLICY=single_pass", f"WEB_DECODE_POLICY={policy}")
                .replace("WEB_SPEAKER_DELAY_ENABLED=true", "WEB_SPEAKER_DELAY_ENABLED=false")
                .replace("WEB_ENFORCE_EAGER=false", "WEB_ENFORCE_EAGER=true")
                .replace("RECOVERY_ENABLED=true", "RECOVERY_ENABLED=false")
@@ -81,12 +85,13 @@ def test_web_config_can_toggle_policy_and_its_features(launch, policy):
     from omnicommit_asr.web_settings import parse_web_settings
     _, settings, options = parse_web_settings(argv, protocol_detector=lambda _: "speaker")
     assert settings.decode_policy == policy and settings.max_sessions == 4
-    assert not options.enable_recovery
+    assert not options.enable_recovery and settings.enforce_eager
+    assert settings.max_new_tokens == 64
     if policy == "http":
-        assert not settings.speaker_delay and settings.enforce_eager
+        assert not settings.speaker_delay and settings.max_packet_seconds == 8
+        assert settings.repetition_turns == 3 and settings.repeat_early_stop_count == 10
     else:
         assert not hasattr(settings, "max_packet_seconds")
-        assert settings.max_new_tokens == 512
 
 
 def test_explicit_launch_bypasses_config_and_preserves_gpu(launch):

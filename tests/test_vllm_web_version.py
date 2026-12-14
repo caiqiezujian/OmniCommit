@@ -24,17 +24,17 @@ def test_engine_accepts_the_web_release_and_cuda_build(tmp_path, monkeypatch, ve
         VLLMBackend(tmp_path)
 
 
-def test_http_graph_experiment_keeps_web_in_eager_mode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags, eager", [([], True), (["--no-enforce-eager"], False)])
+def test_single_pass_web_keeps_cli_eager_default_and_honors_config(tmp_path, monkeypatch, flags, eager):
     from omnicommit_asr import service_backend
     from omnicommit_asr.runtime import vllm_backend
     from omnicommit_asr.web_settings import parse_web_settings
 
     engine = Mock()
     monkeypatch.setattr(vllm_backend, "VLLMBackend", engine)
-    parser, args, _ = parse_web_settings(["--model", str(tmp_path)], protocol_detector=lambda _: "speaker")
-    assert "--enforce-eager" not in parser.format_help()
+    _, args, _ = parse_web_settings(["--model", str(tmp_path), *flags], protocol_detector=lambda _: "speaker")
     service_backend.build_backend(args)
-    assert engine.call_args.kwargs["enforce_eager"] is True
+    assert engine.call_args.kwargs["enforce_eager"] is eager
 
 
 @pytest.mark.parametrize("collect_metrics", [False, True])

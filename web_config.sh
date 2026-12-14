@@ -3,35 +3,36 @@
 CUDA_VISIBLE_DEVICES=6
 ASR_MODEL='/data/yb/Code/OmniCommit/output/fourth-merged-1s-v2/v0-20261121-063241/sft-checkpoint-2721'
 
-# http 使用 HTTP 的整包解码、换人和复核规则。single_pass 用原来的 Web 单次解码做对照。
-WEB_DECODE_POLICY=http
+# 默认测试模型本身。每秒只推理一次，静音也送入模型，原样保留每轮回复。
+# 只有手动改成 http 并重启后，才会启用文件末尾的 HTTP 对照配置。
+WEB_DECODE_POLICY=single_pass
 
-# 以下参数仅用于 http 模式，默认值与 http_config.sh 一致。
+# 纯模型测试。开场前可在页面选择分块长度，下面设置默认值和可选上限。
+WEB_CHUNK_MS=1000
+WEB_MAX_CHUNK_MS=8000
+# 每次测试独立保存会话配置、逐轮摘要和 token 明细。设为空字符串可关闭服务端日志。
+WEB_LOG_DIR='logs/web-debug'
+# 每个生成位置查看的候选数。0 只看 token ID 和片段，不请求概率。候选越多开销越大。
+WEB_TOKEN_LOGPROBS=3
+# 仅在日志目录开启时可用。true 额外保存每轮实际送入服务的 16 kHz WAV。
+WEB_SAVE_AUDIO=false
+
 # false 允许 vLLM 使用 CUDA Graph。显存不足或编译不兼容时可改成 true。
 WEB_ENFORCE_EAGER=false
-# 换人时暂存最后一个新说话段。下一包又换人就释放上一段，遇到 WAIT 最多再等一包。
-WEB_SPEAKER_DELAY_ENABLED=true
-# 按音频秒数累计连续 WAIT，例如 3 秒加 2 秒触发一次独立复核。
-RECOVERY_ENABLED=true
-RECOVERY_WAIT_SECONDS=5
-# 跨包重复按有正文的包计数。单次解码的连续重复单独计数，设为 0 关闭提前停止。
-REPETITION_TURNS=3
-WEB_REPEAT_EARLY_STOP_COUNT=10
-# 普通解码与跨包重复后强制 DIRECT 重推的输出上限，单位为 token。
+# 单轮生成上限。单次解码达到上限时记录缺口，不再重试。
 MAX_NEW_TOKENS=64
-FORCED_MAX_NEW_TOKENS=64
 
 WEB_ARGS=(
   --decode-policy "$WEB_DECODE_POLICY"
   --backend vllm
   --protocol speaker
-  # 网页默认每 1000 毫秒送一包。http 模式可在页面调整包长，每包整体解码。
-  --chunk-ms 1000
+  --chunk-ms "$WEB_CHUNK_MS"
   # 满 60 秒后按整包移出约 50 秒历史。可用 --max-window-seconds 额外预留更长窗口。
   --window-seconds 60
   --discard-seconds 50
   # 输入和生成的 token 总预算。相同前缀可复用 KV 缓存。
   --max-context-tokens 4352
+  --max-new-tokens "$MAX_NEW_TOKENS"
   --prefix-caching
   # 允许同时打开的网页转录会话数。多路测试时可调大。
   --max-sessions 1
@@ -42,9 +43,34 @@ WEB_ARGS=(
   --cert-dir /data06/yb/Code/OmniCommit/certs
 )
 
+append_web_flag() {
+  case "$2" in
+    true) WEB_ARGS+=("--$1") ;;
+    false) WEB_ARGS+=("--no-$1") ;;
+    *) echo "Invalid value for --$1, expected true or false" >&2; return 2 ;;
+  esac
+}
+append_web_flag enforce-eager "$WEB_ENFORCE_EAGER"
+
+if [[ $WEB_DECODE_POLICY == single_pass ]]; then
+  WEB_ARGS+=(--max-chunk-ms "$WEB_MAX_CHUNK_MS" --token-logprobs "$WEB_TOKEN_LOGPROBS")
+  if [[ -n $WEB_LOG_DIR ]]; then
+    WEB_ARGS+=(--web-log-dir "$WEB_LOG_DIR")
+  fi
+  append_web_flag save-audio "$WEB_SAVE_AUDIO"
+fi
+
+# 仅供手动切回 HTTP 对照模式时使用。默认单次解码不会加载以下设置。
 if [[ $WEB_DECODE_POLICY == http ]]; then
+  # 换人时暂存最后一个新说话段，连续 WAIT 按音频秒数复核。
+  WEB_SPEAKER_DELAY_ENABLED=true
+  RECOVERY_ENABLED=true
+  RECOVERY_WAIT_SECONDS=5
+  # 跨包重复轮数、单次解码重复次数、强制 DIRECT 重推的输出上限。
+  REPETITION_TURNS=3
+  WEB_REPEAT_EARLY_STOP_COUNT=10
+  FORCED_MAX_NEW_TOKENS=64
   WEB_ARGS+=(
-    --max-new-tokens "$MAX_NEW_TOKENS"
     --forced-max-new-tokens "$FORCED_MAX_NEW_TOKENS"
     --repeat-early-stop-count "$WEB_REPEAT_EARLY_STOP_COUNT"
     --repetition-turns "$REPETITION_TURNS"
@@ -54,14 +80,6 @@ if [[ $WEB_DECODE_POLICY == http ]]; then
     # vLLM 可同时调度的解码序列数。
     --batch-size 4
   )
-  append_web_flag() {
-    case "$2" in
-      true) WEB_ARGS+=("--$1") ;;
-      false) WEB_ARGS+=("--no-$1") ;;
-      *) echo "Invalid value for --$1, expected true or false" >&2; return 2 ;;
-    esac
-  }
-  append_web_flag enforce-eager "$WEB_ENFORCE_EAGER"
   append_web_flag speaker-delay "$WEB_SPEAKER_DELAY_ENABLED"
   append_web_flag recovery "$RECOVERY_ENABLED"
 fi

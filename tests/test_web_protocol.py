@@ -41,7 +41,8 @@ def test_silent_audio_is_always_decoded_once_and_each_wait_stays_in_web_history(
             return super().generate(messages, audios)
 
     requests = []
-    replies = [WAIT] * 7 + [DIRECT + SPK_CHANGE + "안녕하세요.", DIRECT + "  ", DIRECT + "Thank you.",
+    replies = [WAIT] * 7 + [DIRECT + SPK_CHANGE + "안녕하세요.", DIRECT + "  ",
+                            DIRECT + SPK_CHANGE + " ", DIRECT + "Thank you.",
                             *([DIRECT + "我知道。"] * 3), DIRECT + "对，" * 10]
     backend = Recorder([*replies, WAIT])
     app = create_app(lambda: backend, ASRStreamOptions())
@@ -58,11 +59,16 @@ def test_silent_audio_is_always_decoded_once_and_each_wait_stays_in_web_history(
             assert len(audio) == i and all(len(w) == 16000 for w in audio)
             assert [m["content"] for m in messages if m["role"] == "user"] == ["<audio>"] * i
             assert [m["content"] for m in messages if m["role"] == "assistant"] == expected
-            expected.append(WAIT if reply == DIRECT + "  " else reply)
-            assert row["text"] == expected[-1]
-            assert "recovery" not in row and "silence_gate" not in row
-            if reply == DIRECT + "  ":
-                assert row["raw_text"] == reply and row["reply_normalization"] == "wait"
+            expected.append(reply)
+            assert row["text"] == reply
+            assert not {"recovery", "silence_gate", "reply_normalization", "output_guard",
+                        "speaker_delivery", "repetition", "src"}.intersection(row)
+            if reply in (DIRECT + "  ", DIRECT + SPK_CHANGE + " "):
+                assert row["protocol_error"] and row["action"] is None
+                assert row["display_text"] == "" and row["transcript_parts"] == []
+            else:
+                assert row["action"] == ("WAIT" if reply == WAIT else "DIRECT")
+                assert row["display_text"] == ("" if reply == WAIT else reply[len(DIRECT):].replace(SPK_CHANGE, ""))
         ws.send_json({"type": "end"})
         assert ws.receive_json()["text"] == WAIT
         assert len(requests) == len(replies) + 1 and requests[-1][0][-1]["content"] == EOS
@@ -92,6 +98,7 @@ def test_web_length_limit_does_not_retry_or_consume_the_next_reply():
     first, second, gap, resumed = [web.step(pcm) for _ in range(4)]
     assert [first["text"], second["text"], gap["text"], resumed["text"]] == [DIRECT + "A", WAIT, "", DIRECT + "B"]
     assert gap["truncation"]["status"] == "gap" and gap["action"] is None
+    assert gap["truncation"]["candidate_text"] == DIRECT + "partial"
     assert "retry" not in gap["truncation"] and calls == [1, 2, 3, 1]
 
 

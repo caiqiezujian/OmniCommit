@@ -38,7 +38,10 @@ label { display: block; margin: 12px 0; }
 #packetHelp { flex: 1 1 12em; margin: 0; line-height: 1.6; }
 #packetPlan { display: block; margin-top: 4px; width: 100%; }
 #packetPlanHelp { margin-top: 0; }
-#httpPolicy { padding: 10px 14px; border-radius: 8px; background: #f4f7fc; color: #375475; line-height: 1.75; }
+#httpPolicy, #diagnosticPolicy, #logTrace { padding: 10px 14px; border-radius: 8px; background: #f4f7fc; color: #375475; line-height: 1.75; }
+#diagnosticError, #logTrace { overflow-wrap: anywhere; }
+#logTrace { font-size: 13px; }
+#logTrace details { margin-top: 4px; }
 .tabs label { position: relative; margin: 0; }
 .tabs input { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 .tabs input:focus-visible + span, button:focus-visible { outline: 2px solid #2458ae; outline-offset: 2px; }
@@ -73,6 +76,14 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 250px; overflo
 .log-src { color: #175843; font-weight: 600; }
 .log-pending { color: #955a0b; }
 .log-entry pre { margin: 6px 0; max-height: none; }
+.turn-diagnostics { margin: 6px 0; border-left: 3px solid #b9c9df; padding: 6px 10px; background: #f7f9fc; font: 13px/1.65 system-ui, sans-serif; overflow-wrap: anywhere; }
+.turn-diagnostics > div { display: grid; grid-template-columns: 7em minmax(0, 1fr); white-space: pre-wrap; }
+.turn-diagnostics details { margin-top: 6px; color: #2458ae; }
+.turn-diagnostics pre, .token-list { color: #193657; max-height: 260px; overflow: auto; }
+.token-list table { width: 100%; border-collapse: collapse; font: 12px/1.5 monospace; text-align: left; }
+.token-list th { position: sticky; top: 0; background: #e9eff8; }
+.token-list th, .token-list td { padding: 3px 6px; vertical-align: top; white-space: pre; }
+.token-list tr:nth-child(even) { background: white; }
 .turn-audio-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; color: #65738b; font-size: 12px; }
 .turn-audio-controls button { padding: 3px 8px; border-radius: 6px; font-size: 12px; }
 #turnReviewStatus { margin: 8px 0 4px; }

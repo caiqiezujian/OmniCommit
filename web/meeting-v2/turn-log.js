@@ -10,13 +10,25 @@ function logHistory(protocol = 'fourth') {
 
 function indexLogRow(history, row) {
   history.all.push(row);
-  if (row.type === 'ready' && row.protocol) history.protocol = row.protocol;
+  if (row.type === 'ready' && row.protocol) {
+    history.protocol = row.protocol;
+    history.ready = row;
+  }
+  if (row.log_error) history.logError = row.log_error;
   if (row.type === 'error') history.error = row;
   if (row.type !== 'result') return;
   history.model.push(row);
+  const marked = typeof row.src !== 'string' &&
+    (row.diagnostics?.flags?.length || row.diagnostics?.speaker_changes || row.protocol_error || row.log_error);
   if (row.speaker_delivery || row.recovery || row.repetition || row.output_guard
-      || row.truncation || row.reply_normalization || row.model_calls?.length > 1) {
+      || row.truncation || row.reply_normalization || row.model_calls?.length > 1 || marked) {
     history.interventions.push(row);
+  }
+  // EOS is a text-only model call. Keep it in the journal, outside the audio-turn totals.
+  if (history.ready?.decode_policy === 'single_pass' && row.event === 'end_of_audio') {
+    history.eos = row;
+    if (row.truncation?.status === 'gap') history.gaps.push(row);
+    return;
   }
   if (row.truncation?.status === 'gap') {
     history.gaps.push(row);
@@ -36,6 +48,10 @@ function indexLogRow(history, row) {
       history.waitRun++;
       history.waitSeconds += row.end_seconds - row.start_seconds;
     }
+  }
+  if (row.event === 'audio' && Number.isInteger(row.diagnostics?.wait_streak) && Number.isFinite(row.diagnostics.wait_seconds)) {
+    history.waitRun = row.diagnostics.wait_streak;
+    history.waitSeconds = row.diagnostics.wait_seconds;
   }
 }
 
@@ -79,6 +95,9 @@ function logHeading(row) {
   if (row.truncation?.status === 'recovered') fields.push('生成达到长度上限，重试已完成');
   if (row.end_reason === 'gap_already_reported') fields.push('已关闭，缺口见上一条记录');
   if (row.evicted_this_turn) fields.push('本轮裁剪');
+  if (row.event === 'audio' && row.diagnostics?.wait_streak > 1) fields.push('连续 WAIT ' + row.diagnostics.wait_streak + ' 轮');
+  if (row.diagnostics?.flags?.length) fields.push(...row.diagnostics.flags);
+  if (row.log_error) fields.push('服务端日志异常');
   if (typeof row.src === 'string' && Number.isFinite(row.service_seconds)) {
     fields.push('处理 ' + row.service_seconds.toFixed(2) + ' s');
   } else if (Number.isFinite(row.generation_seconds)) fields.push('模型 ' + row.generation_seconds.toFixed(2) + ' s');
@@ -131,6 +150,97 @@ function turnAudioControls(review, sessionId, turn) {
   return group;
 }
 
+function logElement(tag, text, className) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+// Keep the table and pretty-printed event out of the live path, including during pagination.
+function logDisclosure(title, content) {
+  const details = logElement('details');
+  details.append(logElement('summary', title));
+  details.ontoggle = () => {
+    if (details.open && details.childElementCount === 1) details.append(content());
+  };
+  return details;
+}
+
+function tokenTable(tokens) {
+  const box = logElement('div', null, 'token-list');
+  const table = logElement('table');
+  const scores = tokens.some(token => Number.isFinite(token.logprob) || token.rank != null);
+  const candidates = tokens.some(token => token.top?.length);
+  const header = logElement('tr');
+  const columns = ['序号', 'ID', '文本', ...(scores ? ['logprob', '排名'] : []),
+    ...(candidates ? ['候选 · ID / 文本 / logprob'] : [])];
+  for (const name of columns) header.append(logElement('th', name));
+  table.append(header);
+  const score = n => Number.isFinite(n) ? Number(n.toPrecision(5)) : '—';
+  for (const [i, token] of tokens.entries()) {
+    const line = logElement('tr');
+    // Quote whitespace and control characters, and never parse generated text as markup.
+    line.append(logElement('td', i + 1), logElement('td', token.id), logElement('td', JSON.stringify(token.text)));
+    if (scores) line.append(logElement('td', score(token.logprob)), logElement('td', token.rank ?? '—'));
+    if (candidates) line.append(logElement('td', token.top?.map(
+      top => top.id + '  ' + JSON.stringify(top.text) + '  ' + score(top.logprob)).join('\n') || '—'));
+    table.append(line);
+  }
+  box.append(table);
+  return box;
+}
+
+function turnDiagnostics(row) {
+  const d = row.diagnostics;
+  const panel = logElement('div', null, 'turn-diagnostics');
+  function line(label, ...parts) {
+    const value = parts.filter(part => part != null && part !== '').join(' · ');
+    if (!value) return;
+    const div = logElement('div');
+    div.append(logElement('span', label, 'log-output-label'), logElement('span', value));
+    panel.append(div);
+  }
+  const span = (start, end) => Number.isFinite(start) && Number.isFinite(end)
+    ? start.toFixed(3) + '–' + end.toFixed(3) + ' s' : null;
+  line('原始输出', JSON.stringify(d.raw_text ?? row.text));
+  if (d.raw_text != null && d.raw_text !== row.text) line('协议文本', JSON.stringify(row.text));
+  line('截断候选（未提交）', JSON.stringify(row.truncation?.candidate_text));
+  line('输出格式异常', row.protocol_error);
+  line('处理失败', row.error);
+  line('日志异常', row.log_error);
+  line('动作', row.action, row.event === 'audio' && d.wait_streak > 0 ? '连续 WAIT ' + d.wait_streak + ' 轮 / ' + d.wait_seconds + ' s' : null,
+    d.speaker_changes > 0 ? '换人 ' + d.speaker_changes + ' 次' : null);
+  if (d.repeated_tail) line('末尾重复', JSON.stringify(d.repeated_tail.text) + ' × ' + d.repeated_tail.count);
+  const historyTurns = d.history_turn_ids?.length ? d.history_turn_ids.join('、')
+    : d.history_first_turn != null ? d.history_first_turn + '–' + d.history_last_turn : null;
+  line('推理前历史', span(d.history_start_seconds, d.history_end_seconds),
+    d.history_turns != null ? d.history_turns + ' 轮' : null,
+    historyTurns ? '第 ' + historyTurns + ' 轮' : null);
+  if (d.recent_history?.length) {
+    line('最近历史', d.recent_history.map(item => '第 ' + item.turn + ' 轮  ' + JSON.stringify(item.text)).join('\n'));
+  }
+  line('本轮模型音频', Number.isFinite(d.model_audio_seconds) ? d.model_audio_seconds.toFixed(3) + ' s' : null, d.audio_file);
+  line('本轮后窗口', span(row.window_start_seconds, row.end_seconds));
+  const prompt = d.prompt_tokens ?? row.prompt_tokens;
+  const cached = d.num_cached_tokens ?? row.num_cached_tokens;
+  const ratio = Number.isFinite(d.cache_hit_ratio) && d.cache_hit_ratio >= 0
+    ? '（' + (100 * d.cache_hit_ratio).toFixed(1) + '%）' : '';
+  line('Token 用量', Number.isInteger(prompt) && prompt >= 0 ? '输入 ' + prompt : null,
+    Number.isInteger(cached) && cached >= 0 ? 'KV 命中 ' + cached + ratio : null,
+    d.generated_tokens != null ? '生成 ' + d.generated_tokens : null);
+  line('累计 logprob', d.cumulative_logprob);
+  line('生成结束', d.finish_reason, d.stop_reason != null ? 'stop_reason ' + JSON.stringify(d.stop_reason) : null);
+  line('用时', Number.isFinite(row.queue_wait_seconds) ? '排队 ' + row.queue_wait_seconds.toFixed(3) + ' s' : null,
+    Number.isFinite(row.generation_seconds) ? '生成 ' + row.generation_seconds.toFixed(3) + ' s' : null,
+    Number.isFinite(row.service_seconds) ? '服务端共 ' + row.service_seconds.toFixed(3) + ' s' : null);
+  if (d.timings_ms) line('引擎耗时（ms）', ...Object.entries(d.timings_ms).map(([key, value]) => key + ' ' + value));
+  if (d.tokens?.length) panel.append(logDisclosure('逐 token 明细（' + d.tokens.length + '）', () => tokenTable(d.tokens)));
+  else line('逐 token 明细', '本轮未返回');
+  panel.append(logDisclosure('完整事件 JSON', () => logElement('pre', JSON.stringify(row, null, 2))));
+  return panel;
+}
+
 function logEntry(row, review, sessionId) {
   const entry = document.createElement('div');
   entry.className = 'log-entry';
@@ -152,6 +262,8 @@ function logEntry(row, review, sessionId) {
       line.append(name, document.createTextNode(text));
       output.append(line);
     }
+  } else if (row.type === 'result' && row.protocol_error) {
+    output.textContent = '模型输出格式异常 · ' + JSON.stringify(row.text);
   } else if (row.type === 'result' && row.event === 'audio') {
     output.classList.add('log-commit');
     const label = document.createElement('span');
@@ -176,9 +288,8 @@ function logEntry(row, review, sessionId) {
   details.append(summary);
   details.ontoggle = () => {
     if (details.open && details.childElementCount === 1) {
-      const raw = document.createElement('pre');
-      raw.textContent = JSON.stringify(row, null, 2);
-      details.append(raw);
+      details.append(row.diagnostics && typeof row.src !== 'string' ?
+        turnDiagnostics(row) : logElement('pre', JSON.stringify(row, null, 2)));
     }
   };
   entry.append(details);
@@ -304,10 +415,16 @@ class MeetingTurnLog {
   append(row) {
     // Transcript corrections can mutate segment objects after the frame is received.
     const original = JSON.parse(JSON.stringify(row));
+    const ready = row.type === 'ready' ? row : this.current.ready;
+    if (ready?.decode_policy === 'single_pass') {
+      original.client_received_at = new Date().toISOString();
+      if (ready.session_id) original.session_id ??= ready.session_id;
+    }
     indexLogRow(this.current, original);
     if (this.currentId) this.archive.append(this.currentId, original);
     if (this.view !== this.current) return;
-    if (row.type === 'ready' && row.decode_policy === 'http') this.get('logFollow').checked = true;
+    if (row.type === 'ready' || row.log_error) this.showSession();
+    if (row.type === 'ready' && (row.decode_policy === 'http' || row.session_id)) this.get('logFollow').checked = true;
     const entries = this.visible();
     if (entries[entries.length - 1] !== original) {
       if (this.current.all.length === 1 || (this.get('logPanel').open && (row.type === 'result' || row.type === 'error'))) this.controls();
@@ -343,14 +460,42 @@ class MeetingTurnLog {
     this.draw(false);
   }
 
+  showSession() {
+    const g = this.get;
+    if (!g('logTrace')) return;
+    const {ready, logError} = this.view;
+    const pure = ready?.decode_policy === 'single_pass';
+    const trace = pure &&
+      (ready.session_id || ready.log_path || ready.system_prompt || logError);
+    g('waitFilter').textContent = pure ? '仅音频轮 WAIT' : '仅 WAIT';
+    g('logStorage').textContent = pure
+      ? '浏览器保存本地事件日志，回听音频仅在当前页面保留。服务端是否另存日志和音频以会话设置为准。'
+      : '日志保存在当前浏览器。点开一条记录可查看完整字段。';
+    g('markedFilter').textContent = trace ? '仅诊断标记、换人与异常' : '仅换人、复核和拦截';
+    g('logTrace').hidden = !trace;
+    if (!trace) return;
+    g('logSessionInfo').textContent = [
+      ready.session_id && '会话 ' + ready.session_id,
+      ready.chunk_seconds && '每包 ' + ready.chunk_seconds + ' s',
+      ready.log_path ? '服务端日志 ' + ready.log_path : ready.diagnostic_logging === false && '未启用服务端日志',
+      ready.log_path && (ready.save_audio ? '保存音频' : '不保存音频'),
+      logError && '日志异常 ' + logError,
+    ].filter(Boolean).join(' · ');
+    g('logPrompt').hidden = !ready.system_prompt;
+    g('logPromptText').textContent = ready.system_prompt || '';
+  }
+
   controls() {
     const n = this.visible().length;
     const last = Math.min(this.offset + LOG_PAGE_SIZE, n);
     const g = this.get;
     const commit = this.view.protocol === 'second' ? '正文' : 'DIRECT';
+    const pure = this.view.ready?.decode_policy === 'single_pass';
+    const eos = this.view.eos;
     g('logTitle').textContent = '逐轮日志 · WAIT / ' + commit;
-    g('committedFilter').textContent = '仅' + (commit === 'DIRECT' ? ' DIRECT' : '正文');
-    g('logCounts').textContent = 'WAIT ' + this.view.WAIT.length + ' · ' + commit + ' ' + this.view.DIRECT.length
+    g('committedFilter').textContent = pure ? '仅音频轮 DIRECT' : commit === 'DIRECT' ? '仅 DIRECT' : '仅正文';
+    g('logCounts').textContent = (pure ? '音频轮 ' : '') + 'WAIT ' + this.view.WAIT.length + ' · ' + commit + ' ' + this.view.DIRECT.length
+      + (eos ? ' · 收尾 ' + (eos.action || '无动作') : '')
       + (this.view.gaps.length ? ' · 缺口 ' + this.view.gaps.length : '');
     const {lastDirect, waitRun, waitSeconds, error} = this.view;
     const details = [];
@@ -380,6 +525,7 @@ class MeetingTurnLog {
   }
 
   draw(bottom) {
+    this.showSession();
     const box = this.get('events');
     const entries = this.visible().slice(this.offset, this.offset + LOG_PAGE_SIZE);
     if (this.get('logPanel').open) {

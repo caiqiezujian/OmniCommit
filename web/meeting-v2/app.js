@@ -450,17 +450,30 @@ player.addEventListener("error", () => {
 });
 
 function packetLengths(info) {
-  const limit = Math.min(8, info.max_packet_seconds ?? 8);
+  const http = info.decode_policy === "http";
+  // Older single-pass servers accept only their configured step, with no chunk_ms on start.
+  if (!http && (info.decode_policy !== "single_pass" ||
+      !Number.isInteger(info.min_chunk_ms) || !Number.isInteger(info.max_chunk_ms))) return [];
+  const min = http ? 1 : info.min_chunk_ms / 1000;
+  const limit = http ? Math.min(8, info.max_packet_seconds ?? 8) : info.max_chunk_ms / 1000;
   const lengths = new Set([info.chunk_seconds]);
-  for (let seconds = 1; seconds <= limit; seconds++) lengths.add(seconds);
+  if (!http) {
+    if (!(min > 0 && min <= info.chunk_seconds && info.chunk_seconds <= limit && limit <= 8)) {
+      throw Error("服务端返回的音频块时长或范围无效。");
+    }
+    lengths.add(min);
+    lengths.add(limit);
+  }
+  for (let seconds = Math.ceil(min); seconds <= limit; seconds++) lengths.add(seconds);
   return [...lengths].sort((a, b) => a - b);
 }
 
 $("start").onclick = async () => {
   if (!health || running) return;
   const http = health.decode_policy === "http";
-  const seconds = http ? Number($("packetSeconds").value) : health.chunk_seconds;
-  if (http && !packetLengths(health).includes(seconds)) {
+  const lengths = packetLengths(health);
+  const seconds = lengths.length ? Number($("packetSeconds").value) : health.chunk_seconds;
+  if (lengths.length && !lengths.includes(seconds)) {
     status("请选择可用的每包时长。", true);
     return;
   }
@@ -507,6 +520,12 @@ $("start").onclick = async () => {
         turnLog.start(state.kind, state.kind === "file" ? $("file").files[0].name : "");
         turnAudio.start(turnLog.currentId);
         logStarted = true;
+        if (!http) $("diagnosticError").hidden = true;
+      }
+      if (!http && row.log_error && row.log_error !== state.logError) {
+        state.logError = row.log_error;
+        $("diagnosticError").textContent = row.log_error + " 请下载完整日志 JSONL 保留本次记录。";
+        $("diagnosticError").hidden = false;
       }
       if (logStarted) {
         keepTurnAudio(turnLog.currentId, row, liveAudio);
@@ -516,12 +535,14 @@ $("start").onclick = async () => {
     await channel.open;
     const ready = await channel.request({
       type: "start", sample_rate: 16000, source_kind: state.kind, media_id: upload?.media_id,
-      ...(http ? {chunk_ms: Math.round(seconds * 1000)} : {}),
+      ...(lengths.length ? {chunk_ms: Math.round(seconds * 1000)} : {}),
+      ...(upload && health.decode_policy === "single_pass" && health.diagnostic_logging
+        ? {source_file: $("file").files[0].name.split(/[\\/]/).pop()} : {}),
       ...(plan.length ? {packet_plan_ms: plan} : {}),
       ...(upload ? {include_turn_audio: true} : {}), ...windowOptions, ...range
     });
     if (ready.type !== "ready" || ready.protocol !== "fourth") throw Error("服务未加载 ASR 协议");
-    if ((ready.decode_policy === "http") !== http || (http && ready.chunk_seconds !== seconds)) {
+    if ((ready.decode_policy === "http") !== http || ready.chunk_seconds !== seconds) {
       throw Error("服务端未确认当前解码策略或分包时长，请刷新后重试。");
     }
     if (upload) {
@@ -552,6 +573,7 @@ $("start").onclick = async () => {
     status("正在转录");
     if (upload) await streamFile(state, channel, ready, upload);
     else await streamLive(state, channel, ready);
+    if (upload && !http) $("queued").textContent = "0.0 s";
     status("转录结束");
   } catch (error) {
     status(error.message, true);
@@ -569,10 +591,10 @@ $("start").onclick = async () => {
 
 fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
   if (!info.ready || info.protocol !== "fourth") throw Error("ASR 服务尚未就绪");
-  if (!$("flush") || !$("packetPlan") || !$("packetSeconds") || !$("windowSettings") || !$("gapNotice") || !$("fileStart") || !$("fileEnd")) {
+  if (!$("flush") || !$("packetPlan") || !$("packetSeconds") || !$("windowSettings") || !$("gapNotice") || !$("fileStart") || !$("fileEnd") || !$("diagnosticPolicy")) {
     // Older HTML may still load this script through its unversioned URL.
-    if (location.search === "?ui=http1") throw Error("服务仍返回旧版页面，请确认 ASR 服务已更新并刷新。");
-    location.replace("/?ui=http1");
+    if (location.search === "?ui=single3") throw Error("服务仍返回旧版页面，请确认 ASR 服务已更新并刷新。");
+    location.replace("/?ui=single3");
     return;
   }
   const hasWindow = info.context_policy === "window";
@@ -588,20 +610,26 @@ fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
     $("windowSeconds").disabled = $("discardSeconds").disabled = false;
   }
   const http = info.decode_policy === "http";
-  $("fixedStep").hidden = http;
-  $("packetSettings").hidden = !http;
+  const lengths = packetLengths(info);
+  $("fixedStep").hidden = !!lengths.length;
+  $("packetSettings").hidden = !lengths.length;
   $("packetPlanSettings").hidden = !http;
   $("flush").hidden = !http || !info.speaker_delay_enabled || info.action_protocol !== "speaker";
-  if (http) {
+  if (lengths.length) {
     const menu = $("packetSeconds");
-    for (const seconds of packetLengths(info)) {
+    for (const seconds of lengths) {
       const option = document.createElement("option");
       option.value = String(seconds);
       option.textContent = option.value + (seconds === info.chunk_seconds ? "（默认）" : "");
       menu.append(option);
     }
     menu.value = String(info.chunk_seconds);
-    menu.onchange = () => { $("windowSeconds").min = menu.value; };
+    menu.onchange = () => {
+      $("windowSeconds").min = menu.value;
+      if (!http) describeService(menu.value);
+    };
+  }
+  if (http) {
     $("httpPolicy").textContent = [
       info.speaker_delay_enabled && info.action_protocol === "speaker" ? "换人暂存已开" : "换人暂存已关",
       info.gap_recovery ? "连续 WAIT 满 " + info.recovery_wait_seconds + " 秒复核" : "WAIT 复核已关",
@@ -610,11 +638,22 @@ fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
     ].filter(Boolean).join(" · ");
     $("httpPolicy").hidden = false;
     $("transcriptHelp").textContent = "只展示 HTTP 回包 src 中的已发正文，换人时另起一段。逐轮日志可对照模型输出、暂存和回包。";
+  } else if (info.decode_policy === "single_pass" && typeof info.diagnostic_logging === "boolean") {
+    $("transcriptHelp").textContent = "正文按说话人分段。展开逐轮日志可核对模型原始输出、历史、缓存和 token。诊断标记不改动转录。";
+    $("diagnosticPolicy").textContent = [
+      info.diagnostic_logging ? "服务端保存诊断日志和文件名" : "服务端诊断日志已关闭",
+      info.save_audio ? "保存音频" : "不保存音频",
+      info.token_logprobs ? "请求 top-" + info.token_logprobs + " logprob" : "未请求 logprob"
+    ].join(" · ");
+    $("diagnosticPolicy").hidden = false;
+  }
+  function describeService(seconds) {
+    $("health").textContent = [info.backend, info.action_protocol === "speaker" ? "说话人切换" : info.action_protocol === "explicit" ? "显式动作" : "纯正文",
+      http ? "HTTP 同款整包解码" : "纯模型 · 每 " + seconds + " 秒解码一次",
+      ...(hasWindow ? [] : ["当前策略 " + (info.context_policy || "未知") + "，此会话不支持自选窗口"])].join(" · ");
   }
   health = info;
-  $("health").textContent = [info.backend, info.action_protocol === "speaker" ? "说话人切换" : info.action_protocol === "explicit" ? "显式动作" : "纯正文",
-    http ? "HTTP 同款整包解码" : "每轮直接解码",
-    ...(hasWindow ? [] : ["当前策略 " + (info.context_policy || "未知") + "，此会话不支持自选窗口"])].join(" · ");
+  describeService(info.chunk_seconds);
   $("step").textContent = Math.round(info.chunk_seconds * 1000) + " ms";
   $("start").disabled = false;
 }).catch(error => { $("health").textContent = error.message; });

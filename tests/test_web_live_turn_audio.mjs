@@ -8,8 +8,13 @@ const script = name => readFileSync(new URL(name, web), 'utf8');
 
 // Drive the actual start button, capture queue and WebSocket request/response handlers.
 // Only the browser devices, network peer and journal UI are simulated.
-for (const [source, seconds] of [['microphone', 1], ['system', 1], ['microphone', 3], ['system', 8]]) {
-  test(source + ' ' + seconds + 's turns replay the same wire PCM delivered with WAIT and DIRECT, excluding EOS', async () => {
+const pure = {decode_policy: 'single_pass', min_chunk_ms: 1000, max_chunk_ms: 8000, diagnostic_logging: true};
+const http = {decode_policy: 'http', max_packet_seconds: 8};
+for (const [source, seconds, policy] of [
+  ['microphone', 1, {}], ['system', 1, {}], ['microphone', 3, http], ['system', 8, http],
+  ['microphone', 1, pure], ['microphone', 8, pure], ['system', 3, pure],
+]) {
+  test((policy.decode_policy ?? 'legacy') + ' ' + source + ' ' + seconds + 's replays the original wire PCM, excluding EOS', async () => {
     function element() {
       return Object.assign(new EventTarget(), {
         classList: {toggle() {}}, pause() {}, replaceChildren() {}, append() {}, setAttribute() {},
@@ -18,7 +23,6 @@ for (const [source, seconds] of [['microphone', 1], ['system', 1], ['microphone'
     const fields = new Map(Array.from(script('index.html').matchAll(/\bid="([^"]+)"/g),
       match => [match[1], element()]));
     const get = id => fields.get(id);
-    const policy = seconds === 1 ? {} : {decode_policy: 'http', max_packet_seconds: 8};
     const track = {stop() {}};
     const stream = {getAudioTracks: () => [track], getTracks: () => [track]};
     let opened, worklet;
@@ -40,7 +44,8 @@ for (const [source, seconds] of [['microphone', 1], ['system', 1], ['microphone'
           if (message.type === 'start') {
             assert.equal(message.source_kind, source);
             assert.notEqual(message.include_turn_audio, true);
-            assert.equal(message.chunk_ms, seconds === 1 ? undefined : seconds * 1000);
+            assert.equal(message.chunk_ms, policy.decode_policy ? seconds * 1000 : undefined);
+            assert.equal(message.source_file, undefined);
             reply = {type: 'ready', protocol: 'fourth', chunk_seconds: seconds, ...policy};
           } else {
             assert.equal(message.type, 'end');

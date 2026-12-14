@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from pathlib import Path
 
 from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT
 from .http_repetition import DEFAULT_REPETITION_TURNS
@@ -24,8 +25,6 @@ def _add_http_arguments(parser):
     group.add_argument("--batch-size", dest="max_batch_size", type=int, default=4)
     group.add_argument("--batch-wait-ms", type=float, default=2.0, help="Synchronous backends only")
     group.add_argument("--max-packet-seconds", type=float, default=8.0)
-    group.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=False,
-                       help="Force eager execution instead of allowing vLLM to use CUDA graphs")
     parser.set_defaults(max_new_tokens=64)
 
 
@@ -49,8 +48,7 @@ def _validate_http_arguments(parser, args):
 
 
 def parse_web_settings(argv=None, *, protocol_detector=detect_model_protocol):
-    # Keep existing explicit Web commands on the original single-pass backend.
-    # web_config.sh opts in to the same policy and AsyncLLM worker as the HTTP service.
+    # Only an explicit opt-in enables the HTTP policies and AsyncLLM worker.
     selector = argparse.ArgumentParser(add_help=False)
     selector.add_argument("--decode-policy", choices=("single_pass", "http"), default="single_pass",
                           help="Use --decode-policy http --help to see HTTP decoding options")
@@ -62,6 +60,16 @@ def parse_web_settings(argv=None, *, protocol_detector=detect_model_protocol):
     add_web_arguments(parser)
     if http:
         _add_http_arguments(parser)
+    else:
+        group = parser.add_argument_group("Single-pass Web experiments")
+        group.add_argument("--max-chunk-ms", type=int, default=8000, help="Largest selectable Web chunk (1000–8000)")
+        group.add_argument("--web-log-dir", type=Path, help="One private diagnostics directory per Web session")
+        group.add_argument("--save-audio", action=argparse.BooleanOptionalAction, default=False,
+                           help="Save each Web input as WAV alongside diagnostics (off by default)")
+        group.add_argument("--token-logprobs", type=int, default=0,
+                           help="vLLM generated-token top K, 0 disables probability collection")
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=not http,
+                        help="Force eager execution instead of allowing vLLM to use CUDA graphs")
     parser.add_argument("--chunk-ms", type=int, default=1000, help="Default Web audio packet length in milliseconds")
     parser.add_argument("--window-seconds", type=float, help="Default live audio window, including the new chunk (60 s)")
     parser.add_argument("--discard-seconds", type=float, help="Oldest live audio to discard on overflow (50 s)")
@@ -88,6 +96,16 @@ def parse_web_settings(argv=None, *, protocol_detector=detect_model_protocol):
             args.discard_seconds = ASRStreamOptions.discard_seconds
         if http:
             _validate_http_arguments(parser, args)
+        else:
+            if not 1000 <= args.max_chunk_ms <= 8000 or args.chunk_ms > args.max_chunk_ms:
+                parser.error("--max-chunk-ms must be in [1000, 8000] and cover --chunk-ms")
+            if not 0 <= args.token_logprobs <= 20:
+                parser.error("--token-logprobs must be in [0, 20]")
+            if args.save_audio and args.web_log_dir is None:
+                parser.error("--save-audio requires --web-log-dir")
+            # Preserve the fixed cadence of legacy sub-second or non-window CLI runs.
+            if args.chunk_ms < 1000 or args.context_policy != "window":
+                args.max_chunk_ms = args.chunk_ms
         if args.context_policy == "window":
             if args.max_window_seconds is None and http:
                 args.max_window_seconds = args.window_seconds

@@ -212,27 +212,40 @@ class WebStreamSession(MeetingStreamSession):
         # A caller may share its options with HTTP. Keep the Web policy local.
         options = options or ASRStreamOptions()
         super().__init__(backend, replace(options, enable_recovery=False))
+        self.diagnostics = None
+
+    def _parse_generation(self, generated, end_of_audio):
+        if self.diagnostics is not None:
+            self.diagnostics.generated(generated)
+        return super()._parse_generation(generated, end_of_audio)
 
     def _model_reply(self, reply, end_of_audio):
-        # An empty DIRECT cannot be displayed or parsed as a transcript.
         if isinstance(reply, str) and reply.startswith(self.protocol.prefix):
             body = reply.removeprefix(self.protocol.prefix)
             if self.protocol.speaker_changes:
                 body = body.replace(SPK_CHANGE, "")
             if reply != WAIT and body.strip() in ("", WAIT):
-                result = super()._model_reply(WAIT, end_of_audio)
-                result.update(reply_normalization="wait", raw_text=reply)
-                return result
+                # Preserve the actual reply for the next prompt without counting
+                # an empty transcript as either a WAIT or a successful commit.
+                return {"action": None, "text": reply, "display_text": "",
+                        "transcript_parts": [], "segments": [], "protocol_error": "empty_transcript"}
         return super()._model_reply(reply, end_of_audio)
 
     def _decode_turn(self, history, pcm, end_of_audio):
         # The shared decoder retries a length stop with less history. Web reports
         # the existing gap event immediately, without a second model call.
+        if self.diagnostics is not None:
+            self.diagnostics.begin(history, pcm, self.heard_seconds, self.turn_count + 1)
         try:
             generated, parsed = self._generate_turn(history, pcm, end_of_audio)
         except GenerationTruncated as exc:
+            if self.diagnostics is not None:
+                self.diagnostics.current.update(getattr(exc, "decode_trace", {}))
             gap = {"status": "gap", "primary": exc.as_dict(),
                    "start_seconds": max(self.last_text_end, self._last_gap_end, self.verified_commit_seconds)}
+            candidate = exc.candidate_text or getattr(exc, "decode_trace", {}).get("raw_text")
+            if candidate is not None:
+                gap["candidate_text"] = candidate
             if self.options.context_policy == "window":
                 gap["primary_window_start_seconds"] = history[0].start if history else self.heard_seconds
             return None, {"action": None, "text": "", "display_text": "", "segments": [], "truncation": gap}, history
