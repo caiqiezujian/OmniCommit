@@ -116,7 +116,7 @@ class MediaUpload:
 class MediaCursor:
     """Read a selected source interval with chunk boundaries relative to its first sample."""
 
-    def __init__(self, upload, *, start_seconds=0.0, end_seconds=None):
+    def __init__(self, upload, *, start_seconds=0.0, end_seconds=None, packet_plan_ms=()):
         if not upload.ready or not upload.claimed:
             raise MediaError('A ready claimed upload is required')
         rate = upload.sample_rate
@@ -140,6 +140,8 @@ class MediaCursor:
         self.final_release = None
         self.chunk_index = 0
         self.chunk_seconds = None
+        self.packet_plan_ms = tuple(packet_plan_ms)
+        self.elapsed_ms = 0
 
     @property
     def done(self): return self.position == self.end_frame
@@ -156,15 +158,19 @@ class MediaCursor:
         if chunk_ms * self.upload.sample_rate < 1000:
             raise MediaError("The selected step contains less than one source sample")
         # Match the recaster at fractional source-frame boundaries (e.g. 44.1 kHz).
-        return ((self.chunk_index + 1) * chunk_ms * self.upload.sample_rate + 999) // 1000
+        return ((self.elapsed_ms + chunk_ms) * self.upload.sample_rate + 999) // 1000
 
     def next_chunk(self, release_seconds, chunk_seconds, *, final=False):
         if type(release_seconds) not in (int, float):
             raise MediaError('Invalid playback position')
-        nominal_end = self.start_frame + self._chunk_end_offset(chunk_seconds)
         if self.chunk_seconds is not None and chunk_seconds != self.chunk_seconds:
             raise MediaError('Chunk length cannot change within a session')
         self.chunk_seconds = chunk_seconds
+        # A file can reproduce an upstream sequence of differently sized packets.
+        # Polling before a boundary is playable must not consume a plan entry.
+        if self.chunk_index < len(self.packet_plan_ms):
+            chunk_seconds = self.packet_plan_ms[self.chunk_index] / 1000
+        nominal_end = self.start_frame + self._chunk_end_offset(chunk_seconds)
         if not isinstance(final, bool):
             raise MediaError('final must be boolean')
         source_rate = self.upload.sample_rate
@@ -206,6 +212,7 @@ class MediaCursor:
         self.position = end
         if full_chunk:
             self.chunk_index += 1
+            self.elapsed_ms += round(chunk_seconds * 1000)
         return chunk
 
 

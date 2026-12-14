@@ -8,8 +8,8 @@ const script = name => readFileSync(new URL(name, web), 'utf8');
 
 // Drive the actual start button, capture queue and WebSocket request/response handlers.
 // Only the browser devices, network peer and journal UI are simulated.
-for (const source of ['microphone', 'system']) {
-  test(source + ' turns replay the same wire PCM delivered with WAIT and DIRECT, excluding EOS', async () => {
+for (const [source, seconds] of [['microphone', 1], ['system', 1], ['microphone', 3], ['system', 8]]) {
+  test(source + ' ' + seconds + 's turns replay the same wire PCM delivered with WAIT and DIRECT, excluding EOS', async () => {
     function element() {
       return Object.assign(new EventTarget(), {
         classList: {toggle() {}}, pause() {}, replaceChildren() {}, append() {}, setAttribute() {},
@@ -18,10 +18,11 @@ for (const source of ['microphone', 'system']) {
     const fields = new Map(Array.from(script('index.html').matchAll(/\bid="([^"]+)"/g),
       match => [match[1], element()]));
     const get = id => fields.get(id);
+    const policy = seconds === 1 ? {} : {decode_policy: 'http', max_packet_seconds: 8};
     const track = {stop() {}};
     const stream = {getAudioTracks: () => [track], getTracks: () => [track]};
     let opened, worklet;
-    const pcm = [new Int16Array(16000).fill(-1234).buffer, new Int16Array(2853).fill(2345).buffer];
+    const pcm = [new Int16Array(seconds * 16000).fill(-1234).buffer, new Int16Array(2853).fill(2345).buffer];
     const sent = [], journal = [];
 
     class Socket {
@@ -32,18 +33,19 @@ for (const source of ['microphone', 'system']) {
           sent.push(Buffer.from(packet));
           const second = sent.length === 2;
           reply = {type: 'result', event: 'audio', turn: sent.length, action: second ? 'DIRECT' : 'WAIT',
-            start_seconds: second ? 1 : 0, end_seconds: second ? 1 + 2853 / 16000 : 1,
+            start_seconds: second ? seconds : 0, end_seconds: second ? seconds + 2853 / 16000 : seconds,
             generation_seconds: 0, display_text: second ? '可以。' : ''};
         } else {
           const message = JSON.parse(packet);
           if (message.type === 'start') {
             assert.equal(message.source_kind, source);
             assert.notEqual(message.include_turn_audio, true);
-            reply = {type: 'ready', protocol: 'fourth', chunk_seconds: 1};
+            assert.equal(message.chunk_ms, seconds === 1 ? undefined : seconds * 1000);
+            reply = {type: 'ready', protocol: 'fourth', chunk_seconds: seconds, ...policy};
           } else {
             assert.equal(message.type, 'end');
             reply = {type: 'result', event: 'end_of_audio', action: 'WAIT', turn: 3,
-              start_seconds: 1 + 2853 / 16000, end_seconds: 1 + 2853 / 16000, generation_seconds: 0};
+              start_seconds: seconds + 2853 / 16000, end_seconds: seconds + 2853 / 16000, generation_seconds: 0};
           }
         }
         queueMicrotask(() => this.onmessage({data: JSON.stringify(reply)}));
@@ -62,7 +64,11 @@ for (const source of ['microphone', 'system']) {
       close() {}
     }
     class Worklet {
-      constructor() { this.port = {}; worklet = this; }
+      constructor(_context, _name, options) {
+        assert.equal(options.processorOptions.samples, seconds * 16000);
+        this.port = {};
+        worklet = this;
+      }
       connect() {}
     }
     const session = 'live-' + source;
@@ -80,11 +86,12 @@ for (const source of ['microphone', 'system']) {
         createElement: element, createTextNode: text => text},
       navigator: {mediaDevices: {getUserMedia() { opened = 'microphone'; return stream; },
         getDisplayMedia() { opened = 'system'; return stream; }}},
-      fetch: async () => ({json: async () => ({ready: true, protocol: 'fourth', chunk_seconds: 1})}),
+      fetch: async () => ({json: async () => ({ready: true, protocol: 'fourth', chunk_seconds: 1, ...policy})}),
     });
     vm.runInContext(script('turn-audio.js'), context);
     vm.runInContext(script('app.js'), context);
     await new Promise(setImmediate);
+    if (seconds !== 1) get('packetSeconds').value = String(seconds);
     await get('start').onclick();
 
     assert.equal(get('status').textContent, '转录结束');

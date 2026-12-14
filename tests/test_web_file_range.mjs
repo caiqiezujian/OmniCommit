@@ -9,17 +9,23 @@ const script = readFileSync(new URL('app.js', web), 'utf8');
 const audioScript = readFileSync(new URL('turn-audio.js', web), 'utf8');
 
 async function transcribe({start = '', end = '', follow = false, duration = 4,
-                           source = 'file', mediaDevices, secure = true} = {}) {
+                           source = 'file', mediaDevices, secure = true,
+                           service = {}, packetSeconds, ackSeconds, plan = '', ackPlan} = {}) {
   const fields = new Map();
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     fields.set(id, Object.assign(new EventTarget(), {
       value: '', files: [], classList: {toggle() {}}, replaceChildren() {}, focus() {},
+      options: [], append(option) { this.options.push(option); },
     }));
   }
   const field = id => fields.get(id);
+  for (const id of ['windowSeconds', 'discardSeconds']) {
+    Object.defineProperty(field(id), 'valueAsNumber', {get() { return Number(this.value); }});
+  }
   field('file').files = [{name: 'source.wav'}];
   field('fileStart').value = start;
   field('fileEnd').value = end;
+  field('packetPlan').value = plan;
   field('playback').checked = follow;
   const player = field('player');
   const playbackStarts = [];
@@ -41,7 +47,7 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
   });
   const sent = [], journal = [];
   let uploads = 0;
-  let heard, limit, from, turn = 0;
+  let heard, limit, from, chunk, packetPlan, turn = 0;
   class Socket {
     constructor() { queueMicrotask(() => this.onopen()); }
     send(packet) {
@@ -49,14 +55,17 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
       sent.push(msg);
       let row;
       if (msg.type === 'start') {
+        chunk = ackSeconds ?? ((msg.chunk_ms ?? 1000) / 1000);
+        packetPlan = ackPlan ?? msg.packet_plan_ms;
         heard = from = msg.file_start_seconds ?? 0;
         limit = msg.file_end_seconds ?? duration;
         row = heard < 0 || limit > duration || heard >= limit
           ? {type: 'error', error: 'Invalid file bounds'}
-          : {type: 'ready', protocol: 'fourth', chunk_seconds: 1, file_start_seconds: heard, file_end_seconds: limit};
+          : {type: 'ready', protocol: 'fourth', ...service, chunk_seconds: chunk, packet_plan_ms: packetPlan,
+             file_start_seconds: heard, file_end_seconds: limit};
       } else if (msg.type === 'file_next' && sent.length < 10) {
         const old = heard;
-        heard = Math.min(heard + 1, msg.release_seconds, limit);
+        heard = Math.min(heard + (packetPlan?.[turn] ?? chunk * 1000) / 1000, msg.release_seconds, limit);
         const pcm = Buffer.alloc(Math.round((heard - old) * 16000) * 2, ++turn);
         row = {type: 'result', turn, event: 'audio', action: 'WAIT',
           start_seconds: old - from, end_seconds: heard - from, source_end_seconds: heard,
@@ -72,13 +81,14 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
     close() {}
   }
   const context = vm.createContext({
-    document: {getElementById: field, querySelectorAll: () => [], querySelector: () => ({value: source})},
+    document: {getElementById: field, querySelectorAll: () => [], querySelector: () => ({value: source}),
+      createElement: () => ({})},
     window: {isSecureContext: secure}, navigator: {mediaDevices},
     location: {protocol: 'http:', host: 'localhost'},
     MeetingTurnLog: class { start() { this.currentId = 'test-session'; } append(row) { journal.push(row); } },
     WebSocket: Socket, setTimeout, clearTimeout, Blob, atob,
     fetch: async path => {
-      if (path === '/health') return {ok: true, json: async () => ({ready: true, protocol: 'fourth', chunk_seconds: 1, file_input: true})};
+      if (path === '/health') return {ok: true, json: async () => ({ready: true, protocol: 'fourth', chunk_seconds: 1, file_input: true, ...service})};
       uploads++;
       return {ok: true, json: async () => ({media_id: 'upload', duration_seconds: duration, sample_rate: 16000, samples: duration * 16000})};
     },
@@ -86,18 +96,77 @@ async function transcribe({start = '', end = '', follow = false, duration = 4,
   vm.runInContext(audioScript, context);
   vm.runInContext(script, context);
   await new Promise(setImmediate);
+  if (packetSeconds !== undefined) field('packetSeconds').value = String(packetSeconds);
   await field('start').onclick();
-  return {sent, playbackStarts, uploads, journal, status: field('status').textContent,
+  return {sent, playbackStarts, uploads, journal, field, status: field('status').textContent,
     audio: vm.runInContext('turnAudio', context)};
 }
 
 test('file review pairs the response PCM with its own turn and excludes PCM from the event journal', async () => {
-  const {sent, journal, audio} = await transcribe({start: '1', end: '2.125'});
+  const {sent, journal, audio, field} = await transcribe({start: '1', end: '2.125'});
+  assert.equal(field('packetSettings').hidden, true);
+  assert.ok(!('chunk_ms' in sent[0]));
   assert.equal(sent[0].include_turn_audio, true);
   assert.ok(journal.every(row => !('audio_pcm16_b64' in row)));
   const wav = await audio.wav('test-session', 2, {previous: true});
   const bytes = Buffer.from(await wav.arrayBuffer()).subarray(44);
   assert.deepEqual(bytes, Buffer.concat([Buffer.alloc(32000, 1), Buffer.alloc(4000, 2)]));
+});
+
+const service = {decode_policy: 'http', chunk_seconds: 1.5, max_packet_seconds: 5,
+  context_policy: 'window', window_seconds: 45, discard_seconds: 35, max_window_seconds: 60,
+  speaker_delay_enabled: true, gap_recovery: true, recovery_wait_seconds: 5,
+  repetition_turns: 3, repeat_early_stop_count: 10};
+
+test('HTTP mode keeps configured defaults and applies the selected packet size to the file and its tail', async () => {
+  const first = await transcribe({service});
+  assert.equal(first.field('packetSettings').hidden, false);
+  assert.deepEqual(first.field('packetSeconds').options.map(o => o.value), ['1', '1.5', '2', '3', '4', '5']);
+  assert.equal(first.sent[0].chunk_ms, 1500);
+  assert.ok(!('packet_plan_ms' in first.sent[0]));
+  assert.match(first.field('httpPolicy').textContent, /5 秒.*3 .*10 /);
+  const {sent, status, audio} = await transcribe({service, packetSeconds: 3, duration: 6.25});
+  assert.equal(status, '转录结束');
+  assert.equal(sent[0].window_seconds, 45);
+  assert.equal(sent[0].discard_seconds, 35);
+  assert.equal(sent[0].chunk_ms, 3000);
+  assert.deepEqual(sent.filter(r => r.type === 'file_next').map(r => r.release_seconds), [3, 6, 6.25]);
+  assert.equal((await audio.wav('test-session', 3)).size, 44 + 8000);
+});
+
+test('HTTP file packet plan follows the selected range, then reverts to the fixed packet length', async () => {
+  for (const follow of [true, false]) {
+    const run = await transcribe({service:{...service, max_packet_seconds:8}, packetSeconds:2,
+      plan:' 3，2, 6 1.125 ', start:'0.5', duration:15, follow});
+    assert.equal(run.status, '转录结束');
+    assert.deepEqual(run.sent[0].packet_plan_ms, [3000,2000,6000,1125]);
+    const ends = [3.5,5.5,11.5,12.625,14.625,15];
+    assert.deepEqual(run.journal.filter(r => r.event === 'audio').map(r => r.source_end_seconds), ends);
+    if (!follow) assert.deepEqual(run.sent.filter(r => r.type === 'file_next').map(r => r.release_seconds), ends);
+  }
+});
+
+test('HTTP rejects a bad file packet plan before upload and verifies the accepted plan', async () => {
+  for (const plan of ['foo', '6', '1.0005', '0.2', '3,4.5', '1 '.repeat(513)]) {
+    const run = await transcribe({service:{...service, window_seconds:4, discard_seconds:3}, plan});
+    assert.equal(run.uploads, 0, plan);
+    assert.equal(run.sent.length, 0, plan);
+    assert.match(run.status, /包/);
+  }
+  const run = await transcribe({service, plan:'3,2', ackPlan:[3000,1000]});
+  assert.equal(run.sent.length, 1);
+  assert.match(run.status, /未确认文件分包/);
+});
+
+test('HTTP mode blocks invalid packet sizes and checks the server confirmation', async () => {
+  for (const packetSeconds of [0, 6, 'bad']) {
+    const run = await transcribe({service, packetSeconds});
+    assert.equal(run.uploads, 0);
+    assert.equal(run.sent.length, 0);
+  }
+  const rejected = await transcribe({service, packetSeconds: 5, ackSeconds: 1});
+  assert.equal(rejected.sent.length, 1);
+  assert.match(rejected.status, /未确认/);
 });
 
 test('file range and whole-file default use the source clock in continuous mode', async () => {

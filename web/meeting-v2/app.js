@@ -114,20 +114,28 @@ $("saveLog").onclick = () => download("fourth.jsonl", "application/x-ndjson", tu
 function showResult(result) {
   if (result.type !== "result") return;
   $("saveLog").disabled = false;
+  // A DIRECT can be held for a speaker change. Even a WAIT or EOF can release it.
+  const http = health?.decode_policy === "http" || "src" in result || "delivered_parts" in result;
+  if (http) $("flush").disabled = !result.speaker_delivery?.pending_text || !!running?.stopping;
   if (result.truncation?.status === "gap") {
     const message = gapMessage(result);
     gapCount++;
-    $("gapNotice").textContent = "本场有 " + gapCount + " 条转录缺口记录。最近一次：" + message + "。";
+    $("gapNotice").textContent = "本场有 " + gapCount + " 条转录缺口记录。最近一次：" + message + "。"
+      + (result.error || "");
     $("gapNotice").hidden = false;
-    if (transcript.length) transcript.push("\n");
-    transcript.push("[" + message + "]");
-    currentParagraph = null;
-    $("saveText").disabled = false;
+    if (!http) {
+      if (transcript.length) transcript.push("\n");
+      transcript.push("[" + message + "]");
+      currentParagraph = null;
+      $("saveText").disabled = false;
+    }
   }
-  if (result.action === "DIRECT") {
+  const parts = http ? result.delivered_parts || []
+    : result.action === "DIRECT" ? result.transcript_parts || [{text: result.display_text}] : [];
+  if (parts.length) {
     const box = $("words");
     const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
-    for (const part of result.transcript_parts || [{text: result.display_text}]) {
+    for (const part of parts) {
       if (!currentParagraph || part.speaker_change) {
         if (transcript.length) transcript.push("\n");
         currentParagraph = document.createElement("div");
@@ -176,15 +184,24 @@ class Channel {
         const row = JSON.parse(event.data);
         onEvent(row, pending.audio);
         if (row.type === "error") throw Error(row.error);
+        if (row.type === "file_wait" && pending.canFlush && !running?.stopping) {
+          $("flush").disabled = false;
+        }
         pending.resolve(row);
       } catch (error) { pending.reject(error); }
     };
   }
 
-  request(packet) {
-    if (this.error) return Promise.reject(this.error);
+  async request(packet) {
+    // A manual flush can arrive while capture is waiting for the next audio.
+    // Never overwrite its pending response with a new packet or end request.
+    if (this.flushing) await this.flushing;
+    if (this.error) throw this.error;
+    if (this.pending) throw Error("请等待上一包处理完成。");
     return new Promise((resolve, reject) => {
-      this.pending = {resolve, reject, audio: packet instanceof ArrayBuffer ? packet : null};
+      this.pending = {resolve, reject, canFlush: !$("flush").disabled,
+        audio: packet instanceof ArrayBuffer ? packet : null};
+      $("flush").disabled = true;
       this.socket.send(packet instanceof ArrayBuffer ? packet : JSON.stringify(packet));
     });
   }
@@ -308,6 +325,22 @@ function fileRangeOptions() {
   return range;
 }
 
+function filePacketPlan(windowSeconds) {
+  const input = $("packetPlan").value.trim();
+  if (!input) return [];
+  const parts = input.split(/[,，\s]+/u);
+  if (parts.length > 512) throw Error("最多可指定前 512 包的时长。");
+  const limit = Math.min(health.max_packet_seconds ?? 8, 8);
+  return parts.map((value, i) => {
+    const seconds = Number(value);
+    if (!/^\d+(?:\.\d{1,3})?$/.test(value) || seconds < 1 || seconds > limit) {
+      throw Error(`第 ${i + 1} 包的时长须为 1 至 ${limit} 秒，最多三位小数。`);
+    }
+    if (seconds > windowSeconds) throw Error(`第 ${i + 1} 包的时长超过了所选窗口。`);
+    return Math.round(seconds * 1000);
+  });
+}
+
 function waitForPlayer(event, trigger) {
   return new Promise((resolve, reject) => {
     const finish = error => {
@@ -330,7 +363,8 @@ async function streamFile(state, channel, ready, upload) {
   const follow = $("playback").checked;
   const start = ready.file_start_seconds, end = ready.file_end_seconds;
   const startFrame = Math.round(start * upload.sample_rate);
-  let release = start, heard = start, turn = 1;
+  const defaultMs = Math.round(1000 * ready.chunk_seconds);
+  let release = start, heard = start, turn = 0, elapsedMs = 0;
   state.fileHeard = start;
   if (follow) {
     if (player.error) throw Error("浏览器无法播放此文件；取消勾选跟随播放器可逐块识别。");
@@ -348,15 +382,17 @@ async function streamFile(state, channel, ready, upload) {
   while (true) {
     if (state.fileError) throw state.fileError;
     if (channel.error) throw channel.error;
-    const nextFrame = Math.ceil(turn * Math.round(1000 * ready.chunk_seconds) * upload.sample_rate / 1000);
+    // Keep the same cumulative frame boundary as the server, including at 44.1 kHz.
+    const nextMs = elapsedMs + (ready.packet_plan_ms?.[turn] ?? defaultMs);
+    const nextFrame = startFrame + Math.ceil(nextMs * upload.sample_rate / 1000);
     if (follow && player.ended && player.currentTime + 0.1 < end) throw Error("播放已提前结束，请取消跟随播放器后重试。");
-    const played = follow ? (player.ended ? end : player.currentTime) : (startFrame + nextFrame) / upload.sample_rate;
+    const played = follow ? (player.ended ? end : player.currentTime) : nextFrame / upload.sample_rate;
     const target = state.stopping ? state.finalRelease : played;
     release = Math.max(release, Math.min(target, end));
     const final = state.stopping || release >= end;
     if (follow && final && !player.paused) player.pause();
     $("queued").textContent = Math.max(0, release - heard).toFixed(1) + " s";
-    if (!final && release - heard + 1 / upload.sample_rate < ready.chunk_seconds) {
+    if (!final && release < nextFrame / upload.sample_rate) {
       await sleep(60);
       continue;
     }
@@ -365,6 +401,7 @@ async function streamFile(state, channel, ready, upload) {
     if (row.type === "file_wait") { await sleep(60); continue; }
     showResult(row);
     heard = state.fileHeard = row.source_end_seconds;
+    elapsedMs = nextMs;
     turn++;
     if (row.file_complete) break;
   }
@@ -374,6 +411,7 @@ async function streamFile(state, channel, ready, upload) {
 function stop() {
   if (!running || running.stopping) return;
   running.stopping = true;
+  $("flush").disabled = true;
   $("stop").disabled = true;
   if (running.kind === "file") {
     running.finalRelease = $("playback").checked ? player.currentTime : running.fileHeard;
@@ -384,6 +422,19 @@ function stop() {
   status("正在提交最后的音频…");
 }
 $("stop").onclick = stop;
+$("flush").onclick = async () => {
+  const channel = running?.channel;
+  if (!channel || running.stopping || channel.flushing || channel.pending || $("flush").disabled) return;
+  $("flush").disabled = true;
+  try {
+    channel.flushing = channel.request({type: "flush"});
+    showResult(await channel.flushing);
+  } catch (error) {
+    status(error.message, true);
+  } finally {
+    channel.flushing = null;
+  }
+};
 player.addEventListener("timeupdate", () => {
   if (running?.fileStarted && player.currentTime >= running.fileEnd && !player.paused) player.pause();
 });
@@ -398,13 +449,26 @@ player.addEventListener("error", () => {
   }
 });
 
+function packetLengths(info) {
+  const limit = Math.min(8, info.max_packet_seconds ?? 8);
+  const lengths = new Set([info.chunk_seconds]);
+  for (let seconds = 1; seconds <= limit; seconds++) lengths.add(seconds);
+  return [...lengths].sort((a, b) => a - b);
+}
+
 $("start").onclick = async () => {
   if (!health || running) return;
+  const http = health.decode_policy === "http";
+  const seconds = http ? Number($("packetSeconds").value) : health.chunk_seconds;
+  if (http && !packetLengths(health).includes(seconds)) {
+    status("请选择可用的每包时长。", true);
+    return;
+  }
   let windowOptions = {};
   if (health.context_policy === "window") {
     const windowSeconds = $("windowSeconds").valueAsNumber;
     const discardSeconds = $("discardSeconds").valueAsNumber;
-    if (!Number.isFinite(windowSeconds) || windowSeconds < health.chunk_seconds) {
+    if (!Number.isFinite(windowSeconds) || windowSeconds < seconds) {
       status("窗口至少需要容纳一个音频块。", true);
       $("windowSeconds").focus();
       return;
@@ -424,13 +488,14 @@ $("start").onclick = async () => {
   const state = running = {kind: selected(), queue: new CaptureQueue(), fileHeard: 0, stopping: false};
   $("start").disabled = $("settings").disabled = true;
   try {
-    let upload, range = {};
+    let upload, range = {}, plan = [];
     status("准备音频…");
     if (state.kind === "file") {
       if (!health.file_input) throw Error("服务器需要 FFmpeg 才能读取音视频文件。");
       const file = $("file").files[0];
       if (!file) throw Error("请选择音视频文件。");
       range = fileRangeOptions();
+      if (http) plan = filePacketPlan(windowOptions.window_seconds);
       player.pause();
       const response = await fetch("/api/media", {method: "POST", body: file});
       upload = await response.json();
@@ -451,10 +516,19 @@ $("start").onclick = async () => {
     await channel.open;
     const ready = await channel.request({
       type: "start", sample_rate: 16000, source_kind: state.kind, media_id: upload?.media_id,
+      ...(http ? {chunk_ms: Math.round(seconds * 1000)} : {}),
+      ...(plan.length ? {packet_plan_ms: plan} : {}),
       ...(upload ? {include_turn_audio: true} : {}), ...windowOptions, ...range
     });
     if (ready.type !== "ready" || ready.protocol !== "fourth") throw Error("服务未加载 ASR 协议");
+    if ((ready.decode_policy === "http") !== http || (http && ready.chunk_seconds !== seconds)) {
+      throw Error("服务端未确认当前解码策略或分包时长，请刷新后重试。");
+    }
     if (upload) {
+      const confirmed = ready.packet_plan_ms ?? [];
+      if (!Array.isArray(confirmed) || confirmed.length !== plan.length || plan.some((ms, i) => ms !== confirmed[i])) {
+        throw Error("服务端未确认文件分包时长，请刷新后重试。");
+      }
       const start = ready.file_start_seconds, end = ready.file_end_seconds;
       const tolerance = 1 / upload.sample_rate;
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||
@@ -487,6 +561,7 @@ $("start").onclick = async () => {
     if (state.context && state.context.state !== "closed") await state.context.close();
     state.channel?.socket.close();
     running = null;
+    $("flush").disabled = true;
     $("stop").disabled = true;
     $("start").disabled = $("settings").disabled = false;
   }
@@ -494,10 +569,10 @@ $("start").onclick = async () => {
 
 fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
   if (!info.ready || info.protocol !== "fourth") throw Error("ASR 服务尚未就绪");
-  if (!$("windowSettings") || !$("gapNotice") || !$("fileStart") || !$("fileEnd")) {
+  if (!$("flush") || !$("packetPlan") || !$("packetSeconds") || !$("windowSettings") || !$("gapNotice") || !$("fileStart") || !$("fileEnd")) {
     // Older HTML may still load this script through its unversioned URL.
-    if (location.search === "?ui=speaker1") throw Error("服务仍返回旧版页面，请确认 ASR 服务已更新并刷新。");
-    location.replace("/?ui=speaker1");
+    if (location.search === "?ui=http1") throw Error("服务仍返回旧版页面，请确认 ASR 服务已更新并刷新。");
+    location.replace("/?ui=http1");
     return;
   }
   const hasWindow = info.context_policy === "window";
@@ -512,9 +587,33 @@ fetch("/health", {cache: "no-store"}).then(r => r.json()).then(info => {
     $("discardSeconds").value = String(info.discard_seconds);
     $("windowSeconds").disabled = $("discardSeconds").disabled = false;
   }
+  const http = info.decode_policy === "http";
+  $("fixedStep").hidden = http;
+  $("packetSettings").hidden = !http;
+  $("packetPlanSettings").hidden = !http;
+  $("flush").hidden = !http || !info.speaker_delay_enabled || info.action_protocol !== "speaker";
+  if (http) {
+    const menu = $("packetSeconds");
+    for (const seconds of packetLengths(info)) {
+      const option = document.createElement("option");
+      option.value = String(seconds);
+      option.textContent = option.value + (seconds === info.chunk_seconds ? "（默认）" : "");
+      menu.append(option);
+    }
+    menu.value = String(info.chunk_seconds);
+    menu.onchange = () => { $("windowSeconds").min = menu.value; };
+    $("httpPolicy").textContent = [
+      info.speaker_delay_enabled && info.action_protocol === "speaker" ? "换人暂存已开" : "换人暂存已关",
+      info.gap_recovery ? "连续 WAIT 满 " + info.recovery_wait_seconds + " 秒复核" : "WAIT 复核已关",
+      info.repetition_turns && "跨轮重复 " + info.repetition_turns + " 次干预",
+      info.repeat_early_stop_count ? "单轮重复 " + info.repeat_early_stop_count + " 次停止生成" : "单轮早停已关"
+    ].filter(Boolean).join(" · ");
+    $("httpPolicy").hidden = false;
+    $("transcriptHelp").textContent = "只展示 HTTP 回包 src 中的已发正文，换人时另起一段。逐轮日志可对照模型输出、暂存和回包。";
+  }
   health = info;
   $("health").textContent = [info.backend, info.action_protocol === "speaker" ? "说话人切换" : info.action_protocol === "explicit" ? "显式动作" : "纯正文",
-    "每轮直接解码",
+    http ? "HTTP 同款整包解码" : "每轮直接解码",
     ...(hasWindow ? [] : ["当前策略 " + (info.context_policy || "未知") + "，此会话不支持自选窗口"])].join(" · ");
   $("step").textContent = Math.round(info.chunk_seconds * 1000) + " ms";
   $("start").disabled = false;

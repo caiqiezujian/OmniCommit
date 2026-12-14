@@ -1,4 +1,4 @@
-"""One serialized model worker; bounded admission and per-session state."""
+"""Browser transport for HTTP-compatible meetings or single-pass decoding."""
 from __future__ import annotations
 
 import asyncio
@@ -15,13 +15,19 @@ from urllib.parse import urlparse
 
 import numpy as np
 
+from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT
+from .http_repetition import DEFAULT_REPETITION_TURNS
 from .runtime.media import MediaCursor, MediaStore
+from .runtime.streaming import SAMPLE_RATE, chunk_milliseconds
 from .service_session import WebStreamSession
 from .web_file_transcription import decode_file_turn
 
 
 def create_app(backend_factory, options, *, max_sessions=1, auto_reference_factory=None,
-               max_window_seconds=None):
+               max_window_seconds=None, decode_policy="single_pass", packet_seconds=None,
+               max_packet_seconds=8., speaker_delay_enabled=True,
+               repetition_turns=DEFAULT_REPETITION_TURNS,
+               repeat_early_stop_count=DEFAULT_REPEAT_EARLY_STOP_COUNT):
     if auto_reference_factory is not None:
         raise ValueError("OmniCommit reports speaker changes without identity references")
     from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -32,10 +38,36 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     if max_window_seconds is not None and (not math.isfinite(max_window_seconds)
             or max_window_seconds < options.window_seconds):
         raise ValueError("max_window_seconds must cover the default window")
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omnicommit-model")
+    if decode_policy not in ("http", "single_pass"):
+        raise ValueError("Unknown Web decode policy")
+    http_mode = decode_policy == "http"
+    default_seconds = options.chunk_seconds
+    protocol_settings = {"action_protocol": options.protocol, "decode_policy": decode_policy}
+    if http_mode:
+        from .web_http_session import WebHTTPSession
+        if options.context_policy != "window":
+            raise ValueError("HTTP mode requires the window context policy")
+        if packet_seconds is not None:
+            default_seconds = packet_seconds
+        if not 1000 <= chunk_milliseconds(default_seconds) <= chunk_milliseconds(max_packet_seconds):
+            raise ValueError("HTTP packet size must be between one second and the packet limit")
+        if default_seconds > options.window_seconds:
+            raise ValueError("Default packet size exceeds the context window")
+        # Browser cadence is independent of the model's history budget.
+        options = replace(options, chunk_seconds=1.)
+        protocol_settings.update(
+            decode_unit="whole_packet", max_packet_seconds=max_packet_seconds,
+            speaker_delay_enabled=speaker_delay_enabled,
+            speaker_delay_packets=int(speaker_delay_enabled),
+            speaker_delay_max_packets=2 if speaker_delay_enabled else 0,
+            repetition_turns=repetition_turns, repeat_early_stop_count=repeat_early_stop_count,
+            gap_recovery=options.enable_recovery and options.protocol in ("speaker", "explicit"),
+            recovery_wait_seconds=options.recovery_wait_seconds, recovery_window_seconds=8.,
+            recovery_mode="merged_audio")
+    executor = ThreadPoolExecutor(max_workers=max_sessions if http_mode else 1,
+                                  thread_name_prefix="omnicommit-model")
     active = set()
     backend = None
-    protocol_settings = {"action_protocol": options.protocol, "decode_policy": "single_pass"}
     media_store = MediaStore(max_slots=max(2, max_sessions * 2))
 
     def window_settings(selected):
@@ -59,6 +91,14 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
         expiry_task = None
         try:
             backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
+            if http_mode:
+                protocol_settings.update(
+                    scheduling_mode=getattr(backend, "scheduling_mode", "synchronous"),
+                    enforce_eager=getattr(backend, "enforce_eager", None),
+                    cudagraph_mode=getattr(backend, "cudagraph_mode", None),
+                    forced_max_new_tokens=getattr(backend, "forced_max_new_tokens", None),
+                    max_batch_size=getattr(backend, "max_batch_size", 1),
+                    repeat_early_stop_count=getattr(backend, "repeat_early_stop_count", repeat_early_stop_count))
             expiry_task = asyncio.create_task(expire_uploads())
             yield
         finally:
@@ -68,6 +108,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             # In-flight generation finishes before shutdown; no model racing.
             executor.shutdown(wait=True, cancel_futures=True)
             media_store.close()
+            if http_mode and hasattr(backend, "close"):
+                await asyncio.to_thread(backend.close)
 
     app = FastAPI(lifespan=lifespan)
     app.state.media_store = media_store
@@ -81,10 +123,11 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
 
     @app.get("/health")
     async def health():
-        return JSONResponse({"ready": backend is not None, "protocol": "fourth", "active_sessions": len(active),
-                "max_sessions": max_sessions, "chunk_seconds": options.chunk_seconds,
+        return JSONResponse({"ready": backend is not None and getattr(backend, "ready", True),
+                "protocol": "fourth", "active_sessions": len(active),
+                "max_sessions": max_sessions, "chunk_seconds": default_seconds,
                 "context_policy": options.context_policy,
-                "backend": type(backend).__name__ if backend else None,
+                "backend": getattr(backend, "backend_name", type(backend).__name__) if backend else None,
                 "max_new_tokens": getattr(backend, "max_new_tokens", None),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "native_prefix_caching": getattr(backend, "enable_prefix_caching", False),
@@ -153,13 +196,29 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             range_keys = ("file_start_seconds", "file_end_seconds")
             if source_kind != "file" and any(key in init for key in range_keys):
                 raise ValueError("A file range requires an uploaded file session")
+            send_seconds = default_seconds
             if "chunk_ms" in init:
-                raise ValueError("This service uses a fixed chunk length")
+                if not http_mode:
+                    raise ValueError("This service uses a fixed chunk length")
+                ms = init["chunk_ms"]
+                if type(ms) is not int or not 1000 <= ms <= round(max_packet_seconds * 1000):
+                    raise ValueError(f"chunk_ms 须为 1000 至 {max_packet_seconds * 1000:g} 的整数")
+                send_seconds = ms / 1000
             window_keys = ("window_seconds", "discard_seconds")
             overrides = {key: init[key] for key in window_keys if key in init}
             if overrides and options.context_policy != "window":
                 raise ValueError("Window settings require the window context policy")
             selected = replace(options, **overrides) if overrides else options
+            if http_mode and selected.window_seconds < send_seconds:
+                raise ValueError("窗口长度不能小于每包时长。")
+            plan = init.get("packet_plan_ms", [])
+            if "packet_plan_ms" in init:
+                if not http_mode or source_kind != "file":
+                    raise ValueError("自定义分包只适用于 HTTP 模式下的文件转录。")
+                upper_ms = min(round(max_packet_seconds * 1000), int(selected.window_seconds * 1000))
+                if not isinstance(plan, list) or len(plan) > 512 or any(
+                        type(ms) is not int or not 1000 <= ms <= upper_ms for ms in plan):
+                    raise ValueError(f"最多指定 512 包，每包须为 1000 至 {upper_ms} 毫秒的整数。")
             settings = window_settings(selected)
             limit = settings.get("max_window_seconds")
             if limit is not None and selected.window_seconds > limit + 1e-8:
@@ -167,53 +226,62 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
             if source_kind == "file":
                 upload = media_store.claim(init.get("media_id"))
                 cursor = MediaCursor(upload, start_seconds=init.get("file_start_seconds", 0),
-                                     end_seconds=init.get("file_end_seconds"))
+                                     end_seconds=init.get("file_end_seconds"), packet_plan_ms=plan)
                 source_heard = cursor.start_seconds
-            session = WebStreamSession(backend, selected)
+            if http_mode:
+                session = WebHTTPSession(backend, selected, speaker_delay_enabled=speaker_delay_enabled,
+                                         repetition_turns=repetition_turns,
+                                         repeat_early_stop_count=repeat_early_stop_count)
+            else:
+                session = WebStreamSession(backend, selected)
             active.add(session)
             admitted = True
             await websocket.send_json({"type": "ready", "protocol": "fourth",
-                "chunk_seconds": options.chunk_seconds,
+                "chunk_seconds": send_seconds,
+                **({"packet_plan_ms": plan} if plan else {}),
                 **({"file_start_seconds": cursor.start_seconds, "file_end_seconds": cursor.end_seconds}
                    if cursor is not None else {}),
-                "context_policy": options.context_policy, "backend": type(backend).__name__,
-                "warning": {"window": "窗口将超长时按整轮丢弃旧音频；连续 WAIT 也使用相同规则。",
+                "context_policy": options.context_policy,
+                "backend": getattr(backend, "backend_name", type(backend).__name__),
+                "warning": {"window": "窗口超长时按整包丢弃旧音频。",
                             "rolling": "Rolling mode is an unverified tail heuristic",
                             "verified": "Verified watermarks required before safe context eviction"}[options.context_policy],
                 "automatic_reference": "disabled",
                 "auto_reference": "disabled",
                 **settings, **protocol_settings})
             while True:
-                # A user may pause file playback for longer than two minutes.
-                # Live capture keeps an inactivity limit; files wait for an
-                # explicit resume/end or a transport disconnect.
+                # HTTP meetings and file playback can stay paused until explicit end/disconnect.
                 receive = websocket.receive()
-                receive_task = asyncio.ensure_future(receive if cursor is not None else asyncio.wait_for(receive, 120))
+                receive_task = asyncio.ensure_future(receive if cursor is not None or http_mode
+                                                     else asyncio.wait_for(receive, 120))
                 packet = await receive_task
                 receive_task = None
                 if packet.get("type") == "websocket.disconnect":
                     break
                 raw = None  # Set only when file_next actually releases new samples.
+                flush_only = False
                 binary = packet.get("bytes")
                 if binary is not None:
                     if cursor is not None:
                         raise ValueError("File sessions accept only playback-gated server audio")
-                    if not binary or len(binary) % 2 or len(binary) > round(options.chunk_seconds * 16000) * 2:
+                    limit_seconds = max_packet_seconds if http_mode else send_seconds
+                    if not binary or len(binary) % 2 or len(binary) > round(limit_seconds * SAMPLE_RATE) * 2:
                         raise ValueError("Invalid PCM16 chunk byte length")
                     pcm = np.frombuffer(binary, dtype="<i2").astype(np.float32) / 32768.0
                     call = lambda: session.step(pcm)
                 else:
                     event = json.loads(packet.get("text", ""))
-                    if "chunk_ms" in event:
-                        raise ValueError("chunk_ms can only be selected when starting a session")
+                    if "chunk_ms" in event or "packet_plan_ms" in event:
+                        raise ValueError("chunk_ms and packet_plan_ms can only be selected at session start")
                     if any(key in event for key in window_keys):
                         raise ValueError("窗口长度和丢弃长度只能在开始转录时设置。")
                     if any(key in event for key in range_keys):
                         raise ValueError("The file range can only be selected when starting a session")
-                    if event.get("type") == "end":
-                        if cursor is not None and not cursor.finished:
+                    if event.get("type") == "end" or (http_mode and event.get("type") == "flush"):
+                        flush_only = event["type"] == "flush"
+                        if not flush_only and cursor is not None and not cursor.finished:
                             raise ValueError("Drain the played file audio before ending")
-                        if cursor is not None and session.turn_count == 0:
+                        if not flush_only and cursor is not None and session.turn_count == 0:
                             await websocket.send_json({"type": "file_end_empty", "heard_seconds": 0,
                                                        "source_heard_seconds": source_heard})
                             break
@@ -226,7 +294,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                         # File I/O and scipy resampling should not block other
                         # sockets. Wait for this worker before closing its file.
                         task = asyncio.create_task(asyncio.to_thread(cursor.next_chunk,
-                            event.get("release_seconds"), options.chunk_seconds,
+                            event.get("release_seconds"), send_seconds,
                             final=event.get("final", False)))
                         raw = await asyncio.shield(task)
                         task = None
@@ -260,6 +328,9 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 # Cancellation must not free a session while its worker runs.
                 result = await asyncio.shield(task)
                 task = None
+                if flush_only:
+                    # Like POST /end with post_msg_end_msg=false: no new turn or EOS.
+                    result.update(event="flush", turn=session.turn_count)
                 if cursor is not None:
                     source_heard = attempted_source_end
                     attempted_source_end = None
@@ -331,7 +402,8 @@ def serve_web(parser, args, backend_factory, options, app_factory):
         parser.error(str(exc))
     import uvicorn
     app = app_factory(backend_factory, options, max_sessions=args.max_sessions)
-    max_ms = round(options.chunk_seconds * 1000)
+    packet_limit = args.max_packet_seconds if getattr(args, "decode_policy", None) == "http" else options.chunk_seconds
+    max_ms = round(packet_limit * 1000)
     uvicorn.run(app, host=args.host, port=args.port, workers=1,
                 ws_max_size=max(65536, max_ms * 32),  # mono PCM16 at 16 kHz
                 ws_max_queue=4, ssl_certfile=certfile, ssl_keyfile=keyfile)

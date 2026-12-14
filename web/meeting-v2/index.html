@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="omnicommit-ui" content="fourth-meeting-v2">
   <title>OmniCommit ASR · 实时会议转录</title>
-  <link rel="stylesheet" href="/web/meeting-v2/style.css?v=turnaudio1">
+  <link rel="stylesheet" href="/web/meeting-v2/style.css?v=http1">
   <script defer src="/web/meeting-v2/log-archive.js?v=speaker1"></script>
-  <script defer src="/web/meeting-v2/turn-log.js?v=turnaudio1"></script>
+  <script defer src="/web/meeting-v2/turn-log.js?v=http1"></script>
   <script defer src="/web/meeting-v2/turn-audio.js?v=turnaudio1"></script>
-  <script type="module" src="/web/meeting-v2/app.js?v=singlepass1"></script>
+  <script type="module" src="/web/meeting-v2/app.js?v=http1"></script>
 </head>
 <body>
   <header><strong>OmniCommit ASR</strong><span>多语种流式转录</span></header>
@@ -23,13 +23,23 @@
             <label><input type="radio" name="source" value="system"><span>电脑声音</span></label>
             <label><input type="radio" name="source" value="file"><span>音视频文件</span></label>
           </div>
-          <p class="hint">音频块时长：<span id="step">—</span></p>
+          <p class="hint" id="fixedStep">音频块时长：<span id="step">—</span></p>
+          <div class="window-settings" id="packetSettings" hidden>
+            <label>每包时长（秒）<select id="packetSeconds" aria-describedby="packetHelp"></select></label>
+            <p class="hint" id="packetHelp">每包整体送入模型，最后一包按实际时长送入。</p>
+          </div>
           <div class="window-settings" id="windowSettings">
             <label>窗口长度（秒）<input id="windowSeconds" type="number" min="0" step="any" value="60" disabled></label>
             <label>每次丢弃长度（秒）<input id="discardSeconds" type="number" min="0" step="any" value="50" disabled></label>
           </div>
           <div id="fileOptions" hidden>
             <label>选择本地文件 <input id="file" type="file" accept="audio/*,video/*"></label>
+            <div id="packetPlanSettings" hidden>
+              <label>前几包时长（秒，可选）
+                <input id="packetPlan" type="text" placeholder="3,2,6" aria-describedby="packetPlanHelp">
+              </label>
+              <p class="hint" id="packetPlanHelp">用逗号或空格分隔。留空或用完后，按上方每包时长继续。</p>
+            </div>
             <div class="window-settings" role="group" aria-label="文件转录区间">
               <label>转录起点<input id="fileStart" type="text" placeholder="文件开头" aria-describedby="fileRangeHelp"></label>
               <label>转录终点<input id="fileEnd" type="text" placeholder="文件结尾" aria-describedby="fileRangeHelp"></label>
@@ -42,10 +52,12 @@
         </fieldset>
         <div class="buttons">
           <button id="start" class="primary" disabled>开始转录</button>
+          <button id="flush" hidden disabled title="模拟 HTTP 暂停收尾，发出暂存文字并保留会议历史">发出暂存</button>
           <button id="stop" disabled>结束并处理尾部</button>
         </div>
         <p id="status" class="status" role="status">等待开始</p>
         <p id="health" class="hint" role="status">正在连接模型…</p>
+        <p id="httpPolicy" class="hint" hidden></p>
         <p id="captureHelp" class="hint">麦克风与电脑声音需要 HTTPS 或 localhost；电脑声音需在共享窗口中勾选共享音频。</p>
         <div class="controls">
           <div class="metric">已处理：<span id="heard">0.0 s</span></div>
@@ -60,7 +72,7 @@
           <button id="saveText" disabled>导出 TXT</button>
           <button id="saveLog" disabled>导出 JSONL</button>
         </div>
-        <p class="hint">连续提交的正文接在同一段，换人时另起一段。原始模型输出可在逐轮日志里查看。</p>
+        <p class="hint" id="transcriptHelp">连续提交的正文接在同一段，换人时另起一段。原始模型输出可在逐轮日志里查看。</p>
         <p id="gapNotice" class="error" role="status" hidden></p>
         <div id="words" class="transcript" aria-label="已提交的转录正文" aria-live="polite"></div>
         <details id="logPanel" open>
@@ -72,6 +84,7 @@
                 <option value="model">模型全部轮次</option>
                 <option value="WAIT">仅 WAIT</option>
                 <option id="committedFilter" value="DIRECT">仅 DIRECT</option>
+                <option value="interventions">仅换人、复核和拦截</option>
                 <option value="gaps">仅转录缺口</option>
                 <option value="all">全部事件（含文件轮询）</option>
               </select>

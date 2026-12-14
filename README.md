@@ -21,7 +21,7 @@ HTTP 默认在后台运行。需要在终端直接排查启动问题时，用 `b
 
 ### HTTP 推理速度对照
 
-新版 `http_config.sh` 配置了 `HTTP_ENFORCE_EAGER=false`，允许 vLLM 编译并使用 CUDA Graph。首次启动可能更慢，也可能需要更多显存。遇到编译失败或显存不足时，改为 `true` 再重启。旧配置缺少这一项时仍使用原来的 Eager 模式。直接指定模型路径会跳过配置文件，此时可传 `--no-enforce-eager` 试用加速。Web 保持原模式。
+新版 `http_config.sh` 配置了 `HTTP_ENFORCE_EAGER=false`，允许 vLLM 编译并使用 CUDA Graph。首次启动可能更慢，也可能需要更多显存。遇到编译失败或显存不足时，改为 `true` 再重启。旧配置缺少这一项时仍使用原来的 Eager 模式。直接指定模型路径会跳过配置文件，此时可传 `--no-enforce-eager` 试用加速。Web 的对应配置为 `WEB_ENFORCE_EAGER`。
 
 启动后可用 `curl -fsS http://127.0.0.1:18892/health | python3 -m json.tool` 查看引擎返回的 `enforce_eager` 和 `cudagraph_mode`。其中 `NONE` 表示图模式关闭。其他模式表示配置允许使用图，单次请求是否用到图还取决于运行时调度。
 
@@ -34,13 +34,18 @@ python3 tools/bench_http.py meeting.wav --url http://127.0.0.1:18892 \
 
 对比各档的 `post_latency_ms.p95` 和 `timely_percent_of_planned`（计划请求中 1 秒内成功返回的占比），同时核对错误数和正文。首行的 `meeting_prefix` 可用于查找本次测试的会议日志。普通 `events.jsonl` 的「逐轮 → 实际模型调用」分开记录首解和复核。排队、调度至首 token、首至末 token 都包含在引擎耗时内，不要重复相加。生成超过一个 token 时，用「首至末token_ms」除以「生成token − 1」可估算每个后续 token 的平均耗时。引擎未提供的时间戳会省略。
 
-## Web 逐轮转录
+## 在 Web 上测试 HTTP 的识别和回包效果
 
-麦克风、系统声音和上传文件都按配置步长转录，默认每秒调用一次模型。静音也交给模型判断。连续 5 轮返回 `WAIT` 后，第 6 轮按原历史追加新音频，系统提示词仍只在上下文开头出现。模型给出换人标记时，网页按原规则换行展示。
+用新版 `web_config.sh`，核对 GPU、模型和 HTTPS 地址后运行 `bash start_server.sh`。默认 `WEB_DECODE_POLICY=http`，页面显示「HTTP 同款整包解码」，Web 的 `/health` 返回 `"decode_policy":"http"`。Web 在进程内复用 HTTP 的会议处理代码和 vLLM 异步推理方式，可以单独启动。两边各自加载模型和配置，测试时请核对模型路径、窗口、换人延迟、WAIT 复核、重复阈值和生成上限。
 
-只有空白或换人标记的 `DIRECT` 按 `WAIT` 处理。达到生成上限时，页面标记待核对区间，服务丢弃未完成的候选，下一轮从空历史继续。正常的窗口裁剪和 KV 前缀缓存保持不变。
+1. 麦克风、电脑声音、音视频文件均可在开始前选每包时长，默认 1 秒，最大 8 秒。选 3 秒就整包送入模型，尾包按实际长度处理。页面仍可调整历史窗口和丢弃长度。
+2. 需要复现不同包长时，选择音视频文件，在「前几包时长」填 `3,2,6`。前三包依次取 3 秒、2 秒、6 秒，之后按上方所选的固定长度继续。最多填 512 包，每包至少 1 秒，支持毫秒精度。转录区间从所选起点开始计时。
+3. 实时转录和导出的正文只使用已经返回的 `src`，将 `<|SPK_CHANGE|>` 显示为换行。逐轮日志保留含标签的 `src`、暂存文字、每次模型调用和重解区间。点击「本轮」听到的是这一次新传入的音频。结束时会释放未发的最后一段。
+4. 出现暂存时，可点「发出暂存」模拟 HTTP 的 `post_msg_end_msg=false`。这一步只发送已暂存的文字，保留会议历史，下一包可以继续转录。暂停文件播放器只会停止送入新音频。
 
-升级时请使用新版 `web_config.sh`，将自己的 GPU、模型路径和 HTTPS 配置填回去。旧版 Web 的 Silero、连续 WAIT 复核和每轮提示词参数已移除。Web 的 `/health` 会显示 `"decode_policy":"single_pass"`。
+例如第一包识别出「换 你好」，第二包预判为 WAIT，两次 `src` 都为空。第三包直接合并三包音频，若识别为「换 안녕하세요.」，页面只显示「안녕하세요.」。在逐轮日志中筛选「仅换人、复核和拦截」可核对处理过程。导出 JSONL 后可对照 `model_calls`、`history_write` 和 `src`。
+
+要对照原来的 Web 单次解码，把 `WEB_DECODE_POLICY` 改为 `single_pass` 并重启。直接给启动脚本传模型路径会跳过配置文件，此时需显式传 `--decode-policy http` 才使用 HTTP 规则。浏览器通过 WebSocket 传音频，音频来源、上游静音过滤、HTTP 请求限流和网络耗时仍需在实际链路中验证。
 
 ## HTTP 收包和回包
 

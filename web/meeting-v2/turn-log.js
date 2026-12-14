@@ -4,7 +4,8 @@
 const LOG_PAGE_SIZE = 50;
 
 function logHistory(protocol = 'fourth') {
-  return {protocol, all: [], model: [], WAIT: [], DIRECT: [], gaps: [], waitRun: 0, waitSeconds: 0, lastDirect: null, error: null};
+  return {protocol, all: [], model: [], WAIT: [], DIRECT: [], gaps: [], interventions: [],
+    waitRun: 0, waitSeconds: 0, lastDirect: null, error: null};
 }
 
 function indexLogRow(history, row) {
@@ -13,6 +14,10 @@ function indexLogRow(history, row) {
   if (row.type === 'error') history.error = row;
   if (row.type !== 'result') return;
   history.model.push(row);
+  if (row.speaker_delivery || row.recovery || row.repetition || row.output_guard
+      || row.truncation || row.reply_normalization || row.model_calls?.length > 1) {
+    history.interventions.push(row);
+  }
   if (row.truncation?.status === 'gap') {
     history.gaps.push(row);
     history.waitRun = 0;
@@ -21,6 +26,10 @@ function indexLogRow(history, row) {
     history[row.action].push(row);
     if (row.action === 'DIRECT') {
       history.lastDirect = row;
+      history.waitRun = 0;
+      history.waitSeconds = 0;
+    } else if (row.event === 'audio' && (row.recovery?.recount_from_turn
+        || (row.primary_model_wait === false && row.recovery?.phase !== 'sliding'))) {
       history.waitRun = 0;
       history.waitSeconds = 0;
     } else if (row.event === 'audio') {
@@ -42,7 +51,7 @@ function gapMessage(row) {
 
 function logHeading(row) {
   if (row.type !== 'result') return row.type;
-  const fields = ['第 ' + row.turn + ' 轮'];
+  const fields = [row.event === 'flush' ? '第 ' + row.turn + ' 轮后 · 手动收尾' : '第 ' + row.turn + ' 轮'];
   const audioLabel = row.event === 'audio' ? '本轮新增音频 · ' : '';
   if (Number.isFinite(row.source_start_seconds) && Number.isFinite(row.source_end_seconds)) {
     fields.push(audioLabel + '原文件 ' + row.source_start_seconds.toFixed(3) + '–' + row.source_end_seconds.toFixed(3) + ' s');
@@ -50,8 +59,13 @@ function logHeading(row) {
     fields.push(audioLabel + '会话 ' + row.start_seconds.toFixed(3) + '–' + row.end_seconds.toFixed(3) + ' s');
   }
   if (row.event === 'end_of_audio') fields.push('音频结束');
+  if (row.speaker_delivery?.previous) fields.push('换人 · ' + row.speaker_delivery.previous);
+  if (row.repetition) fields.push(row.repetition.retry_attempted ? '跨轮重复重试' : '跨轮重复拦截');
+  if (row.output_guard) fields.push(row.output_guard.reason === 'generation_loop'
+    ? '单轮重复拦截' : '短句拦截');
   if (row.recovery) {
-    const status = {accepted: '已提交', wait: '继续等待', rejected: '未采纳', truncated: '达到输出上限', error: '解码异常'};
+    const status = {accepted: typeof row.src === 'string' ? '已采纳' : '已提交', wait: '继续等待',
+      rejected: '未采纳', truncated: '达到输出上限', error: '解码异常', skipped_identical: '输入相同，跳过重试'};
     const recovery = row.recovery;
     const label = recovery.mode === 'inline' ? '单路恢复' : recovery.phase === 'sliding' ? '滑窗前移' : '连续 WAIT 复核';
     fields.push(`${label} · 第 ${recovery.start_turn}–${recovery.end_turn} 轮 · ${status[recovery.status] || recovery.status}`);
@@ -65,8 +79,34 @@ function logHeading(row) {
   if (row.truncation?.status === 'recovered') fields.push('生成达到长度上限，重试已完成');
   if (row.end_reason === 'gap_already_reported') fields.push('已关闭，缺口见上一条记录');
   if (row.evicted_this_turn) fields.push('本轮裁剪');
-  if (Number.isFinite(row.generation_seconds)) fields.push('模型 ' + row.generation_seconds.toFixed(2) + ' s');
+  if (typeof row.src === 'string' && Number.isFinite(row.service_seconds)) {
+    fields.push('处理 ' + row.service_seconds.toFixed(2) + ' s');
+  } else if (Number.isFinite(row.generation_seconds)) fields.push('模型 ' + row.generation_seconds.toFixed(2) + ' s');
   return fields.join(' · ');
+}
+
+// Use the same sequence of calls, decisions and src in the browser and the TXT journal.
+function httpLines(row) {
+  const lines = [];
+  const calls = row.model_calls || [];
+  for (const call of calls) {
+    const span = call['本次待识别音频_s'];
+    const range = span?.length === 2 ? ' ' + span.join('–') + ' s' : '';
+    lines.push([call['方式'] + range, call['异常'] || call['模型原始输出'] || '（空）']);
+  }
+  if (!calls.length && row.action) lines.push(['模型输出', row.text || row.action]);
+  if (row.error) lines.push(['处理失败', row.error, 'error']);
+  const delivery = row.speaker_delivery;
+  if (delivery?.reason) lines.push(['换人处理', delivery.reason]);
+  if (row.history_write && row.history_write['回复'] !== calls.at(-1)?.['模型原始输出']) {
+    lines.push(['写入历史', row.history_write['回复']]);
+  }
+  lines.push(['HTTP src', row.src || '（空）', 'log-src']);
+  if (delivery?.pending_text) {
+    lines.push(['换人暂存', delivery.pending_text, 'log-pending']);
+    if (delivery.next) lines.push(['下一包', delivery.next]);
+  }
+  return lines;
 }
 
 function turnAudioControls(review, sessionId, turn) {
@@ -102,7 +142,17 @@ function logEntry(row, review, sessionId) {
   heading.textContent = logHeading(row);
   const output = document.createElement('span');
   output.className = 'log-output';
-  if (row.type === 'result' && row.event === 'audio') {
+  if (row.type === 'result' && typeof row.src === 'string') {
+    for (const [label, text, style] of httpLines(row)) {
+      const line = document.createElement('span');
+      line.className = 'log-line ' + (style || '');
+      const name = document.createElement('span');
+      name.className = 'log-output-label';
+      name.textContent = label;
+      line.append(name, document.createTextNode(text));
+      output.append(line);
+    }
+  } else if (row.type === 'result' && row.event === 'audio') {
     output.classList.add('log-commit');
     const label = document.createElement('span');
     label.className = 'log-output-label';
@@ -257,6 +307,7 @@ class MeetingTurnLog {
     indexLogRow(this.current, original);
     if (this.currentId) this.archive.append(this.currentId, original);
     if (this.view !== this.current) return;
+    if (row.type === 'ready' && row.decode_policy === 'http') this.get('logFollow').checked = true;
     const entries = this.visible();
     if (entries[entries.length - 1] !== original) {
       if (this.current.all.length === 1 || (this.get('logPanel').open && (row.type === 'result' || row.type === 'error'))) this.controls();
@@ -345,7 +396,11 @@ class MeetingTurnLog {
     if (this.loading) return;
     const rows = jsonl ? this.view.all : this.view.model;
     if (!rows.length) return;
-    const lines = rows.map(row => jsonl ? JSON.stringify(row) : logHeading(row) + '  ' + (row.text ?? row.action));
+    const lines = rows.map(row => {
+      if (jsonl) return JSON.stringify(row);
+      if (typeof row.src !== 'string') return logHeading(row) + '  ' + (row.text ?? row.action);
+      return [logHeading(row), ...httpLines(row).map(([label, text]) => '  ' + label + '  ' + text)].join('\n');
+    });
     const session = this.sessions.get(this.selectedId);
     const date = session.startedAt.slice(0, 19).replace(/:/g, '-');
     const source = (session.sourceName || session.sourceKind).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_').slice(0, 64);

@@ -33,7 +33,12 @@ input, select { font: inherit; border: 1px solid #d4ddea; border-radius: 7px; pa
 label { display: block; margin: 12px 0; }
 .window-settings { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; }
 .window-settings label { margin: 0; }
-.window-settings input { display: block; width: 8em; margin-top: 4px; }
+.window-settings input, .window-settings select { display: block; width: 8em; margin-top: 4px; }
+#packetSettings { align-items: center; }
+#packetHelp { flex: 1 1 12em; margin: 0; line-height: 1.6; }
+#packetPlan { display: block; margin-top: 4px; width: 100%; }
+#packetPlanHelp { margin-top: 0; }
+#httpPolicy { padding: 10px 14px; border-radius: 8px; background: #f4f7fc; color: #375475; line-height: 1.75; }
 .tabs label { position: relative; margin: 0; }
 .tabs input { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 .tabs input:focus-visible + span, button:focus-visible { outline: 2px solid #2458ae; outline-offset: 2px; }
@@ -64,6 +69,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 250px; overflo
 .log-output-label { margin-right: 8px; color: #50647e; font-size: 12px; }
 .log-speaker-change { padding: 0 4px; margin: 0 4px; border-radius: 3px; background: #edf2fa; color: #355a78; font-size: 12px; }
 .log-entry[data-action="DIRECT"] .log-output { color: #175843; }
+.log-line { display: block; white-space: pre-wrap; }
+.log-src { color: #175843; font-weight: 600; }
+.log-pending { color: #955a0b; }
 .log-entry pre { margin: 6px 0; max-height: none; }
 .turn-audio-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; color: #65738b; font-size: 12px; }
 .turn-audio-controls button { padding: 3px 8px; border-radius: 6px; font-size: 12px; }

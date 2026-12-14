@@ -74,4 +74,55 @@ assert.equal(words.children.at(-1).className, 'segment speaker-change');
 field('saveText').onclick();
 assert.ok(downloaded.endsWith('Next. Okay\n好。\n Weiter.'));
 assert.ok(!downloaded.includes('<|'));
-console.log('Fourth transcript row and export checks passed');
+
+// A draft must never enter the visible transcript, including when the model took
+// a different action than the client sees or when the last draft is flushed.
+words.children = [];
+vm.runInContext('health = {decode_policy:"http"}; transcript = []; currentParagraph = null;', ctx);
+function deliver(payload) {
+  ctx.result = {type:'result', event:'audio', action:'DIRECT', end_seconds:5, generation_seconds:.1,
+    transcript_parts:[{speaker_change:true, text:'临时草稿'}], src:'', delivered_parts:[], ...payload};
+  vm.runInContext('showResult(result)', ctx);
+}
+deliver({src:'几点到？', delivered_parts:[{text:'几点到？'}]});
+deliver({action:'WAIT'});
+assert.deepEqual(words.children.map(el => el.textContent), ['几点到？']);
+deliver({src:'<|SPK_CHANGE|>九点到。', delivered_parts:[{speaker_change:true, text:'九点到。'}]});
+deliver({...gap, status:'error', error:'解码异常'});
+assert.match(notice.textContent, /解码异常/);
+deliver({action:'WAIT', src:'<|SPK_CHANGE|>好的。', delivered_parts:[{speaker_change:true, text:'好的。'}]});
+deliver({event:'end_of_audio', action:null, src:'再见。', delivered_parts:[{speaker_change:false, text:'再见。'}]});
+assert.deepEqual(words.children.map(el => el.textContent), ['几点到？', '九点到。', '好的。再见。']);
+field('saveText').onclick();
+assert.equal(downloaded, '几点到？\n九点到。\n好的。再见。');
+
+// Flush a pending speaker while capture finishes another audio packet.
+// The next audio request must wait for the manual flush's reply.
+const sent = [];
+let resolveFlush;
+ctx.manual = new Promise(resolve => { resolveFlush = resolve; });
+ctx.sent = sent;
+ctx.location = {protocol:'https:', host:'localhost'};
+ctx.WebSocket = class {
+  send(packet) {
+    const {type} = JSON.parse(packet);
+    sent.push(type);
+    const reply = {type:'result', event:'flush', src:'<|SPK_CHANGE|>暂存。', action:null, turn:5,
+      delivered_parts:[{text:'暂存。', speaker_change:true}], end_seconds:5, generation_seconds:0};
+    const finish = () => this.onmessage({data:JSON.stringify(reply)});
+    if (type === 'flush') ctx.manual.then(finish);
+    else queueMicrotask(finish);
+  }
+};
+vm.runInContext('running = {channel: new Channel(() => {}, () => {})}', ctx);
+deliver({speaker_delivery:{pending_text:'<|SPK_CHANGE|>暂存。'}});
+assert.equal(field('flush').disabled, false);
+const flushing = field('flush').onclick();
+const next = vm.runInContext('running.channel.request({type:"file_next"})', ctx);
+assert.deepEqual(sent, ['flush']);
+resolveFlush();
+await Promise.all([flushing, next]);
+assert.deepEqual(sent, ['flush', 'file_next']);
+assert.equal(field('flush').disabled, true);
+assert.equal(words.children.at(-1).textContent, '暂存。');
+console.log('ASR transcript row and export checks passed');

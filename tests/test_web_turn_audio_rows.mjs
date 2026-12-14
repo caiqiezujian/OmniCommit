@@ -87,3 +87,20 @@ test('sliding review shows the window actually heard and its WAIT outcome', () =
   const [details] = context.logEntry(row, null, 'live').children;
   assert.match(details.textContent, /滑窗前移 · 第 2–6 轮 · 继续等待/);
 });
+
+test('HTTP journal distinguishes original calls, adopted history, pending text, and actual src', () => {
+  const row = {type:'result', event:'audio', turn:3, action:'DIRECT', src:'几点到？',
+    model_calls:[{'方式':'换人预判', '模型原始输出':'<|DIRECT|>九点'},
+      {'方式':'换人合并解码', '本次待识别音频_s':[0,3], '模型原始输出':'<|DIRECT|>几点到？<|SPK_CHANGE|>九点到。'}],
+    history_write:{'回复':'<|DIRECT|>几点到？'},
+    speaker_delivery:{pending_text:'<|SPK_CHANGE|>九点到。', next:'等待下一包'}};
+  const [details] = context.logEntry(row, null, 'http').children;
+  assert.match(details.textContent, /换人预判.*换人合并解码 0–3 s.*写入历史.*HTTP src几点到？换人暂存.*九点到。.*等待下一包/);
+  const history = context.logHistory();
+  context.indexLogRow(history, row);
+  assert.equal(history.interventions.length, 1);
+  const end = {type:'result', event:'end_of_audio', turn:4, action:null, src:'<|SPK_CHANGE|>九点到。'};
+  assert.match(context.logEntry(end).textContent, /音频结束.*HTTP src<\|SPK_CHANGE\|>九点到。/);
+  const error = {...end, event:'audio', src:'', error:'推理超时', truncation:{status:'gap', start_seconds:3, end_seconds:4}};
+  assert.match(context.logEntry(error).textContent, /转录待核对.*处理失败推理超时.*HTTP src（空）/);
+});
