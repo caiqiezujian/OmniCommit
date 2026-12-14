@@ -4,6 +4,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 from threading import Event, Lock, Thread
 
@@ -12,6 +13,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_plan_translation import DIRECT, SPK_CHANGE, WAIT, lines, stamps, train, write
 import translate_pipeline as p
+
+
+LANGUAGE_NAMES = {"中文": "zh", "俄语": "ru", "法语": "fr", "德语": "de", "日语": "ja"}
 
 
 def dataset(n):
@@ -32,14 +36,17 @@ def translated(target, text):
 
 
 def success(task):
-    items = [{"id": x["id"], "translation": translated(task["target_lang"], x["text"])}
-             for x in reversed(task["items"])]
-    choice = {"finish_reason": "stop", "message": {"content": json.dumps({"items": items})}}
+    choice = {"finish_reason": "stop", "message": {"content": translated(task["target_lang"], task["text"])}}
     return 200, {"choices": [choice]}
 
 
 def source_line(task):
-    return int(task["items"][0]["text"].split()[1].split("/")[0])
+    return int(task["text"].split()[1].split("/")[0])
+
+
+def requested_segments(plans, stop_on_first=()):
+    return Counter((row["target_lang"], text.strip()) for row in plans
+                   for text in (row["texts"][:1] if row["train_line"] in stop_on_first else row["texts"]))
 
 
 def stats():
@@ -57,7 +64,10 @@ def server(tmp_path, monkeypatch):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            task = json.loads(body["messages"][-1]["content"])
+            message, = body["messages"]
+            assert message["role"] == "user"
+            match = re.fullmatch(r"原文：(.*)\n请你直接把它翻译成(.+)，直接返回我翻译后的结果即可！", message["content"])
+            task = {"text": match[1], "target_lang": LANGUAGE_NAMES[match[2]]}
             self.server.calls.append((self.path, self.headers.get("Authorization"), body, task))
             status, result = self.server.reply(task)
             data = json.dumps(result).encode()
@@ -118,17 +128,22 @@ def test_shards_order_skip_and_resume(server):
     parts = sorted((out / "shards").glob("part-*/input.txt"))
     assert [path.parent.name for path in parts] == [f"part-{i:02d}" for i in range(16)]
     assert sorted((r for path in parts for r in lines(path)), key=lambda r: r["sample_id"]) == plans
-    assert Counter(source_line(task) for *_, task in server.calls) == Counter(range(1, 20))
+    segments = requested_segments(plans, stop_on_first=(3, 7))
+    assert Counter((q["target_lang"], q["text"]) for *_, q in server.calls) == segments
     by_line = {r["train_line"]: r for r in plans}
     for path, auth, body, task in server.calls:
         plan = by_line[source_line(task)]
         assert path == "/v1/chat/completions" and auth == "Bearer offline-key"
         assert body["model"] == p.MODEL_NAME
-        assert task == {"source_lang": "en", "target_lang": plan["target_lang"],
-                        "items": [{"id": i, "text": v} for i, v in enumerate(plan["texts"])]}
+        assert task["target_lang"] == plan["target_lang"]
+        assert task["text"] in plan["texts"]
+        assert "response_format" not in body
         raw = json.dumps(body)
         assert "private-" not in raw and "private answer" not in raw
         assert "sample_id" not in raw and "recovery_text" not in raw and "<|SPK_CHANGE|>" not in raw
+    for i, plan in by_line.items():
+        sent = [q["text"] for *_, q in server.calls if source_line(q) == i]
+        assert sent == (plan["texts"][:1] if i in (3, 7) else plan["texts"])
     expected = [dict(r, translations=[translated(r["target_lang"], text) for text in r["texts"]])
                 for r in plans if r["train_line"] not in (3, 7)]
     assert lines(out / "translated.jsonl") == expected
@@ -137,10 +152,11 @@ def test_shards_order_skip_and_resume(server):
         assert (failed["sample_id"], failed["train_line"], failed["reason"]) == (
             by_line[line]["sample_id"], line, reason)
     report = stats()
-    assert report["complete"] and report["api_attempts"] == report["plan_rows"] == 19
+    assert report["complete"] and report["plan_rows"] == 19
+    assert report["api_attempts"] == sum(segments.values())
     assert (report["succeeded_rows"], report["timeout_rows"], report["failed_rows"], report["pending_rows"]) == (
         17, 1, 1, 0)
-    assert p.main() == 0 and len(server.calls) == 19
+    assert p.main() == 0 and len(server.calls) == sum(segments.values())
     assert lines(out / "translated.jsonl") == expected
     assert len(lines(out / "timeouts.jsonl")) == len(lines(out / "failures.jsonl")) == 1
 
@@ -176,10 +192,11 @@ def test_auth_pause_resume_and_source_change(server, monkeypatch):
     monkeypatch.setattr(p, "API_KEY", "rotated-key")
     assert p.main() == 0
     assert all(auth == "Bearer rotated-key" for _, auth, *_ in server.calls)
-    assert Counter(source_line(q) for *_, q in server.calls) == Counter(range(1, 19))
+    segments = requested_segments(lines(p.OUTPUT_DIR / "input.txt"))
+    assert Counter((q["target_lang"], q["text"]) for *_, q in server.calls) == segments
     original = (p.OUTPUT_DIR / "translated.jsonl").read_bytes()
     dataset(20)
-    assert p.main() == 2 and len(server.calls) == 18
+    assert p.main() == 2 and len(server.calls) == sum(segments.values())
     assert (p.OUTPUT_DIR / "translated.jsonl").read_bytes() == original
 
 
@@ -199,7 +216,8 @@ def test_sampling_uses_timestamp_count_but_only_eligible_training_rows(server, m
     monkeypatch.setattr(p, "PERCENT", percent)
     assert p.main() == 0
     plans = lines(p.OUTPUT_DIR / "input.txt")
-    assert len(plans) == len(server.calls) == len({r["timestamp_line"] for r in plans}) == expected
+    assert len(plans) == len({r["timestamp_line"] for r in plans}) == expected
+    assert Counter((q["target_lang"], q["text"]) for *_, q in server.calls) == requested_segments(plans)
     source_by_line = [*range(1, 11), 1, 2]
     assert all(r["timestamp_line"] + source_by_line[r["train_line"] - 1] == 21 for r in plans)
     record = json.loads((p.OUTPUT_DIR / "stats.json").read_text(encoding="utf-8"))
@@ -214,11 +232,11 @@ def test_all_sixteen_shards_have_sixteen_independent_slots(server, monkeypatch):
     active, peak = Counter(), Counter()
     barrier = None
 
-    async def simulated(client, src, dst, texts):
+    async def simulated(client, dst, text):
         nonlocal barrier
         if barrier is None:
             barrier = asyncio.Event()
-        n = int(texts[0].split()[1].split("/")[0])
+        n = int(text.split()[1].split("/")[0])
         shard = (n - 1) // 17
         active[shard] += 1
         peak[shard] = max(peak[shard], active[shard])
@@ -228,15 +246,16 @@ def test_all_sixteen_shards_have_sixteen_independent_slots(server, monkeypatch):
             await asyncio.wait_for(barrier.wait(), 3)
             if n == 9:
                 raise p.Rejected("http_504")
-            return [translated(dst, text) for text in texts], []
+            return translated(dst, text), []
         finally:
             active[shard] -= 1
 
-    monkeypatch.setattr(p, "translate_batch", simulated)
+    monkeypatch.setattr(p, "translate_one", simulated)
     assert p.main() == 0
     assert peak == {i: 16 for i in range(16)}
     assert stats()["peak_requests"] == 256
-    assert stats()["api_attempts"] == 272 and stats()["succeeded_rows"] == 271
+    segments = requested_segments(lines(p.OUTPUT_DIR / "input.txt"), stop_on_first=(9,))
+    assert stats()["api_attempts"] == sum(segments.values()) and stats()["succeeded_rows"] == 271
     assert lines(p.OUTPUT_DIR / "timeouts.jsonl")[0]["sample_id"] == 9
 
 
@@ -251,4 +270,5 @@ def test_preflight_then_real_run_protects_shard_identity(server, monkeypatch):
     source.write_bytes(original.replace(b"history", b"changed"))
     assert p.main() == 2 and not server.calls
     source.write_bytes(original)
-    assert p.main() == 0 and len(server.calls) == 4
+    assert p.main() == 0
+    assert len(server.calls) == sum(len(r["texts"]) for r in lines(p.OUTPUT_DIR / "input.txt"))

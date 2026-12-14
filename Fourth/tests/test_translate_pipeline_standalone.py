@@ -56,15 +56,17 @@ raise SystemExit(main())
 
     calls = []
     terms = {"zh": "历史", "ru": "История", "de": "Geschichte", "fr": "Histoire", "ja": "歴史です"}
+    names = {"zh": "中文", "ru": "俄语", "de": "德语", "fr": "法语", "ja": "日语"}
+    responses = {
+        f"原文：History {i}\n请你直接把它翻译成{names[p['target_lang']]}，直接返回我翻译后的结果即可！":
+        terms[p["target_lang"]] + f" {i}" for i, p in enumerate(plans, 1)
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            task = json.loads(req["messages"][-1]["content"])
-            calls.append(task)
-            text = task["items"][0]["text"]
-            value = terms[task["target_lang"]] + " " + text.split()[-1]
-            content = json.dumps({"items": [{"id": 0, "translation": value}]})
+            calls.append(req["messages"])
+            content = responses[req["messages"][0]["content"]]
             body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -83,7 +85,8 @@ raise SystemExit(main())
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    assert sorted(c["items"][0]["text"] for c in calls) == ["History 1", "History 2", "History 3"]
+    assert sorted(calls, key=lambda msgs: msgs[0]["content"]) == [
+        [{"role": "user", "content": prompt}] for prompt in sorted(responses)]
     assert "Private answer" not in json.dumps(calls)
     rows = [json.loads(x) for x in (out / "translated.jsonl").read_text(encoding="utf-8").splitlines()]
     assert rows == [dict(p, translations=[terms[p["target_lang"]] + f" {i}"]) for i, p in enumerate(plans, 1)]
