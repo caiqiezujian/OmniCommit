@@ -6,6 +6,7 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .chunk_refs import decode_chunk_ref
+from .history_intervention import validate_intervention
 from .protocol import DIRECT, EOS, PROTOCOLS, SPK_CHANGE, WAIT, protocol_for_tokens
 from .training_prompt import PROMPT_FORMATS
 from .training_audio import SAMPLE_RATE, chunk_wav_bytes
@@ -84,8 +85,9 @@ def _check_annotation_frames(meta, path, end_seconds, *, decode, allow_header_lo
 
 def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup=False):
     """Validate one recording from fresh state and return the special tokens it uses."""
-    if not isinstance(row, dict) or not {"audios", "messages"} <= row.keys() <= {"audios", "messages", "recast"}:
-        raise ValueError("Expected a Fourth row with audios and messages and optional recast metadata")
+    allowed = {"audios", "messages", "recast", "history_intervention"}
+    if not isinstance(row, dict) or not {"audios", "messages"} <= row.keys() <= allowed:
+        raise ValueError("Expected a Fourth row with audios, messages and optional recast/history_intervention")
     refs, messages = row["audios"], row["messages"]
     if not isinstance(refs, list) or not refs:
         raise ValueError("audios must be a nonempty array of virtual references")
@@ -98,6 +100,9 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
     expected_pairs = len(refs) if open_end else len(refs) + 1
     if not isinstance(messages, list) or len(messages) != 1 + 2 * expected_pairs:
         raise ValueError("Expected one message pair per audio and an EOS pair only for closed recordings")
+    if "history_intervention" in row:
+        validate_intervention(row["history_intervention"],
+                              [_content(msg, "assistant") for msg in messages[2::2]], len(refs))
     instruction = _content(messages[0], "system")
     profiles = PROTOCOLS.values()
     if token_inventory is not None:

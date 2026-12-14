@@ -18,7 +18,9 @@ GPU_LIST="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 ATTENTION_MODE=""
 TOKENS_PATH="${DATASET_PATH}.tokens.txt"
 CHECK_INPUT="$DATASET_PATH"
-DATA_ARGS=(--dataset "$DATASET_PATH")
+# Keep the history mask through the JSONL preprocessor. The template consumes the extra fields.
+DATA_ARGS=(--dataset "$DATASET_PATH" --remove_unused_columns false)
+unset OMNICOMMIT_REQUIRE_HISTORY
 SPLIT_RATIO=0.01
 if [[ -d "$DATASET_PATH" ]]; then
   for name in fourth_cache.json state.json dataset_info.json tokens.txt check.jsonl; do
@@ -28,6 +30,11 @@ if [[ -d "$DATASET_PATH" ]]; then
     fi
   done
   DATA_ARGS=(--cached_dataset "$DATASET_PATH")
+  if grep -Eq '"intervention_rows"[[:space:]]*:[[:space:]]*[1-9]' "$DATASET_PATH/fourth_cache.json"; then
+    export OMNICOMMIT_REQUIRE_HISTORY=1
+    DATA_ARGS+=(--strict true)
+    echo "[train] 已启用历史干预缓存，译文正文不计入损失"
+  fi
   TOKENS_PATH="$DATASET_PATH/tokens.txt"
   CHECK_INPUT="$DATASET_PATH/check.jsonl"
   SPLIT_RATIO=0
@@ -147,7 +154,7 @@ OMNICOMMIT_PACKED_NO_FLASH="$PACKED_NO_FLASH" python3 -m torch.distributed.run \
   --recompute_granularity full --recompute_method uniform --recompute_num_layers 1 \
   --finetune true --cross_entropy_loss_fusion false \
   --lr 1e-4 --lr_warmup_fraction 0.05 --min_lr 1e-5 \
-  --max_epochs 3 \
+  --max_epochs 1 \
   --save "$OUTPUT_PATH" \
   --save_safetensors true --merge_lora false \
   --eval_interval 1000000 --save_interval 3000 \

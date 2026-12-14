@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build an ms-swift 3.x --cached_dataset from Fourth's recast JSONL, on CPU."""
 import argparse
+from copy import deepcopy
 from functools import lru_cache
 from importlib.metadata import version
 import json
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import decode_chunk_ref
+from fourth_asr.history_intervention import validate_intervention
 from fourth_asr.training_audio import SAMPLE_RATE
 
 AUDIO_START = "<|audio_start|>"
@@ -23,6 +25,7 @@ AUDIO_PAD = "<|audio_pad|>"
 class LengthCounter:
     def __init__(self, template, tokenizer):
         self.template = template
+        self.tokenizer = tokenizer
         self.start, self.end, self.pad = (
             tokenizer.convert_tokens_to_ids(tag) for tag in (AUDIO_START, AUDIO_END, AUDIO_PAD))
         if (tokenizer.encode(AUDIO_START + AUDIO_END, add_special_tokens=False) != [self.start, self.end]
@@ -63,6 +66,9 @@ class LengthCounter:
             messages.append(dict(msg, content=content))
         if len(chunks) != len(audios):
             raise ValueError("Number of audio turns differs from number of references")
+        if "history_intervention" in row:
+            validate_intervention(row["history_intervention"],
+                                  [m["content"] for m in messages if m["role"] == "assistant"], len(audios))
         # Use the actual training template for chat wrappers, EOS and all text.
         ids = list(self.template.encode({"messages": messages})["input_ids"])
         starts = [i for i, token in enumerate(ids) if token == self.start]
@@ -72,9 +78,7 @@ class LengthCounter:
         counts = [self.audio_token_count(n, longest) for n in chunks]
         length = len(ids) + sum(counts)
         if verify:
-            from copy import deepcopy
-            native = self.template.encode({"messages": deepcopy(row["messages"]), "audios": list(audios)},
-                                          return_length=True)
+            native = self.template.encode(deepcopy(cache_row(row, length)), return_length=True)
             expected = []
             offset = 0
             for pos, n in zip(starts, counts):
@@ -114,6 +118,44 @@ def read_range(path, start, stop):
                     raise ValueError(f"Invalid JSON at byte {offset}: {exc}") from exc
 
 
+def cache_row(row, length):
+    # None for ordinary rows keeps a uniform Arrow schema in mixed batches and across workers.
+    return {"messages": row["messages"], "audios": row["audios"], "length": length,
+            "history_intervention": row.get("history_intervention")}
+
+
+def check_history_packing(counter, rows):
+    """Check the training reader, not just the pre-Arrow JSONL, including the next clean reply."""
+    from audit_encoded_lengths import check_assistant_turns
+
+    first = next((r for r in rows if r["history_intervention"] is not None), None)
+    if first is None:
+        return
+    other = next((r for r in rows if r["history_intervention"] is None), first)
+    examples = []
+    for row in (first, other):
+        encoded = counter.template.encode(deepcopy(row), return_length=True)
+        if len(encoded["input_ids"]) != row["length"]:
+            raise ValueError("Stored length differs from native encoding after history intervention")
+        meta = row["history_intervention"]
+        masked = check_assistant_turns(row["messages"], encoded, counter.tokenizer,
+                                       masked_turns=meta["masked_turns"] if meta else ())
+        if meta:
+            print(f"[干预检查] 第 {meta['masked_turns']} 轮仅屏蔽译文正文 {masked} token，"
+                  f"第 {meta['recovery_turn']} 轮及后续回复正常监督", flush=True)
+        examples.append(encoded)
+    keys = ["input_ids", "labels"]
+    if any(ex.get("loss_scale") is not None for ex in examples):
+        keys.append("loss_scale")
+    expected = {k: [t for ex in examples for t in ex[k]] for k in keys}
+    # Exercise the same padding-free collator as a training batch, including packing_row.
+    packed = counter.template.data_collator([examples])
+    for key, values in expected.items():
+        if key not in packed or packed[key].tolist() != [values]:
+            raise ValueError(f"History intervention changed {key} during packing")
+    print("[干预检查] 缓存回读和 packing 后监督位置一致", flush=True)
+
+
 def generate_rows(ranges, source, model, tokens_json):
     counter = load_counter(model, json.loads(tokens_json))
     for start, stop in ranges:
@@ -123,16 +165,16 @@ def generate_rows(ranges, source, model, tokens_json):
             except Exception as exc:
                 raise ValueError(f"Cannot calculate length at byte {offset}: {exc}") from exc
             # Recast metadata is audit-only. Preserve the training inputs verbatim.
-            yield {"messages": row["messages"], "audios": row["audios"], "length": length}
+            yield cache_row(row, length)
 
 
 def run(args):
     from datasets import Dataset, Features, Value, load_from_disk
+    import pyarrow.compute as pc
     import multiprocess
     from fourth_asr.sft_checks import read_tokens
 
     swift_version = version("ms-swift")
-    print(f"[prepare] ms-swift={swift_version} | device=cpu | workers={args.workers}", flush=True)
     if swift_version.split(".")[0] != "3":
         raise ValueError("Use the same ms-swift 3.x environment as Fourth/train_sft.sh")
     from swift.llm.infer import get_cached_dataset  # Verify the installed training API.
@@ -148,15 +190,28 @@ def run(args):
     tokens = token_path.read_text(encoding="utf-8-sig").splitlines()
     source_stat = source.stat()
     size = source_stat.st_size
-    if not size or min(args.workers, args.verify_rows) < 1:
-        raise ValueError("Need a nonempty JSONL, at least one worker and at least one verified row")
+    limit = getattr(args, "max_length", 4096)
+    if not size or min(args.workers, args.verify_rows, limit) < 1:
+        raise ValueError("Need a nonempty JSONL, positive max length, workers and verified rows")
+    workers = min(args.workers, size)
+    print(f"[prepare] ms-swift={swift_version} | device=cpu | workers={workers}", flush=True)
 
     # Isolate the CPU workers from thread pools initialized during the native checks.
     multiprocess.set_start_method("spawn", force=True)
     counter = load_counter(str(model), tokens)
     samples = {}
-    for i in range(args.verify_rows):
-        item = next(read_range(source, i * size // args.verify_rows, size), None)
+    points = []
+    report_path = source.parent / "intervention_stats.json"
+    stats = None
+    if report_path.is_file():
+        info = json.loads(report_path.read_text(encoding="utf-8"))
+        if info.get("output_jsonl") == str(source):
+            stats = info
+            points.extend(info[k] for k in ("first_intervention_offset", "first_plain_offset")
+                          if info.get(k) is not None)
+    points.extend(i * size // args.verify_rows for i in range(args.verify_rows))
+    for point in points:
+        item = next(read_range(source, point, size), None)
         if item is None or item[0] in samples:
             continue
         offset, row = item
@@ -168,25 +223,26 @@ def run(args):
     if not samples:
         raise ValueError("No JSONL records")
     print(f"[check] {len(samples)} real recordings matched native token IDs and lengths", flush=True)
-    del counter
-    workers = min(args.workers, size)
     ranges = [(i * size // workers, (i + 1) * size // workers) for i in range(workers)]
     features = Features({"messages": [{"role": Value("string"), "content": Value("string")}],
+                         "history_intervention": {"source_lang": Value("string"), "target_lang": Value("string"),
+                                                  "masked_turns": [Value("int64")], "recovery_turn": Value("int64")},
                          "audios": [Value("string")], "length": Value("int64")})
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".fourth-packing-") as work:
         # Exercise the reader in the actual training image before processing millions of rows.
         probe_path = str(Path(work) / "reader-probe")
-        probe_rows = [{"messages": row["messages"], "audios": row["audios"], "length": length}
-                      for row, length in samples.values()]
+        probe_rows = [cache_row(row, length) for row, length in samples.values()]
         Dataset.from_list(probe_rows, features=features).save_to_disk(probe_path)
         train, _ = get_cached_dataset(SimpleNamespace(
             cached_dataset=[probe_path], cached_val_dataset=[], data_seed=42,
             dataset_shuffle=False, max_length=max(row["length"] for row in probe_rows)))
         if len(train) != 1 or list(train[0]) != probe_rows:
             raise RuntimeError(f"ms-swift {swift_version} did not read the packing cache as expected")
+        check_history_packing(counter, list(train[0]))
         del train
         print(f"[check] ms-swift {swift_version} cached dataset reader passed", flush=True)
+        print(f"[缓存] 开始按文件区间并行计算训练样本长度，CPU 进程数 {workers}", flush=True)
         data = Dataset.from_generator(generate_rows, features=features, num_proc=workers, writer_batch_size=128,
                                       cache_dir=str(Path(work) / "work"),
                                       gen_kwargs={"source": str(source), "model": str(model),
@@ -194,6 +250,22 @@ def run(args):
         current_stat = source.stat()
         if (current_stat.st_size, current_stat.st_mtime_ns) != (size, source_stat.st_mtime_ns):
             raise RuntimeError("Source JSONL changed during preprocessing. Use a complete, closed JSONL.")
+        column = data.data.column("history_intervention")
+        changed = len(data) - column.null_count
+        masked = pc.sum(pc.list_value_length(pc.struct_field(column, "masked_turns"))).as_py() or 0
+        if stats and (len(data), changed, masked) != (stats["train_rows"], stats["intervention_rows"],
+                                                       stats["masked_turns"]):
+            raise RuntimeError("History intervention totals differ from intervention_stats.json")
+        if not changed:
+            data = data.remove_columns("history_intervention")
+        elif not any(r["history_intervention"] for r in probe_rows):
+            # Also handle a relocated or hand-built file without the builder's offset sidecar.
+            first = pc.index(pc.is_valid(column), True).as_py()
+            check_history_packing(counter, [data[first], probe_rows[0]])
+        del column, counter
+        over = pc.sum(pc.greater(data.data.column("length"), limit)).as_py()
+        print(f"[长度统计] 超过 {limit} token 的记录 {over:,} 行，缓存保留全部记录。"
+              f"干预 {changed:,} 行，屏蔽 {masked:,} 轮正文。", flush=True)
         if args.shuffle_seed is not None:
             data = data.shuffle(seed=args.shuffle_seed)
         staged = Path(work) / "ready"
@@ -203,14 +275,17 @@ def run(args):
         count = len(saved)
         if not count or saved[0]["length"] < 1:
             raise RuntimeError("Could not reopen the exported dataset")
+        if changed and len(saved) - saved.data.column("history_intervention").null_count != changed:
+            raise RuntimeError("Lost history intervention metadata when saving the packing cache")
         del saved
         shutil.copyfile(token_path, staged / "tokens.txt")
         with (staged / "check.jsonl").open("w", encoding="utf-8") as f:
             for row, _ in list(samples.values())[:2]:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         (staged / "fourth_cache.json").write_text(json.dumps({
-            "format": 1, "source": str(source), "rows": count, "hf_model": str(model),
-            "swift": swift_version, "transformers": version("transformers"),
+            "format": 2 if changed else 1, "source": str(source), "rows": count, "hf_model": str(model),
+            "intervention_rows": changed, "masked_turns": masked, "length_limit": limit, "over_limit": over,
+            "swift": swift_version, "transformers": version("transformers"), "workers": workers,
             "tokens": tokens, "verified_rows": len(samples), "shuffle_seed": args.shuffle_seed
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         staged.rename(out)
@@ -223,8 +298,9 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="Matching local Hugging Face model directory")
     parser.add_argument("--output", type=Path, required=True, help="New Hugging Face dataset directory")
     parser.add_argument("--tokens-file", type=Path, help="Defaults to DATASET.tokens.txt")
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=32, help="训练前计算样本长度的 CPU 进程数，默认 %(default)s")
     parser.add_argument("--verify-rows", type=int, default=16)
+    parser.add_argument("--max-length", type=int, default=4096, help="Report rows over this training limit, without dropping them")
     parser.add_argument("--shuffle-seed", type=int, help="Shuffle once before packing; default retains source order")
     args = parser.parse_args()
     os.environ.update(CUDA_VISIBLE_DEVICES="", ENABLE_AUDIO_OUTPUT="0", TOKENIZERS_PARALLELISM="false",

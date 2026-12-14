@@ -93,6 +93,19 @@ def test_byte_ranges_cover_every_line_once(tmp_path):
     assert records == ["韩语", 2, 3]
 
 
+@pytest.mark.parametrize("options, expected", [([], 32), (["--workers", "12"], 12)])
+def test_offline_cpu_workers(monkeypatch, options, expected):
+    captured = []
+    monkeypatch.setattr(cache, "run", captured.append)
+    monkeypatch.setattr(sys, "argv", ["prepare_packing_cache.py", "data.jsonl",
+                                      "--model", "model", "--output", "cache", *options])
+    with patch.dict(cache.os.environ):
+        cache.main()
+        assert captured[0].workers == expected
+        assert cache.os.environ["CUDA_VISIBLE_DEVICES"] == ""
+        assert cache.os.environ["OMP_NUM_THREADS"] == "1"
+
+
 @pytest.mark.parametrize("workers", [1, 8])
 def test_native_arrow_round_trip(tmp_path, monkeypatch, workers):
     datasets = pytest.importorskip("datasets")
@@ -112,7 +125,9 @@ def test_native_arrow_round_trip(tmp_path, monkeypatch, workers):
     saved = datasets.load_from_disk(str(out))
     assert list(saved) == [dict(r, length=fake_counter(None, None).count(r)) for r in records]
     assert (out / "tokens.txt").read_bytes() == tokens.read_bytes()
-    assert json.loads((out / "fourth_cache.json").read_text(encoding="utf-8"))["rows"] == len(records)
+    summary = json.loads((out / "fourth_cache.json").read_text(encoding="utf-8"))
+    assert summary["rows"] == len(records)
+    assert summary["workers"] == workers
 
 
 def test_launcher_passes_only_cached_dataset(tmp_path):

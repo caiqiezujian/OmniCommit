@@ -8,6 +8,7 @@ script_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(script_dir))
 sys.path.insert(0, str(script_dir.parent))
 from fourth_asr.chunk_refs import PREFIX
+from fourth_asr.history_intervention import mask_history_text, validate_intervention
 from fourth_asr.training_audio import SAMPLE_RATE, materialize_chunk_refs
 
 if os.environ.get("OMNICOMMIT_SFT_ATTENTION_COMPAT") == "1":
@@ -35,6 +36,23 @@ if not hasattr(Qwen3OmniTemplate, "_preprocess_inputs"):
 
 
 class OmniCommitQwen3OmniTemplate(Qwen3OmniTemplate):
+    def _encode(self, inputs):
+        # Consume per-record metadata here so neither packing nor the model receives it.
+        extra = inputs.extra_kwargs
+        if (os.environ.get("OMNICOMMIT_REQUIRE_HISTORY") == "1" and inputs.audios
+                and "history_intervention" not in extra):
+            raise ValueError("Missing history_intervention column from intervention cache")
+        meta = extra.pop("history_intervention", None)
+        extra.pop("recast", None)
+        if meta is None:
+            return super()._encode(inputs)
+        replies = [m["content"] for m in inputs.messages if m["role"] == "assistant"]
+        turns = validate_intervention(meta, replies, len(inputs.audios))
+        encoded = super()._encode(inputs)
+        # The underlying template has now expanded audio tokens but has not packed records.
+        mask_history_text(encoded, self.tokenizer, replies, turns)
+        return encoded
+
     def _preprocess_inputs(self, inputs):
         audios = inputs.audios
         virtual = [isinstance(value, str) and value.startswith(PREFIX) for value in audios]

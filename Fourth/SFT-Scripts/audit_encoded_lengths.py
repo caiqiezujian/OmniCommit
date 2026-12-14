@@ -15,6 +15,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr import sft_checks
+from fourth_asr.protocol import DIRECT, SPK_CHANGE
 
 
 def audit_encoded(encoded, max_length):
@@ -82,25 +83,43 @@ def check_encoded_protocol(row, encoded, token_ids):
         raise ValueError("Encoded audio features/masks do not match the input audio chunk count")
 
 
-def check_assistant_turns(messages, encoded, tokenizer):
+def check_assistant_turns(messages, encoded, tokenizer, *, masked_turns=()):
     """Check every ChatML assistant payload against its verbatim turn and loss mask."""
     marker = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
     stop = tokenizer.convert_tokens_to_ids("<|im_end|>")
     ids = [int(t) for t in encoded["input_ids"]]
     labels = [int(t) for t in encoded["labels"]]
+    weights = encoded.get("loss_scale")
+    if weights is not None and len(weights) != len(ids):
+        raise ValueError("Template input_ids/loss_scale length mismatch")
     starts = [i + len(marker) for i, t in enumerate(ids)
               if t == marker[0] and ids[i:i + len(marker)] == marker]
     texts = [message["content"] for message in messages if message["role"] == "assistant"]
     if len(starts) != len(texts):
         raise ValueError(f"Expected {len(texts)} encoded assistant turns, found {len(starts)}")
+    if any(t < 1 or t > len(texts) for t in masked_turns):
+        raise ValueError("History mask is outside available assistant turns")
+    masked_tokens = 0
     for turn, (start, text) in enumerate(zip(starts, texts), 1):
         end = ids.index(stop, start)
         payload = ids[start:end]
-        if labels[start:end] != payload:
+        supervised_end = end
+        if turn in masked_turns:
+            if not text.startswith(DIRECT):
+                raise ValueError(f"Cannot mask a non-DIRECT turn {turn}")
+            supervised_end = start + (2 if text.startswith(DIRECT + SPK_CHANGE) else 1)
+            if supervised_end >= end or any(t != -100 for t in labels[supervised_end:end]):
+                raise ValueError(f"Translated text remains supervised at assistant turn {turn}")
+            if weights is not None and any(float(w) != 0 for w in weights[supervised_end:end]):
+                raise ValueError(f"Translated text has nonzero loss_scale at assistant turn {turn}")
+            masked_tokens += end - supervised_end
+        if (labels[start:supervised_end] != ids[start:supervised_end] or
+                (weights is not None and any(float(w) <= 0 for w in weights[start:supervised_end]))):
             raise ValueError(f"Assistant turn {turn} has masked or changed target IDs")
         decoded = tokenizer.decode(payload, skip_special_tokens=False, clean_up_tokenization_spaces=False)
         if decoded != text:
             raise ValueError(f"Assistant turn {turn} differs from the JSONL transcript after tokenization")
+    return masked_tokens
 
 
 def check_packed_batch(template, examples, max_length):
@@ -163,6 +182,7 @@ def main(argv=None):
     template, tokenizer, token_ids = load_template(args.model.resolve(strict=True), tokens, packing=args.check_packing)
     examples = []
     count, valid, maximum, errors = 0, 0, 0, []
+    intervention_rows = masked_count = masked_tokens = 0
     with args.dataset.open(encoding="utf-8-sig") as source:
         for line_no, line in enumerate(source, 1):
             if not line.strip():
@@ -171,13 +191,22 @@ def main(argv=None):
             try:
                 row = json.loads(line)
                 sft_checks.validate_row(row, decode=False, token_inventory=inventory, allow_header_lookup=True)
-                encoded = template.encode({"messages": deepcopy(row["messages"]), "audios": list(row["audios"])},
-                                          return_length=args.check_packing)
+                sample = {"messages": deepcopy(row["messages"]), "audios": list(row["audios"])}
+                turns = ()
+                if "history_intervention" in row:
+                    sample["history_intervention"] = row["history_intervention"]
+                    turns = row["history_intervention"]["masked_turns"]
+                encoded = template.encode(sample, return_length=args.check_packing)
                 metrics = audit_encoded(encoded, args.max_length)
                 check_encoded_protocol(row, encoded, token_ids)
-                check_assistant_turns(row["messages"], encoded, tokenizer)
+                masked_tokens += check_assistant_turns(row["messages"], encoded, tokenizer,
+                                                       masked_turns=turns)
+                intervention_rows += bool(turns)
+                masked_count += len(turns)
                 if args.check_packing and len(examples) < 2:
                     examples.append(encoded)
+                elif args.check_packing and turns and intervention_rows == 1:
+                    examples[-1] = encoded
                 maximum = max(maximum, metrics["length"])
                 valid += 1
             except Exception as exc:
@@ -189,6 +218,7 @@ def main(argv=None):
                 break
     report = {"rows": count, "valid": valid, "invalid": count - valid,
               "max_valid_encoded_length": maximum, "limit": args.max_length,
+              "intervention_rows": intervention_rows, "masked_turns": masked_count, "masked_tokens": masked_tokens,
               "full_dataset_checked": args.rows == 0, "real_template_encoding_checked": True,
               "model_weights_loaded": False, "gpu_training_verified": False,
               "ms_swift": importlib.metadata.version("ms-swift"), "errors": errors}

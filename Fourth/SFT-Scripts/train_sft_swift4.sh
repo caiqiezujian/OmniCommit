@@ -75,6 +75,6 @@ exec megatron sft \
   --lr 1e-4 --lr_warmup_fraction 0.05 --min_lr 1e-5 "${EPOCH_ARGS[@]}" \
   --save_safetensors true --merge_lora false --no_save_optim true --no_save_rng true \
   --save_steps 1000 --eval_steps 1000000 \
-  --split_dataset_ratio 0.01 --load_from_cache_file false \
+  --split_dataset_ratio 0.01 --load_from_cache_file false --remove_unused_columns false \
   --dataloader_pin_memory false --dataloader_num_workers 8 --dataset_num_proc 8 \
   "${EXTRA_ARGS[@]}"
