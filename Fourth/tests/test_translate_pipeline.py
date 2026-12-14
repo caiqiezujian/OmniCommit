@@ -227,12 +227,12 @@ def test_all_sixteen_shards_have_sixteen_independent_slots(server, monkeypatch):
                 barrier.set()
             await asyncio.wait_for(barrier.wait(), 3)
             if n == 9:
-                raise p.api.Rejected("http_504")
+                raise p.Rejected("http_504")
             return [translated(dst, text) for text in texts], []
         finally:
             active[shard] -= 1
 
-    monkeypatch.setattr(p.api, "translate_batch", simulated)
+    monkeypatch.setattr(p, "translate_batch", simulated)
     assert p.main() == 0
     assert peak == {i: 16 for i in range(16)}
     assert stats()["peak_requests"] == 256
