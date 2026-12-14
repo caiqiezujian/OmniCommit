@@ -119,9 +119,10 @@ def test_mid_change_keeps_original_audio_with_only_sent_opening_and_completes_on
     lengths = [SAMPLE_RATE, 3 * SAMPLE_RATE, 2 * SAMPLE_RATE]
     assert model.calls[2:] == [
         (lengths, [intro, draft]),
-        (lengths, [intro, opening]),
-        (lengths + [SAMPLE_RATE], [intro, opening, DIRECT + SPK_CHANGE + answer])]
-    assert all(call[1] is model.waves[1][1] for call in model.waves[2:])
+        (lengths[1:], [opening]),
+        (lengths[1:] + [SAMPLE_RATE], [opening, DIRECT + SPK_CHANGE + answer])]
+    assert model.waves[2][1] is model.waves[1][1]
+    assert all(call[0] is model.waves[1][1] for call in model.waves[3:])
 
 
 @pytest.mark.parametrize("probe", [WAIT, DIRECT + "我是金民秀。"], ids=["after_wait", "immediate"])
@@ -193,8 +194,8 @@ def test_after_one_wait_next_packet_decodes_joint_audio_only_and_commits_latest(
     # speaker's prefix and an exact, unpadded concatenation of the pending PCM.
     samples = [round(t * SAMPLE_RATE) for t in lengths]
     first, second, _ = [max(n, SAMPLE_RATE // 2) for n in samples]
-    prefix = [intro, DIRECT + opening] if opening else [intro]
-    merged = ([SAMPLE_RATE, first, sum(samples[1:])] if opening else [SAMPLE_RATE, sum(samples)])
+    prefix = [DIRECT + opening] if opening else [intro]
+    merged = ([first, sum(samples[1:])] if opening else [SAMPLE_RATE, sum(samples)])
     assert model.calls == [
         ([SAMPLE_RATE], []),
         ([SAMPLE_RATE, first], [intro]),
@@ -204,9 +205,9 @@ def test_after_one_wait_next_packet_decodes_joint_audio_only_and_commits_latest(
     expected = np.repeat([200, 300, 400], samples) / 32768
     np.testing.assert_array_equal(model.waves[3][-1], expected[samples[0]:] if opening else expected)
     assert model.waves[3][-1] is model.waves[4][-2]
-    assert all(call[0] is model.waves[0][0] for call in model.waves)
-    if opening:
-        assert all(call[1] is model.waves[1][1] for call in model.waves[2:])
+    assert all(call[0] is model.waves[0][0] for call in model.waves[:3])
+    retained = model.waves[1][1] if opening else model.waves[0][0]
+    assert all(call[0] is retained for call in model.waves[3:])
 
 
 def test_switches_in_three_packet_result_keep_only_last_speaker_for_next_turn():
@@ -297,14 +298,14 @@ def test_multiple_switches_deliver_all_ready_words_and_only_hold_last(tmp_path, 
         assert receive(client, 2) == mark + "第五句说完了。"
         assert receive(client, .75) == "普通正文。"
         assert client.get(BASE + "/result").json()["heard_seconds"] == pytest.approx(13.75)
-    # A new switch in the probe closes the previous speaker. Only the most
-    # recent unconfirmed draft can be removed from the next model input.
+    # A new switch in the probe closes the previous speaker. The final
+    # re-decode keeps just the most recently sent opening and its audio.
     assert model.calls == [
         ([3 * SAMPLE_RATE], []),
         ([3 * SAMPLE_RATE, 8 * SAMPLE_RATE], [first]),
         ([3 * SAMPLE_RATE, 8 * SAMPLE_RATE, 2 * SAMPLE_RATE], [first, second]),
-        ([3 * SAMPLE_RATE, 8 * SAMPLE_RATE, 2 * SAMPLE_RATE], [first, second_opening]),
-        ([3 * SAMPLE_RATE, 8 * SAMPLE_RATE, 2 * SAMPLE_RATE, 12000], [first, second_opening, final])]
+        ([8 * SAMPLE_RATE, 2 * SAMPLE_RATE], [second_opening]),
+        ([8 * SAMPLE_RATE, 2 * SAMPLE_RATE, 12000], [second_opening, final])]
     rows = [json.loads(line) for line in next(tmp_path.rglob("events.jsonl")).read_text("utf-8").splitlines()]
     assert [row["待发说话段数"] for row in rows if row["事件"] == "换人回包"] == [1, 1, 0]
     assert len([row for row in rows if row["事件"] == "逐轮"]) == 4
@@ -367,6 +368,39 @@ def test_truncated_after_wait_reports_actual_audio_and_retries_only_new_packet(t
     assert capped["换人合并音频_s"] == joint["本次待识别音频_s"] == ([1, 3] if opening else [0, 3])
     assert fallback["方式"] == "换人回退单包解码" and fallback["本次待识别音频_s"] == [2, 3]
     assert model.calls[-1] == ([SAMPLE_RATE] * 3, [first, WAIT])
+
+
+def test_speaker_wait_overflow_respects_backend_audio_slots():
+    draft = SPK_CHANGE + "你好。"
+    model = PacketBackend([DIRECT + "请说。", WAIT, DIRECT + draft, WAIT, DIRECT + "我是金民秀。"])
+    model.max_audio_turns = 2
+    model.max_audio_seconds = 24
+    with TestClient(make_app(model)) as client:
+        assert [receive(client, n) for n in [1, 4, 8, 8, 8]] == [
+            "请说。", "", "", "", draft + "我是金民秀。"]
+    assert len(model.calls) == 5
+    assert all(len(lengths) <= 2 for lengths, _ in model.calls)
+    assert model.calls[-1] == ([8 * SAMPLE_RATE] * 2, [WAIT])
+
+
+def test_short_speaker_history_log_matches_audio_at_rotation(tmp_path):
+    anchor = DIRECT + "请说。"
+    final = SPK_CHANGE + "안녕하세요."
+    model = PacketBackend([DIRECT + "前文。", anchor, WAIT, WAIT, DIRECT + SPK_CHANGE + "你好。", WAIT, DIRECT + final])
+    options = ASRStreamOptions(protocol="speaker", window_seconds=6, discard_seconds=6, enable_recovery=True)
+    with TestClient(create_app(lambda: model, options, debug_dir=tmp_path)) as client:
+        assert [receive(client, 1) for _ in range(7)] == ["前文。", "请说。", "", "", "", "", final]
+    assert model.calls[-1] == ([SAMPLE_RATE, 5 * SAMPLE_RATE], [anchor])
+    rows = [json.loads(line) for line in next(tmp_path.rglob("events.jsonl")).read_text("utf8").splitlines()]
+    turn, = [row for row in rows if row.get("轮") == 7 and row["事件"] == "逐轮"]
+    call, = turn["实际模型调用"]
+    assert (call["方式"], call["本次待识别音频_s"]) == ("换人合并解码", [2, 7])
+    assert turn["本步写入模型历史"] == {"音频_s": [2, 7], "回复": DIRECT + final}
+    pending, = [row for row in rows if row.get("包") == 6 and row["事件"] == "换人回包"]
+    assert "未出字的音频" in pending["下一包处理"]
+    decision, = [row for row in rows if row.get("包") == 7 and row["事件"] == "换人回包"]
+    assert (decision["重解保留DIRECT轮"], decision["合并的换人前WAIT轮"]) == (2, [3, 4])
+    assert [r["原因"] for r in rows if r["事件"] == "窗口裁剪"] == ["换人重解后采用短历史"]
 
 
 @pytest.mark.parametrize("first_len", [1, 3])

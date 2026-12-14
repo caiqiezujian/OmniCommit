@@ -255,11 +255,11 @@ def test_empty_speaker_suffix_keeps_committed_speech_in_next_turn(tmp_path):
     trace = read_archive(tmp_path)
     probe, call = for_request(trace, followup, "model_call")
     assert [m["content"] for m in probe["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [valid]
-    assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [WAIT] * 3 + [DIRECT + "甲说。"]
-    assert call["audio_samples"] == [STEP] * 5
+    assert [m["content"] for m in call["messages"] if m["role"] == "assistant"] == [DIRECT + "甲说。"]
+    assert call["audio_samples"] == [STEP] * 2
     last = [r for r in trace if r["event"] == "model_call"][-1]
     assert [m["content"] for m in last["messages"] if m["role"] == "assistant"] == [
-        WAIT, WAIT, WAIT, DIRECT + "甲说。", DIRECT + SPK_CHANGE + "乙说。继续。"]
+        DIRECT + "甲说。", DIRECT + SPK_CHANGE + "乙说。继续。"]
     rows = read_events(next(tmp_path.rglob("events.jsonl")))
     assert [r["跳过已发送前文"] for r in rows if "跳过已发送前文" in r] == ["甲说。"]
 

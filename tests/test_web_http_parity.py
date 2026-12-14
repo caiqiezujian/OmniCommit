@@ -55,6 +55,11 @@ def check_delivery(row, expected):
 
 
 @pytest.mark.parametrize("durations,replies,expected,tail", [
+    pytest.param([1] * 7,
+                 [DIRECT + "前文。", DIRECT + "请说。", WAIT, DIRECT + SPK_CHANGE + "你好。", WAIT,
+                  DIRECT + SPK_CHANGE + "안녕하세요.", WAIT],
+                 ["前文。", "请说。", "", "", "", SPK_CHANGE + "안녕하세요.", ""], "",
+                 id="last-direct-waits-before-and-after-switch"),
     pytest.param([1, 8, 8, 8, .25],
                  [DIRECT + "请开始。", DIRECT + SPK_CHANGE + "你好。", WAIT,
                   DIRECT + SPK_CHANGE + "안녕하세요.", DIRECT + " 감사합니다."],

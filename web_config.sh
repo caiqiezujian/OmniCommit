@@ -49,7 +49,7 @@ if [[ $WEB_DECODE_POLICY == http ]]; then
     --repeat-early-stop-count "$WEB_REPEAT_EARLY_STOP_COUNT"
     --repetition-turns "$REPETITION_TURNS"
     --recovery-wait-seconds "$RECOVERY_WAIT_SECONDS"
-    # 单包最多 8 秒。换人复核由服务内部合并，最多 3 包共 24 秒。
+    # 单包最多 8 秒。换人重解只带最近一次已发 DIRECT，合并音频单条最多 24 秒。
     --max-packet-seconds 8
     # vLLM 可同时调度的解码序列数。
     --batch-size 4
