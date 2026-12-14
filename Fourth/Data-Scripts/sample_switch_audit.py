@@ -139,7 +139,8 @@ def timestamp_piece(stamp):
     return headers + raw
 
 
-def timestamp_transcript(row):
+def timestamp_parts(row):
+    """Return ordered timestamp records and their text, including old timing-only exports."""
     times = row.get("timestamps")
     if not isinstance(times, list) or not times or not all(isinstance(t, dict) for t in times):
         raise ValueError("missing timestamp segments")
@@ -164,6 +165,11 @@ def timestamp_transcript(row):
                 if not isinstance(raw, str) or not raw:
                     raise ValueError("missing text for timing-only timestamp")
                 pieces[i] = timestamp_piece({**times[i], "source_text": raw})
+    return times, pieces
+
+
+def timestamp_transcript(row):
+    times, pieces = timestamp_parts(row)
     marked = "".join(pieces)
     expected, languages = [], set()
     previous = None
