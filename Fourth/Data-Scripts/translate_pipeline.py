@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import Counter
-from contextlib import closing, ExitStack
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing, ExitStack, nullcontext
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import random
@@ -43,6 +45,8 @@ AUDIO_ROOT = None              # 相对音频路径的根目录，默认使用�
 DRY_RUN = True                 # True 只生成计划和分片，False 执行完整流程
 PERCENT = 15                   # 时间戳非空行数 × 15%，四舍五入
 SEED = 20261214                # 同源的原声和加噪训练行最多入选一条
+SAMPLE_WORKERS = 32            # 抽样进程数。设成 1 单进程运行，不影响翻译并发
+SAMPLE_BLOCK_BYTES = 2 * 1024 * 1024  # 每块约 2 MiB，按完整 JSONL 行处理
 
 MODEL_NAME = ""                # 填写服务实际部署的模型名
 API_URL = ""                   # Chat Completions 完整地址或 https://你的主机/v1
@@ -136,6 +140,8 @@ def endpoint():
 
 
 def check_config():
+    if any(type(n) is not int or n < 1 for n in (SAMPLE_WORKERS, SAMPLE_BLOCK_BYTES)):
+        raise Problem("SAMPLE_WORKERS 和 SAMPLE_BLOCK_BYTES 必须是正整数")
     if any(type(n) is not int or n < 1 for n in
            (SHARD_COUNT, CONCURRENCY_PER_SHARD, PERCENT, PROGRESS_EVERY, PRINT_EVERY, MAX_ATTEMPTS)) or PERCENT > 100:
         raise Problem("请检查分片、百分比、并发、进度及重试配置")
@@ -176,12 +182,38 @@ def fingerprint(path):
 # 一、按音频路径匹配训练行和时间戳，读取流式标注
 
 
-def records(source):
-    offset = 0
-    for line, raw in enumerate(source, 1):
-        if raw.strip():
+def block_records(path, start, stop):
+    """按行首字节归属分块。行号在块内从 1 开始，空行也占用物理行号。"""
+    with path.open("rb") as stream:
+        if start:
+            stream.seek(start - 1)
+            # 恰好在行首时只读前一个换行符。遇到跨多个块的长行，最多跳过本块。
+            stream.readline(stop - start + 1)
+        offset = stream.tell()
+        line = 0
+        while offset < stop:
+            raw = stream.readline()
+            if not raw:
+                break
+            line += 1
             yield line, offset, raw
-        offset += len(raw)
+            offset += len(raw)
+
+
+def ordered_blocks(pool, worker, path, *args):
+    """只分发文件位置。限制在途块数，按文件顺序收取结果，避免全量入队。"""
+    size = path.stat().st_size
+    pending = deque()
+    for start in range(0, size, SAMPLE_BLOCK_BYTES):
+        stop = min(size, start + SAMPLE_BLOCK_BYTES)
+        if pool is None:
+            yield worker(path, start, stop, *args)
+            continue
+        pending.append(pool.submit(worker, path, start, stop, *args))
+        if len(pending) >= 2 * SAMPLE_WORKERS:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
 
 
 def path_key(path, root):
@@ -190,24 +222,39 @@ def path_key(path, root):
     return os.path.normcase(os.path.abspath(os.path.join(root, path)))
 
 
-def index_timestamps(db, source, root, stats):
+def timestamp_block(path, start, stop, root):
+    entries = []
+    line = total = 0
+    for line, offset, raw in block_records(path, start, stop):
+        if not raw.strip():
+            continue
+        total += 1
+        try:
+            row = json.loads(raw)
+            paths = row.get("audios") if isinstance(row, dict) else None
+            if not isinstance(paths, list) or len(paths) != 1:
+                continue
+            key = path_key(paths[0], root)
+            entries.append((key, os.path.basename(key), offset, line))
+        except ValueError:
+            continue
+    return line, total, entries
+
+
+def index_timestamps(db, pool, path, root, stats):
     db.execute("CREATE TABLE stamps (path TEXT, name TEXT, pos INTEGER, line INTEGER)")
 
     def entries():
-        for line, offset, raw in records(source):
-            stats["timestamp_rows"] += 1
-            if line % 100000 == 0:
-                print(f"[时间戳] {line:,} 行", flush=True)
-            try:
-                row = json.loads(raw)
-                paths = row.get("audios") if isinstance(row, dict) else None
-                if not isinstance(paths, list) or len(paths) != 1:
-                    raise ValueError("expected one source audio")
-                key = path_key(paths[0], root)
-            except (ValueError, UnicodeError):
-                stats["unindexable_timestamp_rows"] += 1
-                continue
-            yield key, os.path.basename(key), offset, line
+        base = 0
+        for lines, total, rows in ordered_blocks(pool, timestamp_block, path, root):
+            stats["timestamp_rows"] += total
+            if len(rows) < total:
+                stats["unindexable_timestamp_rows"] += total - len(rows)
+            for key, name, offset, line in rows:
+                yield key, name, offset, base + line
+            if (base + lines) // 100000 > base // 100000:
+                log(f"[时间戳] {base + lines:,} 行")
+            base += lines
 
     db.executemany("INSERT INTO stamps VALUES (?,?,?,?)", entries())
     db.execute("CREATE INDEX stamp_path ON stamps(path)")
@@ -530,8 +577,8 @@ def target_language(source, rng):
     return rng.choice([code for code in others if code != source])
 
 
-def plan_window(replies, rng):
-    """每条记录选一处，最后一轮保持原语监督。仅在可用长度之间按权重抽取。"""
+def window_options(replies):
+    """子进程只标出可选区间，不消耗随机数。"""
     starts = {length: [] for length in LENGTH_WEIGHTS}
     for i, reply in enumerate(replies):
         if not reply.language:
@@ -540,9 +587,14 @@ def plan_window(replies, rng):
             if i + length >= len(replies) or replies[i + length].language != reply.language:
                 break
             starts[length].append(i)
-    lengths = [length for length, valid in starts.items() if valid]
-    if not lengths:
+    if not any(starts.values()):
         raise Skip("no_same_language_recovery")
+    return starts
+
+
+def plan_window(replies, starts, rng):
+    """主进程按训练行顺序选择区间和翻译方向，最后一轮保持原语监督。"""
+    lengths = [length for length, valid in starts.items() if valid]
     length = rng.choices(lengths, weights=[LENGTH_WEIGHTS[k] for k in lengths])[0]
     first = rng.choice(starts[length])
     history = replies[first:first + length]
@@ -559,40 +611,64 @@ def dump_line(stream, record):
     stream.write(dumps(record) + "\n")
 
 
-def scan_training(train, stamps, db, root, candidates, skipped_file, rng):
-    skipped, by_language, by_kind = Counter(), Counter(), Counter()
-    total = eligible = 0
-    for line, offset, raw in records(train):
-        total += 1
-        if total % PRINT_EVERY == 0:
-            print(f"[训练集] 已检查 {total:,} 条，可规划 {eligible:,} 条", flush=True)
-        info = {"train_line": line}
-        try:
-            row = json.loads(raw)
-            source, replies = read_training(row)
-            info["source_audio"] = source
-            if len(replies) < 2:
-                raise Skip("too_few_directs")
+def training_block(path, start, stop, stamp_path, index_uri):
+    """每块独立打开时间戳和只读索引，各进程的 seek 位置互不影响。"""
+    rows = []
+    line = 0
+    with stamp_path.open("rb") as stamps, closing(sqlite3.connect(index_uri, uri=True)) as db:
+        for line, offset, raw in block_records(path, start, stop):
+            if not raw.strip():
+                continue
+            info = {"train_line": line}
             try:
-                pos, stamp_line, method = lookup(db, path_key(source, root))
+                source, replies = read_training(json.loads(raw))
+                info["source_audio"] = source
+                if len(replies) < 2:
+                    raise Skip("too_few_directs")
+                try:
+                    pos, stamp_line, method = lookup(db, path_key(source, path.parent))
+                except ValueError as exc:
+                    reason = "ambiguous_timestamp" if "ambiguous" in str(exc) else "missing_timestamp"
+                    raise Skip(reason) from exc
+                info.update(timestamp_line=stamp_line, match=method)
+                stamps.seek(pos)
+                aligned, languages = align_replies(replies, json.loads(stamps.readline()))
+                starts = window_options(aligned)
             except ValueError as exc:
-                reason = "ambiguous_timestamp" if "ambiguous" in str(exc) else "missing_timestamp"
-                raise Skip(reason) from exc
-            info.update(timestamp_line=stamp_line, match=method)
-            stamps.seek(pos)
-            aligned, languages = align_replies(replies, json.loads(stamps.readline()))
-            window = plan_window(aligned, rng)
-        except ValueError as exc:
-            reason = str(exc) if isinstance(exc, Skip) else "invalid_record"
-            skipped[reason] += 1
-            dump_line(skipped_file, {**info, "reason": reason, "detail": str(exc.__cause__ or exc)})
-            continue
-        eligible += 1
-        by_language.update(languages)
-        by_kind["mono" if len(languages) == 1 else "multi"] += 1
-        dump_line(candidates, [offset, {**info, "languages": languages, **window}])
-    return {"train_rows": total, "eligible": eligible, "skipped": dict(skipped),
-            "by_language": dict(by_language), "by_kind": dict(by_kind)}
+                reason = str(exc) if isinstance(exc, Skip) else "invalid_record"
+                info.update(reason=reason, detail=str(exc.__cause__ or exc))
+                rows.append((offset, info, None, None))
+            else:
+                info["languages"] = languages
+                rows.append((offset, info, aligned, starts))
+    return line, rows
+
+
+def scan_training(pool, train_path, stamp_path, index_path, skipped_file, report):
+    # 索引已提交并关闭，在所有只读进程退出之前保持不变。
+    index_uri = index_path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
+    rng = random.Random(f"plan:{SEED}")
+    skipped, by_language, by_kind = Counter(), Counter(), Counter()
+    base = total = eligible = 0
+    for lines, rows in ordered_blocks(pool, training_block, train_path, stamp_path, index_uri):
+        for offset, info, aligned, starts in rows:
+            total += 1
+            if total % PRINT_EVERY == 0:
+                log(f"[训练集] 已检查 {total:,} 条，可规划 {eligible:,} 条")
+            info["train_line"] += base
+            if aligned is None:
+                skipped[info["reason"]] += 1
+                dump_line(skipped_file, info)
+                continue
+            eligible += 1
+            languages = info["languages"]
+            by_language.update(languages)
+            by_kind["mono" if len(languages) == 1 else "multi"] += 1
+            info.update(plan_window(aligned, starts, rng))
+            yield offset, info
+        base += lines
+    report.update(train_rows=total, eligible=eligible, skipped=dict(skipped),
+                  by_language=dict(by_language), by_kind=dict(by_kind))
 
 
 def valid_id(value):
@@ -642,7 +718,7 @@ def digest(path):
     return checksum.hexdigest()
 
 
-def sample_offsets(candidates, quota, counts):
+def sample_offsets(rows, quota, counts, candidates):
     """对唯一时间戳做等概率蓄水池抽样。入池后，同源的多个合格训练行再做一次 1 选 N。
 
     离池的时间戳不再入池。全量只保留每条时间戳一个标记，入选项只保留候选文件偏移。
@@ -652,10 +728,9 @@ def sample_offsets(candidates, quota, counts):
     seen = bytearray(counts["timestamp_rows"] + 1)
     slots, selected = [], {}
     unique = unsupported = 0
-    for i, offset, raw in records(candidates):
+    for i, (train_offset, item) in enumerate(rows, 1):
         if i % 100000 == 0:
             log(f"[去重抽样] 已检查 {i:,} 行，合格时间戳 {unique:,} 条")
-        _, item = json.loads(raw)
         try:
             validate({"sample_id": i, **item})
         except Problem:
@@ -665,23 +740,31 @@ def sample_offsets(candidates, quota, counts):
         if stamp >= len(seen):  # 空白行不计入总数，但物理行号仍须保留。
             seen.extend(bytes(stamp + 1 - len(seen)))
         if seen[stamp]:
-            if stamp in selected:
-                n, previous = selected[stamp]
-                selected[stamp] = n + 1, offset if variant.randrange(n + 1) == 0 else previous
-            continue
-        seen[stamp] = 1
-        unique += 1
-        if len(slots) < quota:
-            slots.append(stamp)
-        else:
-            position = draw.randrange(unique)
-            if position >= quota:
+            if stamp not in selected:
                 continue
-            del selected[slots[position]]
-            slots[position] = stamp
-        selected[stamp] = (1, offset)
+            n, previous = selected[stamp]
+            n += 1
+            if variant.randrange(n) != 0:
+                selected[stamp] = n, previous
+                continue
+        else:
+            seen[stamp] = 1
+            unique += 1
+            if len(slots) < quota:
+                slots.append(stamp)
+            else:
+                position = draw.randrange(unique)
+                if position >= quota:
+                    continue
+                del selected[slots[position]]
+                slots[position] = stamp
+            n = 1
+        # 只写入实际进入抽样池的候选，避免把全部训练行序列化再读一遍。
+        selected[stamp] = (n, candidates.tell())
+        candidates.write((dumps([train_offset, item]) + "\n").encode())
 
-    counts.update(eligible_timestamps=unique, excluded_by_translation_check=unsupported,
+    counts.update(requested=quota, percent=PERCENT, seed=SEED,
+                  eligible_timestamps=unique, excluded_by_translation_check=unsupported,
                   selected=len(selected), shortfall=quota - len(selected))
     return sorted(offset for _, offset in selected.values())
 
@@ -689,23 +772,28 @@ def sample_offsets(candidates, quota, counts):
 def prepare_inputs(train_path, stamp_path, root, stage, work):
     counts = Counter()
     candidates = work / "candidates.jsonl"
-    with train_path.open("rb") as train, stamp_path.open("rb") as stamps, \
-            closing(sqlite3.connect(str(work / "index.db"))) as db, \
-            candidates.open("w", encoding="utf-8", newline="\n") as candidate_file, \
+    index_path = work / "index.db"
+    largest = max(train_path.stat().st_size, stamp_path.stat().st_size)
+    workers = min(SAMPLE_WORKERS, max(1, math.ceil(largest / SAMPLE_BLOCK_BYTES)))
+    log(f"[抽样进程] 配置 {SAMPLE_WORKERS}，本次最多使用 {workers}，每块 {SAMPLE_BLOCK_BYTES:,} 字节")
+    # 时间戳和训练集共用同一进程池。小样本直接在主进程处理，不额外启动进程。
+    executor = (ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+                if workers > 1 else nullcontext(None))
+    with executor as pool, candidates.open("wb") as candidate_file, \
             (stage / "skipped.jsonl").open("w", encoding="utf-8", newline="\n") as skips:
         log(f"[时间戳] {stamp_path}")
-        index_timestamps(db, stamps, root, counts)
+        with closing(sqlite3.connect(str(index_path))) as db:
+            index_timestamps(db, pool, stamp_path, root, counts)
         total = counts["timestamp_rows"]
         if not total:
             raise Problem("时间戳文件没有数据")
         quota = (total * PERCENT + 50) // 100
         log(f"[抽样] 时间戳 {total:,} 条，目标 {quota:,} 条。正在筛选 {train_path}")
-        scan = scan_training(train, stamps, db, train_path.parent, candidate_file, skips,
-                             random.Random(f"plan:{SEED}"))
-    report = dict(counts, **scan, requested=quota, percent=PERCENT, seed=SEED)
+        report = dict(counts)
+        rows = scan_training(pool, train_path, stamp_path, index_path, skips, report)
+        offsets = sample_offsets(rows, quota, report, candidate_file)
     with candidates.open("rb") as source, train_path.open("rb") as train, \
             (stage / "input.txt").open("wb") as complete, (stage / "sampled_train.jsonl").open("wb") as raw:
-        offsets = sample_offsets(source, quota, report)
         n, extra = divmod(len(offsets), SHARD_COUNT)
         sizes = [n + (i < extra) for i in range(SHARD_COUNT)]
         idx = segments = 0
@@ -749,6 +837,7 @@ def prepare(out):
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         if inputs != manifest["inputs"] or manifest["checksums"] != checksums(out):
             raise Problem("输入、抽样配置或分片已变化，原结果已保留，请更换 OUTPUT_DIR")
+        log("[抽样] 已有匹配的计划和分片，直接复用，无需重新抽样")
         return manifest
     if out.exists() and any(out.iterdir()):
         raise Problem("请使用新的 OUTPUT_DIR，不能覆盖其他任务的文件")
