@@ -20,7 +20,6 @@ class PendingSpeaker:
     text: str     # Includes the last speaker marker.
     before: SpeakerState
     waited: bool = False
-    preceding_waits: int = 0  # Uncommitted audio before a leading change only.
 
     @property
     def full_reply(self):
@@ -33,8 +32,8 @@ class PendingSpeaker:
 
     @property
     def merge_count(self):
-        """Include contiguous WAITs before the draft, never an already-sent opening."""
-        return self.preceding_waits + self.history_size - int(bool(self.opening))
+        """Count prior waves to replace. Never replay the already-sent opening."""
+        return self.history_size - int(bool(self.opening))
 
     @property
     def mode(self):

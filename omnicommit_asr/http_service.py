@@ -88,8 +88,6 @@ class HTTPStreamSession(MeetingStreamSession):
         self.wait_review_start_seconds = None
         self.failed_wait_review = None
         self.pending_speaker = None
-        self.speaker_redecode_start_seconds = None
-        self._speaker_delay_active = False
 
     def _parse_generation(self, generated, end_of_audio):
         raw = generated["text"] if isinstance(generated, dict) else generated
@@ -127,9 +125,8 @@ class HTTPStreamSession(MeetingStreamSession):
 
     def step(self, *args, speaker_packet=None, **kwargs):
         self.wait_review_start_seconds = None
-        self.speaker_redecode_start_seconds = None
-        self._speaker_delay_active = speaker_packet is not None and self.protocol.speaker_changes
-        before = self._speaker_state() if self._speaker_delay_active else None
+        delayed = speaker_packet is not None and self.protocol.speaker_changes
+        before = self._speaker_state() if delayed else None
         try:
             result = super().step(*args, **kwargs)
         except Exception:
@@ -138,7 +135,7 @@ class HTTPStreamSession(MeetingStreamSession):
         if result["event"] != "audio":
             self._reset_review_window()
             return result
-        if self._speaker_delay_active:
+        if delayed:
             self._deliver_speaker(result, speaker_packet, before)
         self._thank_you_wait_turn = (result["turn"]
                                      if result.get("output_guard", {}).get("reason") == "exact_thank_you"
@@ -211,14 +208,7 @@ class HTTPStreamSession(MeetingStreamSession):
         decision["src"] = (previous.text if previous and not continuing else "") + ready
         self.pending_speaker = None
         if held:
-            # Read the committed timeline, not the WAIT recovery queue. A successful
-            # five-second review already replaced its input waves with one turn.
-            preceding = 0
-            if not ready:
-                index = len(self.history) - 1
-                preceding = index - self._wait_start(self.history, index, self.history[index].start)
-            self.pending_speaker = PendingSpeaker(packet, self.turn_count, ready, held, before,
-                                                  preceding_waits=preceding)
+            self.pending_speaker = PendingSpeaker(packet, self.turn_count, ready, held, before)
         if body:
             # A lone opening is provisional until replaced by joint audio.
             # For A + change + B, the full audio stays paired with A alone.
@@ -232,46 +222,21 @@ class HTTPStreamSession(MeetingStreamSession):
         if not pending:
             return None
         size = pending.history_size
-        if len(self.history) < size + pending.preceding_waits or self.history[-size].number != pending.turn:
+        if len(self.history) < size or self.history[-size].number != pending.turn:
             return "fallback"
         source, last = self.history[-size], self.history[-1]
         if (abs(last.end - self.heard_seconds) > 1e-8 or
                 (pending.waited and (last.reply != WAIT or abs(source.end - last.start) > 1e-8))):
             return "fallback"
         if self.options.context_policy == "window":
-            earliest = self.history[-(size + pending.preceding_waits)]
-            total = round((last.end - earliest.start) * SAMPLE_RATE) + samples
+            total = round((last.end - source.start) * SAMPLE_RATE) + samples
             if total > round(self.options.window_seconds * SAMPLE_RATE) or self._audio_slots() < 2:
                 return "fallback"
-        # Extra pre-change WAITs can stay as audio/WAIT pairs if one merged
-        # waveform would overflow the backend. The draft itself must fit.
-        core_count = pending.merge_count - pending.preceding_waits
-        start = self.history[-core_count].start if core_count else last.end
+        start = self.history[-pending.merge_count].start if pending.merge_count else last.end
         limit = getattr(self.backend, "max_audio_seconds", None) or 3 * self.max_input_seconds
         if round((last.end - start) * SAMPLE_RATE) + samples > round(limit * SAMPLE_RATE):
             return "fallback"
         return pending.mode
-
-    def _speaker_redecode_inputs(self, history, source_samples):
-        """Keep the last delivered reply, then re-hear all uncommitted speech once."""
-        pending = self.pending_speaker
-        first = len(history) - pending.merge_count
-        prefix = []
-        if first > 0:
-            previous = history[first - 1]
-            start = history[first].start if first < len(history) else self.heard_seconds
-            if (previous.reply.startswith(DIRECT) and abs(previous.end - start) <= 1e-8
-                    and previous.start >= max(self._last_gap_end, self.verified_commit_seconds)):
-                prefix.append(previous)
-        # Example: 4s WAIT + three 8s packets exceeds a 24s item limit.
-        # Carry that WAIT in the prompt; never truncate a wave or send it twice.
-        limit = getattr(self.backend, "max_audio_seconds", None) or 3 * self.max_input_seconds
-        for turn in history[first:first + pending.preceding_waits]:
-            if round((self.heard_seconds - turn.start) * SAMPLE_RATE) + source_samples <= round(limit * SAMPLE_RATE):
-                break
-            prefix.append(turn)
-            first += 1
-        return (history if len(prefix) == len(history) else prefix), history[first:]
 
     def _speaker_call(self, kind, history, pcm):
         if isinstance(self.backend, DebugBackend):
@@ -331,18 +296,11 @@ class HTTPStreamSession(MeetingStreamSession):
                 info["reason"] = "预判被输出保护拦截，不再等待"
                 return self._release_speaker(info, single, pcm, probe)
 
-        # Only the most recent delivered DIRECT belongs in the new prompt.
-        # For a mid-packet change this is the original wave plus the sent opening.
-        # For a leading change all intervening WAIT audio joins the new wave.
-        prefix, prior = self._speaker_redecode_inputs(history, source_samples)
-        if self.options.context_policy == "window" and len(prefix) >= self._audio_slots():
-            info["reason"] = "换人重解的独立音频条数超限，恢复原暂存"
-            return self._release_speaker(info, single, pcm, probe)
-        info["context_direct_turn"] = next((t.number for t in prefix if t.reply != WAIT), None)
-        info["preceding_wait_turns"] = [t.number for t in prior if t.reply == WAIT and t.number < pending.turn]
-        if any(t.reply == WAIT for t in prefix):
-            info["unmerged_wait_turns"] = [t.number for t in prefix if t.reply == WAIT]
-        self.speaker_redecode_start_seconds = prior[0].start if prior else self.heard_seconds
+        # For a mid-packet change the source pair already holds only the sent
+        # opening. A leading change replaces the whole source wave instead.
+        count = pending.merge_count
+        prior = history[-count:] if count else []
+        prefix = history[:-count] if count else single
         audio = merge_wait_audio(prior, pcm, source_samples)
         generated, parsed = self._speaker_call(mode, prefix, audio)
         if parsed["action"] == "DIRECT":
@@ -360,9 +318,7 @@ class HTTPStreamSession(MeetingStreamSession):
                     info["start_seconds"] = prior[0].start
                     parsed["_speaker_audio"] = audio
                 parsed.update(speaker_delivery=info, primary_model_wait=False)
-                # Adopt exactly what was decoded. The fallback paths below still
-                # have the original history if the shortened prompt does not work.
-                return generated, parsed, prefix
+                return generated, parsed, history if count else single
 
         # Never run a third decode. A usable probe includes the new packet's
         # words. A failed three-packet call has no probe, so retry the new packet alone.
@@ -397,16 +353,6 @@ class HTTPStreamSession(MeetingStreamSession):
                     generated, parsed = self._review_wait(generated, parsed, history, pcm, source_samples)
         generated, parsed, history = self._guard_repeated(generated, parsed, history, pcm)
         review = parsed.get("recovery")
-        # Rotation on a WAIT or the first draft can otherwise lose the last
-        # DIRECT before the change is detected. Do not undo a review or retry.
-        if (self._speaker_delay_active and self.options.context_policy == "window"
-                and len(history) < len(self.history)
-                and not review and "repetition" not in parsed and "truncation" not in parsed):
-            body = parsed["text"].removeprefix(DIRECT) if parsed["action"] == "DIRECT" else ""
-            opening, held = split_speakers(body, continuing=False)
-            if primary_wait or (held and not opening):
-                first = self._wait_start(self.history, len(self.history), self.heard_seconds)
-                history = self._retain_speaker_tail(history, first, source_samples / SAMPLE_RATE)
         self._sliding_wait_review = bool(review and parsed["action"] == "WAIT"
                                          and (sliding or review["status"] in ("wait", "skipped_identical")))
         if review and parsed["action"] == "WAIT" and not self._sliding_wait_review:
@@ -485,7 +431,7 @@ class HTTPStreamSession(MeetingStreamSession):
         joint = parsed.pop("_speaker_audio", None)
         if joint is not None:
             start = parsed["speaker_delivery"]["start_seconds"]
-            self.history.append(replace(turn, start=start, audio=joint))
+            self.history[-self.pending_speaker.merge_count:] = [replace(turn, start=start, audio=joint)]
             return
         review_audio = parsed.pop("_merged_review_audio", None)
         if self._sliding_wait_review:
@@ -545,8 +491,10 @@ class HTTPStreamSession(MeetingStreamSession):
         self._text_tail = ""
         return retry, corrected, next_history
 
-    def _wait_start(self, history, start, end):
-        """Return the start of the uninterrupted WAIT run ending just before start."""
+    def _pending_repeat_audio(self, history):
+        """Keep contiguous WAIT audio after the last commit or gap, with explicit WAIT replies."""
+        start = len(history)
+        end = self.heard_seconds
         boundary = max(self._last_gap_end, self.verified_commit_seconds)
         while start:
             turn = history[start - 1]
@@ -554,11 +502,6 @@ class HTTPStreamSession(MeetingStreamSession):
                 break
             start -= 1
             end = turn.start
-        return start
-
-    def _pending_repeat_audio(self, history):
-        """Keep contiguous WAIT audio after the last commit or gap, with explicit WAIT replies."""
-        start = self._wait_start(history, len(history), self.heard_seconds)
         return [replace(turn, omit_wait_in_prompt=False) if turn.omit_wait_in_prompt else turn
                 for turn in history[start:]]
 
@@ -623,15 +566,6 @@ class HTTPStreamSession(MeetingStreamSession):
         limit = self._audio_slots()
         return history[len(history) - limit + 1:] if len(history) >= limit else history
 
-    def _retain_speaker_tail(self, history, first, duration):
-        """Avoid discarding the last DIRECT and pending waves just to round up a window cut."""
-        if first > 0 and self.history[first - 1].reply.startswith(DIRECT):
-            first -= 1
-        cutoff = self.heard_seconds + duration - self.options.window_seconds
-        while first < len(self.history) and self.history[first].start < cutoff - 1e-8:
-            first += 1
-        return self.history[first:] if first < len(self.history) - len(history) else history
-
     def _history_for_audio(self, duration):
         if self._sliding_wait_review:
             # The independently bounded review window is the entire model input.
@@ -640,13 +574,9 @@ class HTTPStreamSession(MeetingStreamSession):
         if self.options.context_policy == "window":
             mode = self.speaker_mode(round(duration * SAMPLE_RATE))
             if mode in ("merge", "incremental"):
-                # A full-window rotation may discard more turns than necessary.
-                # Protect the pending span and the last DIRECT if it still fits.
-                pending = self.pending_speaker
-                size = pending.history_size + pending.preceding_waits
-                if pending.opening:
-                    return self.history[-size:] if len(history) < size else history
-                return self._retain_speaker_tail(history, len(self.history) - size, duration)
+                # Rotation must retain both the source and its optional WAIT.
+                size = self.pending_speaker.history_size
+                return self.history[-size:] if len(history) < size else history
             return self._reserve_audio_slot(history)
         return history
 
@@ -1035,11 +965,6 @@ class Meeting:
                     fields["上次暂存处理"] = "恢复原文"
                 if "reason" in decision:
                     fields["原因"] = decision["reason"]
-                if "context_direct_turn" in decision:
-                    fields["重解保留DIRECT轮"] = decision["context_direct_turn"]
-                    fields["合并的换人前WAIT轮"] = decision["preceding_wait_turns"]
-                    if "unmerged_wait_turns" in decision:
-                        fields["单条音频超限，按原轮保留的WAIT"] = decision["unmerged_wait_turns"]
                 if "echo_removed" in decision:
                     fields["跳过已发送前文"] = decision["echo_removed"]
                 if ending or not (decision.get("accepted") or decision.get("deferred")):
@@ -1051,7 +976,7 @@ class Meeting:
                             fields["恢复的历史回复"] = restored.reply
             if pending:
                 if pending.waited:
-                    fields["下一包处理"] = ("合并未出字的音频、换人包及后续两包重解" if pending.mode == "merge"
+                    fields["下一包处理"] = ("直接合并三包音频解码" if pending.mode == "merge"
                                             else "保留已发前文，合并后两包音频解码")
                 else:
                     fields["下一包处理"] = "带完整临时回复预判是否再次换人"

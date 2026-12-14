@@ -58,7 +58,9 @@ class TurnJournal:
         if kind == "wait_review":
             return [round(self.session.wait_review_start_seconds, 7), self.interval[1]]
         if kind in ("speaker_merge", "speaker_incremental"):
-            return [round(self.session.speaker_redecode_start_seconds, 7), self.interval[1]]
+            count = self.session.pending_speaker.merge_count
+            if count:
+                return [round(self.session.history[-count].start, 7), self.interval[1]]
         return self.interval
 
     def observe_call(self, kind, messages, audios, prefix, raw, error):
@@ -248,8 +250,6 @@ def window_change_fields(result):
         reason = "窗口达到上限"
     if result.get("repetition", {}).get("history_cropped"):
         reason = "重复正文触发局部窗口"
-    if result.get("speaker_delivery", {}).get("accepted"):
-        reason = "换人重解后采用短历史"
     review = result.get("recovery", {})
     if review.get("merged_history"):
         reason = "连续WAIT复核后采用合并音频历史"
