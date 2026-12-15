@@ -17,7 +17,7 @@ def plan(tmp_path, monkeypatch):
     settings = dict(TRAIN_JSONL=tmp_path / "train.jsonl", TIMESTAMP_JSONL=tmp_path / "timestamps.jsonl",
                     OUTPUT_DIR=tmp_path / "output", MODEL_NAME="test-local", API_KEY="local-test-key",
                     API_URL="http://127.0.0.1:9307/v1", EXTRA_PARAMS={}, DRY_RUN=False,
-                    PERCENT=100, LENGTH_WEIGHTS={2: 1}, SEED=17, SAMPLE_WORKERS=1)
+                    ALIGNED_HISTORY=False, PERCENT=100, LENGTH_WEIGHTS={2: 1}, SEED=17, SAMPLE_WORKERS=1)
     for key, value in settings.items():
         monkeypatch.setattr(p, key, value)
     monkeypatch.setattr(p, "detector", lambda: None)

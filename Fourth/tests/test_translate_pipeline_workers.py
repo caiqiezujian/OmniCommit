@@ -22,6 +22,7 @@ def write_mixed(path, rows):
 
 @pytest.mark.parametrize("percent,requested,selected", [(15, 3, 3), (100, 22, 17)])
 def test_parallel_sampling_matches_serial_across_blocks(tmp_path, monkeypatch, percent, requested, selected):
+    monkeypatch.setattr(p, "ALIGNED_HISTORY", False)
     def pair(path, lang="zh"):
         parts = ["交接记录" * 400 if path.name == "0.wav" else "你好，", "明天", "几点", "开会？"]
         row = train(path, [DIRECT + parts[0], WAIT, DIRECT + SPK_CHANGE + parts[1],

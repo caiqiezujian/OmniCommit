@@ -117,7 +117,8 @@ def check_assistant_turns(messages, encoded, tokenizer, *, masked_turns=()):
                 (weights is not None and any(float(w) <= 0 for w in weights[start:supervised_end]))):
             raise ValueError(f"Assistant turn {turn} has masked or changed target IDs")
         decoded = tokenizer.decode(payload, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-        if decoded != text:
+        if ((turn in masked_turns or decoded != text)
+                and tokenizer.encode(text, add_special_tokens=False) != payload):
             raise ValueError(f"Assistant turn {turn} differs from the JSONL transcript after tokenization")
     return masked_tokens
 

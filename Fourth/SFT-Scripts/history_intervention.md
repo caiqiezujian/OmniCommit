@@ -1,57 +1,111 @@
-# 用第一轮成功译文训练 1 个 epoch
+# 用完整时间戳做单轮历史干预
 
-在与训练相同的 ms-swift 3.x 环境执行。原始 `train.jsonl` 必须与抽样时相同，不能先重新排序、合并或加噪。翻译阶段已经结束，只读取汇总的 `translated.jsonl`。失败、超时、未选中的行继续按原样训练。
+直接用换人强制等待之前的训练集，配上原始时间戳。原始音频、训练集和时间戳都保留。新训练集保持原来的行数和顺序，成功翻译的行只改一轮历史。只训练一遍。
 
-## 1. 按原行号替换历史
+## 训练时模型看到什么
 
-```bash
+例如说中文的人问「明天呢？」，接着另一位用韩语回答。第 2、3 轮的录音各自包含一段完整的韩语标注。
+
+| 音频轮 | 原始回复 | 训练时的内容 | 计算损失的部分 |
+| --- | --- | --- | --- |
+| 1 | 明天呢？ | 明天呢？ | 全部 |
+| 2 | 换人 + 오전에 | 换人 + 上午 | 继续监督 DIRECT 和 SPK_CHANGE，屏蔽「上午」 |
+| 3 | 만나요. | 만나요. | 全部，学习在中文历史之后继续转录韩语 |
+| 4 | WAIT | WAIT | 全部，保留原数据的自然等待 |
+
+译文写入输入，模型能看见它。训练模板把译文正文的标签设为 `-100`，有损失权重时同步置零。下一轮仍然学习原语言。没有新增 WAIT，没有把原始样本和改写样本一起重复训练。训练、部署和合并权重时均不需要翻译模型。
+
+## 1. 先抽样
+
+下面是服务器示例。把两处 `datasets/no_switch_delay/train.1000ms.jsonl` 都换成你的同一份旧训练集。按实际情况修改时间戳、模型和输出路径。每次换数据都使用新目录。
+
+~~~bash
 cd /data/yb/Code/OmniCommit
-D=Fourth/datasets/1214
-python3 -u Fourth/Data-Scripts/build_history_intervention.py \
-  "$D/train.jsonl" \
-  "$D/translation_15pct_16x16/translated.jsonl" \
-  "$D/train.intervention.jsonl" --workers 32
-```
+git pull --ff-only origin main
+cd /data/yb/Code/OmniCommit/Fourth
 
-上面是脚本默认路径。若原训练文件另有名称，替换第一项并确认同名的 `.tokens.txt` 存在，也可以用 `--tokens-file` 指定。按 `train_line`、音频路径、原文、换人位置和纠错轮核对。任一不匹配都会报错，不会覆盖原文件。
+python3 -u Data-Scripts/translate_pipeline.py \
+  datasets/no_switch_delay/train.1000ms.jsonl \
+  datasets/timestamps/All_data/timestamps_filter.jsonl \
+  datasets/1215/aligned_history_15pct \
+  --workers 32 --percent 15
 
-新训练集顺序和样本数不变。输出目录还会生成 `train.intervention.jsonl.tokens.txt` 和 `intervention_stats.json`。后者记录实际替换的样本数、轮数和语种方向。再次构建时请选择新目录。
+cat datasets/1215/aligned_history_15pct/stats.json
+head -n 2 datasets/1215/aligned_history_15pct/input.txt
+~~~
 
-例如第 2 轮原话为“내일”，成功译成“明天”。下面省略用户音频和对话模板。
+指定三个路径只生成计划和 16 份分片，不调用任何翻译服务。抽样只需 Python 3.9+ 标准库。相对音频路径默认以时间戳文件目录为根，也可以带上 `--audio-root`。如果需要加噪或合并短块，请先完成，抽样后不要再改训练文件。
 
-| 轮次 | 模型看到的回复 | 哪些内容计算损失 |
-| --- | --- | --- |
-| 1 | `<\|DIRECT\|>几点见？` | 整轮 |
-| 2 | `<\|DIRECT\|><\|SPK_CHANGE\|>明天` | 保留两个协议标记的监督，屏蔽“明天” |
-| 3 | `<\|WAIT\|>` | 整轮 |
-| 4 | `<\|DIRECT\|>아홉 시에 만나요.` | 整轮，要求在中文历史后继续按韩语转录 |
+* 目标数按时间戳非空行总数乘 15% 四舍五入。只从有合格片段的训练行中选，原声和加噪副本共用一个时间戳名额。可用数量不足时取全部，不放宽条件。含阿语或泰语的录音不参与干预。
+* 两个相邻的音频轮都必须是 DIRECT，分别对应连续的两个完整时间戳，同一人、同一语种。第一轮可以在开头换人。轮内换人、跨 WAIT、下一轮换人、分段错位都跳过。识别到 `switch_deferred` 说明用错了数据，程序会中止并提示。
+* 核对正文顺序、内部空格、标点和真实音频起止时间。只忽略首尾空白及 Unicode NFC 等价差异。目标时间戳须落在该轮实际音频内，前后标注不能越界进入这一轮。用实际裁剪时间计算，不计补零。即便全文拼接一致，标注为 `aab / bb / ccc`、训练为 `aa / bbb / ccc` 时，前两轮也不选。
+* 每条入选录音只选一对。优先在切入新语种时将第一段翻成前文语种，第二段保留原文作为恢复目标。没有这种候选时沿用原来的语言权重。单语和多语录音均可入选。
+* 看 `stats.json` 的 `requested`、`eligible_timestamps`、`selected`、`shortfall` 和 `previous_language_rows`。筛选严格时实际数量可能明显少于 15%。`skipped.jsonl` 记录排除原因。若 `selected` 为 0，先检查标注格式和音频边界。
 
-译文提前固定写入输入，模板根据 `history_intervention.masked_turns` 在音频展开后将译文正文的标签设为 `-100`，若有损失权重也同时置零。原文“내일”在这条样本中没有额外的训练副本。训练期间无需请求翻译服务。
+计划中 `translation_turns` 只有一个轮号，`texts` 只有一段原文。`recovery_turn` 和 `recovery_text` 用来核对下一轮，不发给混元。`alignment` 给出两段的时间戳序号、标注区间和真实输入音频区间，单位为毫秒。轮号和文件行号从 1 开始。
 
-## 2. 重新计算 packing 长度缓存
+## 2. 离线调用混元
 
-把 `HF_MODEL` 设为与上一次预计算相同的 Hugging Face 基座模型目录，里面应含处理器和 tokenizer。这里用 4096 举例，与下方训练的长度设置一致。
+进入装有 vLLM 的环境，在 Fourth 目录运行。已有上一轮译文时，可以在第一次建库时加入最后一行，按源语言、目标语言、去首尾空白的原文三项匹配。旧编号和旧轮号一律不用。没有旧译文时删除最后一行，并去掉上一行末尾的反斜杠。
 
-```bash
-python3 -u Fourth/SFT-Scripts/prepare_packing_cache.py \
-  "$D/train.intervention.jsonl" --model "$HF_MODEL" \
-  --output "$D/train.intervention.cache" --workers 32 --max-length 4096
-```
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+CUDA_VISIBLE_DEVICES=0 python3 -u Data-Scripts/translate_vllm.py \
+  datasets/1215/aligned_history_15pct/shards \
+  --model /data/yb/models/HY-MT1.5-1.8B --batch-size 256 \
+  --reuse-translations datasets/1212/translation_15pct_16x16/vllm_translations/translated.jsonl
+~~~
 
-前两步依次执行，均默认使用 32 个 CPU 进程，可省略 `--workers 32`。缓存脚本先抽样预检，通过后再启动并行计算。每个工作进程要加载处理器，内存不足时可单独给这一步指定 `--workers 16`。训练时每张卡的数据加载进程数保持原设置。
+重跑原命令可以续传。只校验和建库时附加 `--check-only`，也要在这一步指定打算复用的旧译文。只有同一份完全相同的计划才能用 `--success-jsonl`。新结果保存在 `vllm_translations/` 下的 `translated.jsonl`、`translation_stats.json` 和 `failures.jsonl`。脚本检查格式和目标文字系统，无法保证语义正确，也无法单凭文字系统区分所有拉丁字母语种。
 
-在 CPU 上按新文本计算长度并保存数据和干预轮号。译文长度可能变化，旧缓存也没有这次的干预信息，不能复用。这个步骤不保存模型的 KV Cache 或向量。保留上一步的统计文件，脚本会按其中的偏移抽查干预样本和普通样本，用已安装的训练模板核对回读、标签和打包结果。
+## 3. 原位替换，写出新训练文件
 
-检查 `train.intervention.cache/fourth_cache.json` 中的 `intervention_rows` 和 `masked_turns`。如 `over_limit` 大于 0，说明有样本超过指定长度。缓存保留这些样本，实际训练读取时可能依据 `--max_length` 过滤。
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u Data-Scripts/build_history_intervention.py \
+  datasets/no_switch_delay/train.1000ms.jsonl \
+  datasets/1215/aligned_history_15pct/vllm_translations/translated.jsonl \
+  datasets/1215/aligned_history_15pct/sft/train.intervention.jsonl \
+  --workers 32
 
-## 3. 沿用之前的训练参数
+cat datasets/1215/aligned_history_15pct/sft/intervention_stats.json
+~~~
 
-原训练命令里将第二项数据路径换为新缓存目录，并确认 `--max_epochs 1`。下面是最简示例，`MCORE_MODEL` 指向已有 MCore 基座，`OUTPUT_DIR` 指向新的训练输出目录。实际使用时保留原有的 GPU、批大小、学习率和保存间隔参数。
+第一项要传完整训练集，并保留同名的 `.tokens.txt`。如果词表放在别处，传 `--tokens-file`。不要传 `sampled_train.jsonl`。程序从译文上级目录自动查找新计划，移动过文件时可用 `--plan datasets/1215/aligned_history_15pct/input.txt`，并保留同目录的 `manifest.json`。
 
-```bash
-bash Fourth/SFT-Scripts/train_sft.sh \
-  "$MCORE_MODEL" "$D/train.intervention.cache" "$OUTPUT_DIR" \
-  --max_epochs 1 --max_length 4096 --packing_length 4096 --padding_free true
-```
+程序核对计划摘要、每条成功译文的原计划字段、训练行摘要、音频路径、换人位置和下一轮原文。有冲突会在发布训练文件之前报错。翻译失败和未抽中的行保持原样。新文件旁会生成词表和统计文件。新版 `masked_turns` 数量应等于 `intervention_rows`，后者应等于翻译成功行数。仅复现实验时使用 `--legacy-plan` 读取旧的多轮计划。
 
-启动日志应显示“已启用历史干预缓存”。只传这一份缓存，避免把整份原训练集再次加入。
+## 4. 在训练环境重新构建缓存
+
+使用训练时的 ms-swift 3.x 环境和与 MCore 基座对应的 Hugging Face 模型目录。首次建议启用最下方的全量音频核对，需要真实 WAV，耗时更长。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u SFT-Scripts/prepare_packing_cache.py \
+  datasets/1215/aligned_history_15pct/sft/train.intervention.jsonl \
+  --model /data/shc/pretrained_models/Qwen3-Omni-30B-A3B-Instruct \
+  --output datasets/1215/aligned_history_15pct/sft/train.intervention.cache \
+  --workers 32 --max-length 4096 --verify-intervention-audio
+
+cat datasets/1215/aligned_history_15pct/sft/train.intervention.cache/fourth_cache.json
+~~~
+
+默认对每条干预数据检查译文和恢复轮的实际 Token ID 与监督位置，额外抽取普通和干预样本核对真实音频、缓存回读和打包。加上 `--verify-intervention-audio` 会让所有干预行再走一遍真实音频模板。内存不足时可减少 `--workers`。错误会带上 `train_line`、`timestamp_line` 和轮号。旧缓存没有这些新译文和长度，需要重建。缓存保存训练数据和长度，没有保存 KV Cache 或向量。
+
+检查 `format` 为 3，`verified_intervention_rows`、`intervention_rows`、`masked_turns` 三者相等。`over_limit` 表示超过指定长度的行数，缓存会保留它们，训练时可能按长度过滤。
+
+## 5. 训练一个 epoch
+
+沿用已有 MCore 基座和之前的训练参数，数据路径改成新缓存，另选输出目录。以下示例沿用项目的八卡入口。请按原实验补上自己的 batch、学习率和保存间隔。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+bash SFT-Scripts/train_sft.sh \
+  /data/yb/models/qwen3_omni_mcore_3.12.1 \
+  datasets/1215/aligned_history_15pct/sft/train.intervention.cache \
+  /data/yb/Code/OmniCommit/output/sft-aligned-history-1215 \
+  --gpu-ids 0,1,2,3,4,5,6,7 --max_epochs 1 \
+  --max_length 4096 --packing_length 4096 --padding_free true
+~~~
+
+确认启动日志显示「已启用历史干预缓存」，并核对全量预检行数。启动阶段会比对词表顺序和 ms-swift、transformers、tokenizers 版本。只传新缓存这一份数据。

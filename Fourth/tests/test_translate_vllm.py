@@ -102,7 +102,8 @@ def test_old_partial_skips_only_complete_segments_and_merges_in_original_order(t
     assert records[0] == dict(t.plan[0], translations=["明日 ", "上午九时。"])
     assert records[1] == dict(t.plan[1], translations=["翌日 ", "九点。"])
     assert records[2:] == [dict(row, translations=["明天 ", "九点。"]) for row in t.plan[2:]]
-    stats = builder.build_dataset(t.train, translated, t.root / "train.intervention.jsonl", workers=1)
+    stats = builder.build_dataset(t.train, translated, t.root / "train.intervention.jsonl",
+                                  workers=1, legacy_plan=True)
     assert stats["intervention_rows"] == 5 and stats["masked_turns"] == 10
     assert t.run("--batch-size", "512") == 0 and len(t.configs) == 1
 

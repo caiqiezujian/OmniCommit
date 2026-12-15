@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """单文件工作流，Python 3.9+。可把本文件复制到任意目录直接运行。
 
-1. 填写训练集、时间戳和输出目录。默认 DRY_RUN=True，只用标准库生成翻译计划
+1. 填写未强制延迟换人的训练集、时间戳和新输出目录。默认 DRY_RUN=True，只用标准库生成翻译计划
    input.txt、原样抽取的 sampled_train.jsonl、统计文件和 16 份分片。无需模型或 WAV。
-2. 检查 input.txt 后，填写模型名、接口地址、密钥，改成 DRY_RUN=False，
+   也可直接运行 python3 translate_pipeline.py TRAIN TIMESTAMPS OUTPUT_DIR --workers 32。
+   新计划仅替换一轮，下一轮必须是同人同语种的原文。两轮分别与独立的时间戳和音频边界对齐。
+2. 混元离线翻译请运行 python3 translate_vllm.py OUTPUT_DIR/shards。使用 HTTP 时才填写模型名、地址、密钥，改成 DRY_RUN=False，
    安装 httpx 后再次运行。同一目录下直接使用已生成的计划和翻译断点。
    如果首次运行就设为 False，会先生成计划再自动翻译。每段历史单独翻译，只发一句中文指令。
    从旧 JSON 版本升级时保持原目录、模型、接口和 EXTRA_PARAMS 不变，自动复用成功行，
@@ -16,6 +18,7 @@ translation_stats.json 中 complete 表示全部处理完，all_succeeded 表示
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 from collections import Counter, deque
@@ -42,7 +45,8 @@ from urllib.parse import urlsplit
 # ======================== 用户配置 ========================
 TRAIN_JSONL = Path("/data/yb/Code/OmniCommit/Fourth/datasets/1214/train.jsonl")
 TIMESTAMP_JSONL = Path("/data/yb/Code/OmniCommit/Fourth/datasets/timestamps/All_data/timestamps_filter.jsonl")
-OUTPUT_DIR = Path(TRAIN_JSONL).parent / "translation_15pct_16x16"
+OUTPUT_DIR = Path(TRAIN_JSONL).parent / "aligned_history_15pct"
+ALIGNED_HISTORY = True         # 保持 True。仅续跑旧的独立 HTTP 任务时可改 False 并指定旧目录
 AUDIO_ROOT = None              # 相对音频路径的根目录，默认使用时间戳文件所在目录
 DRY_RUN = True                 # True 只生成计划和分片，False 执行完整流程
 PERCENT = 15                   # 时间戳非空行数 × 15%，四舍五入
@@ -73,7 +77,7 @@ TAG = re.compile(r"<([^<>]+)>")
 HEADER_TIME = re.compile(r"\[\d+(?:\.\d+)?ms\](?=<(?:spk[1-9][0-9]*|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)>)")
 
 
-LENGTH_WEIGHTS = {1: 50, 2: 30, 3: 20}  # 连续翻译几个 DIRECT，WAIT 不占名额。
+LENGTH_WEIGHTS = {1: 50, 2: 30, 3: 20}  # 仅旧计划使用。新计划固定一轮。
 TARGETS = {
     "zh": ("en", "ru", ("fr", "de", "ja")),
     "en": ("zh", "ru", ("fr", "de", "ja")),
@@ -472,7 +476,7 @@ def read_marked(parts):
     return "".join(text), track
 
 
-def language_track(annotation):
+def language_track(annotation, parts=None):
     """按正文顺序对齐完整标注和时间戳。系统提示中的语种示例不参与判断。"""
     check_metadata(annotation)
     messages = annotation.get("messages") or []
@@ -485,7 +489,7 @@ def language_track(annotation):
         for part in output["segments"]:
             if isinstance(part, dict):
                 check_metadata(part)
-    times, pieces = timestamp_parts(annotation)
+    times, pieces = parts if parts is not None else timestamp_parts(annotation)
     text, track = read_marked((check_metadata(t), p) for t, p in zip(times, pieces))
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -515,7 +519,7 @@ class Reply:
     change: bool
 
 
-def read_training(row):
+def read_training(row, *, audio_refs=None):
     if not isinstance(row, dict) or not isinstance(row.get("audios"), list) or not row["audios"]:
         raise Skip("invalid_train_row")
     meta = row.get("recast", {})
@@ -532,6 +536,8 @@ def read_training(row):
         if abs(ref["start"] - previous_end) > 1e-8:
             raise Skip("discontinuous_audio")
         previous_end = ref["end"]
+        if audio_refs is not None:
+            audio_refs.append(ref)
     messages = row.get("messages")
     end = 1 + 2 * len(row["audios"])
     if (not isinstance(messages, list) or len(messages) not in (end, end + 2)
@@ -545,7 +551,7 @@ def read_training(row):
         user, answer = messages[2 * turn - 1:2 * turn + 1]
         if (user.get("role"), user.get("content"), answer.get("role")) != ("user", "<audio>", "assistant"):
             raise Skip("invalid_messages")
-        if answer.get("loss") is False:
+        if answer.get("loss") is False or "loss_scale" in answer:
             raise Skip("already_masked")
         body = parse_reply(answer.get("content"))
         if body:
@@ -582,6 +588,115 @@ def target_language(source, rng):
     return rng.choice([code for code in others if code != source])
 
 
+def speaker_id(stamp, piece, inherited):
+    """只接受可明确归属同一说话人的整段，检查父标注、子标注和继承标签。"""
+    names = set()
+    for part in (stamp, *(stamp.get("spans") or [])):
+        values = part.get("speakers") or []
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, list):
+            return None
+        for value in [part.get("speaker"), *values]:
+            if value is not None:
+                if not isinstance(value, str) or not re.fullmatch(r"spk[1-9]\d*", value):
+                    return None
+                names.add(value)
+    tagged = list(re.finditer(r"<(spk[1-9]\d*)>", piece))
+    if tagged:
+        if TAG.sub("", piece[:tagged[0].start()]).strip():
+            names.add(inherited)
+        names.update(tag.group(1) for tag in tagged)
+    if not names:
+        return inherited
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def aligned_plan(replies, refs, annotation, rng):
+    """Choose one adjacent pair. Both turns must own exactly one whole physical annotation."""
+    times, pieces = timestamp_parts(annotation)
+    text, track = language_track(annotation, (times, pieces))
+    # 用原始字符位置匹配。相同词句重复出现时，不能用 find 跳到另一个时间戳。
+    owners, segments = [], []
+    previous_end = 0
+    previous_start = 0
+    speaker = None
+    for i, (stamp, raw) in enumerate(zip(times, pieces)):
+        start, end = stamp.get("start_ms"), stamp.get("end_ms")
+        if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (start, end))
+                or not previous_start <= start < end):
+            raise Skip("invalid_timestamp_range")
+        piece = HEADER_TIME.sub("", raw)
+        speaker = speaker_id(stamp, piece, speaker)
+        plain = unicodedata.normalize("NFC", TAG.sub("", piece)).strip()
+        key = align_text(plain)
+        if not key or not text.startswith(key, len(owners)):
+            raise Skip("invalid_timestamp_text")
+        previous_lang = track[len(owners)-1] if owners else None
+        languages = set(track[len(owners):len(owners)+len(key)])
+        lang = next(iter(languages)) if len(languages) == 1 else None
+        segments.append((plain, lang, speaker, previous_lang, previous_end))
+        owners.extend([i] * len(key))
+        # 较早开始的长语音可能横跨多条短插话，不能只看紧挨着的上一段。
+        previous_start, previous_end = start, max(previous_end, end)
+
+    bodies = [(turn, body.removeprefix(SPK_CHANGE), body.startswith(SPK_CHANGE)) for turn, body in replies]
+    keys = [align_text(body.replace(SPK_CHANGE, "")) for _, body, _ in bodies]
+    # 只允许非入选轮出现既有的标点改写。入选两轮仍须各自逐段相等。
+    mapping = project_punctuation(text, owners, "".join(keys))
+    valid = {}
+    cursor = 0
+    reason = "timestamp_text_boundary"
+    for (turn, body, change), key in zip(bodies, keys):
+        begin, cursor = cursor, cursor + len(key)
+        if not key or SPK_CHANGE in body or not any(c.isalpha() for c in body):
+            continue
+        i = mapping[begin]
+        plain, lang, who, previous_lang, prior_end = segments[i]
+        if (mapping[cursor-1] != i or unicodedata.normalize("NFC", body).strip() != plain):
+            continue
+        if not who or lang not in LANGUAGES:
+            reason = "uncertain_speaker_or_language"
+            continue
+        ref = refs[turn-1]
+        # 使用实际截取区间，不能使用补零后的 input_seconds 或 turn*1000。
+        lo, hi = ref["start"] * 1000, ref["end"] * 1000
+        start, end = times[i]["start_ms"], times[i]["end_ms"]
+        if (prior_end > lo + 1e-6 or start < lo - 1e-6 or end > hi + 1e-6
+                or (i+1 < len(times) and times[i+1]["start_ms"] < hi - 1e-6)):
+            reason = "timestamp_audio_boundary"
+            continue
+        evidence = dict(index=i+1, speech_ms=[start, end], audio_ms=[lo, hi])
+        valid[turn] = (Reply(turn, body, lang, change), who, previous_lang, evidence)
+
+    options, switches = [], []
+    for turn, (history, who, previous_lang, evidence) in valid.items():
+        if turn+1 not in valid:
+            continue
+        recovery, following, _, other = valid[turn+1]
+        if (recovery.change or recovery.language != history.language or following != who
+                or other["index"] != evidence["index"] + 1):
+            continue
+        options.append(turn)
+        if previous_lang in LANGUAGES and previous_lang != history.language:
+            switches.append(turn)
+    if not options:
+        if len(valid) >= 2:
+            reason = "no_adjacent_same_speaker_language"
+        raise Skip(reason)
+    # 先从刚切入新语种的候选对中随机选一对；其余录音仍保留原语种抽样权重。
+    turn = rng.choice(switches or options)
+    history, speaker, previous_lang, first = valid[turn]
+    recovery, _, _, second = valid[turn+1]
+    dst = previous_lang if switches else target_language(history.language, rng)
+    return dict(languages=sorted(set(track)), source_lang=history.language, target_lang=dst,
+                translation_turns=[turn], texts=[history.text],
+                speaker_change_turns=[turn] if history.change else [],
+                recovery_turn=turn+1, recovery_text=recovery.text,
+                alignment=dict(version=2, speaker=speaker, history=first, recovery=second,
+                               previous_lang=previous_lang, used_previous_lang=bool(switches)))
+
+
 def window_options(replies):
     """子进程只标出可选区间，不消耗随机数。"""
     starts = {length: [] for length in LENGTH_WEIGHTS}
@@ -616,7 +731,7 @@ def dump_line(stream, record):
     stream.write(dumps(record) + "\n")
 
 
-def training_block(path, start, stop, stamp_path, index_uri):
+def training_block(path, start, stop, stamp_path, index_uri, strict, seed):
     """每块独立打开时间戳和只读索引，各进程的 seek 位置互不影响。"""
     rows = []
     line = 0
@@ -626,7 +741,14 @@ def training_block(path, start, stop, stamp_path, index_uri):
                 continue
             info = {"train_line": line}
             try:
-                source, replies = read_training(json.loads(raw))
+                row = json.loads(raw)
+                refs = [] if strict else None
+                source, replies = read_training(row, audio_refs=refs)
+                if strict:
+                    if "history_intervention" in row:
+                        raise ValueError("已注入过译文，请指定原始 train 文件")
+                    if any(e.get("kind") == "switch_deferred" for e in row.get("recast", {}).get("events", [])):
+                        raise ValueError(f"发现强制等待标记 switch_deferred，请换用未延迟的 train 文件，音频 {source}")
                 info["source_audio"] = source
                 if len(replies) < 2:
                     raise Skip("too_few_directs")
@@ -637,14 +759,24 @@ def training_block(path, start, stop, stamp_path, index_uri):
                     raise Skip(reason) from exc
                 info.update(timestamp_line=stamp_line, match=method)
                 stamps.seek(pos)
-                aligned, languages = align_replies(replies, json.loads(stamps.readline()))
-                starts = window_options(aligned)
-            except ValueError as exc:
+                annotation = json.loads(stamps.readline())
+                if strict:
+                    info.update(aligned_plan(replies, refs, annotation, random.Random(f"{seed}:{offset}")))
+                    aligned, starts = None, None
+                else:
+                    aligned, info["languages"] = align_replies(replies, annotation)
+                    starts = window_options(aligned)
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                # 未入选的 train 行也会原样进入训练。损坏行必须在开始翻译前指出，
+                # 而时间戳缺失或不齐只影响这一条能否参与干预。
+                if strict and "source_audio" not in info:
+                    info["fatal"] = str(exc)
+                    rows.append((offset, info, None, None))
+                    break
                 reason = str(exc) if isinstance(exc, Skip) else "invalid_record"
                 info.update(reason=reason, detail=str(exc.__cause__ or exc))
                 rows.append((offset, info, None, None))
             else:
-                info["languages"] = languages
                 rows.append((offset, info, aligned, starts))
     return line, rows
 
@@ -655,13 +787,15 @@ def scan_training(pool, train_path, stamp_path, index_path, skipped_file, report
     rng = random.Random(f"plan:{SEED}")
     skipped, by_language, by_kind = Counter(), Counter(), Counter()
     base = total = eligible = 0
-    for lines, rows in ordered_blocks(pool, training_block, train_path, stamp_path, index_uri):
+    for lines, rows in ordered_blocks(pool, training_block, train_path, stamp_path, index_uri, ALIGNED_HISTORY, SEED):
         for offset, info, aligned, starts in rows:
             total += 1
             if total % PRINT_EVERY == 0:
                 log(f"[训练集] 已检查 {total:,} 条，可规划 {eligible:,} 条")
             info["train_line"] += base
-            if aligned is None:
+            if "fatal" in info:
+                raise Problem(f"训练集第 {info['train_line']} 行（字节位置 {offset}）无法用于训练，{info['fatal']}")
+            if "reason" in info:
                 skipped[info["reason"]] += 1
                 dump_line(skipped_file, info)
                 continue
@@ -669,7 +803,8 @@ def scan_training(pool, train_path, stamp_path, index_path, skipped_file, report
             languages = info["languages"]
             by_language.update(languages)
             by_kind["mono" if len(languages) == 1 else "multi"] += 1
-            info.update(plan_window(aligned, starts, rng))
+            if starts is not None:
+                info.update(plan_window(aligned, starts, rng))
             yield offset, info
         base += lines
     report.update(train_rows=total, eligible=eligible, skipped=dict(skipped),
@@ -802,7 +937,8 @@ def prepare_inputs(train_path, stamp_path, root, stage, work):
         n, extra = divmod(len(offsets), SHARD_COUNT)
         sizes = [n + (i < extra) for i in range(SHARD_COUNT)]
         idx = segments = 0
-        directions = Counter()
+        directions, source_counts, chunk_ms = Counter(), Counter(), Counter()
+        previous_language_rows = 0
         for i, size in enumerate(sizes):
             folder = part(stage, i)
             folder.mkdir(parents=True)
@@ -811,16 +947,31 @@ def prepare_inputs(train_path, stamp_path, root, stage, work):
                     source.seek(offsets[idx])
                     train_offset, item = json.loads(source.readline())
                     idx += 1
+                    train.seek(train_offset)
+                    original = train.readline()
+                    if ALIGNED_HISTORY:
+                        source_bytes = original.removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n")
+                        item["train_sha256"] = hashlib.sha256(source_bytes).hexdigest()
+                        evidence = item["alignment"]
+                        previous_language_rows += int(evidence["used_previous_lang"])
+                        lo, hi = evidence["history"]["audio_ms"]
+                        chunk_ms[round(hi-lo)] += 1
+                        source_counts[item["source_lang"]] += 1
                     line = (dumps({"sample_id": idx, **item}) + "\n").encode()
                     complete.write(line)
                     shard.write(line)
-                    train.seek(train_offset)
-                    raw_line(raw, train.readline())
+                    raw_line(raw, original)
                     segments += len(item["texts"])
                     directions[f"{item['source_lang']}->{item['target_lang']}"] += 1
                     if idx % 50000 == 0:
                         log(f"[写入] {idx:,}/{len(offsets):,} 条")
     report.update(translation_texts=segments, directions=dict(directions), shard_sizes=sizes)
+    if ALIGNED_HISTORY:
+        report.update(alignment_version=2, selected_by_source=dict(source_counts),
+                      selected_chunk_ms=dict(chunk_ms), previous_language_rows=previous_language_rows)
+        log(f"[对齐] 合格时间戳 {report['eligible_timestamps']:,}，选中 {idx:,}，不足 {report['shortfall']:,}，"
+            f"按前文语种翻译 {previous_language_rows:,}。每条只替换一轮。")
+        log(f"[排除原因] {dict(report['skipped'])}")
     write_json(stage / "stats.json", report)
     return report
 
@@ -831,7 +982,7 @@ def prepare(out):
     root = Path(AUDIO_ROOT).expanduser().resolve() if AUDIO_ROOT else stamps.parent
 
     def identity():
-        return dict(version=1, train=str(train), timestamps=str(stamps), root=str(root), percent=PERCENT,
+        return dict(version=2 if ALIGNED_HISTORY else 1, train=str(train), timestamps=str(stamps), root=str(root), percent=PERCENT,
                     seed=SEED, shards=SHARD_COUNT, fingerprints=[list(fingerprint(f)) for f in (train, stamps)])
 
     def checksums(path):
@@ -856,6 +1007,8 @@ def prepare(out):
             raise Problem("筛选期间源文件发生变化，请重新运行")
         manifest = dict(inputs=inputs, checksums=checksums(stage), sizes=stats["shard_sizes"],
                         selected=stats["selected"], requested=stats["requested"])
+        if ALIGNED_HISTORY:
+            manifest["train_rows"] = stats["train_rows"]
         write_json(stage / "manifest.json", manifest)
         if out.exists():
             out.rmdir()  # 仅能移除此前确认的空目录
@@ -1225,9 +1378,11 @@ def execute():
     check_config()
     manifest = prepare(out)
     log(f"[分片] 目标 {manifest['requested']:,} 行，实际 {manifest['selected']:,} 行，分成 {SHARD_COUNT} 份")
+    if ALIGNED_HISTORY and not manifest["selected"]:
+        raise Problem(f"没有可翻译的相邻完整轮次，请检查 {out / 'stats.json'} 和 skipped.jsonl")
     if DRY_RUN:
         log(f"[计划] {out / 'input.txt'}")
-        log("[仅生成计划] 未请求模型。填写接口并设 DRY_RUN = False 后再次运行即可翻译。")
+        log(f"[仅生成计划] 未请求模型。混元离线翻译请运行 python3 {Path(__file__).with_name('translate_vllm.py')} {out / 'shards'}")
         return 0
     log(f"[翻译配置] 每段独立翻译，{SHARD_COUNT} 份 × {CONCURRENCY_PER_SHARD} 并发，每段限时 {TIMEOUT_SECONDS} 秒")
     if not manifest["selected"]:
@@ -1254,5 +1409,25 @@ def main():
         return 2
 
 
+def cli():
+    """指定路径时仅抽样。无参数时兼容原来的本地配置和 HTTP 翻译。"""
+    global TRAIN_JSONL, TIMESTAMP_JSONL, OUTPUT_DIR, AUDIO_ROOT, SAMPLE_WORKERS, PERCENT, SEED
+    global DRY_RUN, ALIGNED_HISTORY
+    if len(sys.argv) > 1:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("train", type=Path)
+        parser.add_argument("timestamps", type=Path)
+        parser.add_argument("output", type=Path)
+        parser.add_argument("--workers", type=int, default=SAMPLE_WORKERS)
+        parser.add_argument("--percent", type=int, default=PERCENT)
+        parser.add_argument("--seed", type=int, default=SEED)
+        parser.add_argument("--audio-root", type=Path)
+        args = parser.parse_args()
+        TRAIN_JSONL, TIMESTAMP_JSONL, OUTPUT_DIR = args.train, args.timestamps, args.output
+        AUDIO_ROOT, SAMPLE_WORKERS, PERCENT, SEED = args.audio_root, args.workers, args.percent, args.seed
+        DRY_RUN = ALIGNED_HISTORY = True
+    return main()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())

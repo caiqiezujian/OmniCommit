@@ -1,5 +1,6 @@
 """Keep translated ASR history visible while excluding just its text from SFT loss."""
 
+from .chunk_refs import decode_chunk_ref
 from .protocol import DIRECT, SPK_CHANGE, WAIT
 
 
@@ -17,6 +18,13 @@ def validate_intervention(meta, replies, audio_count):
             or type(recovery) is not int or not 1 <= turns[0] <= turns[-1] < recovery <= audio_count
             or len(replies) < audio_count):
         raise ValueError("Invalid history_intervention masked_turns or recovery_turn")
+    if meta.get("train_line") is not None or meta.get("timestamp_line") is not None:
+        # v2 preserves physical row numbers for diagnostics. Older caches have neither field.
+        if (any(type(meta.get(key)) is not int or meta[key] <= 0 for key in ("train_line", "timestamp_line"))
+                or len(turns) != 1 or recovery != turns[0]+1):
+            raise ValueError("Aligned history requires one translated turn and its immediate recovery")
+        if isinstance(replies[recovery-1], str) and SPK_CHANGE in replies[recovery-1]:
+            raise ValueError("Aligned recovery cannot change speakers")
     for turn in range(turns[0], recovery + 1):
         text = replies[turn - 1]
         if turn not in turns and turn != recovery:
@@ -33,7 +41,22 @@ def validate_intervention(meta, replies, audio_count):
     return turns
 
 
-def mask_history_text(encoded, tokenizer, replies, turns):
+def history_location(meta, audios):
+    """Report enough to locate a bad GPU worker record without logging the transcript."""
+    path = "?"
+    if audios and isinstance(audios[0], str):
+        try:
+            path = decode_chunk_ref(audios[0])["path"]
+        except ValueError:
+            pass
+    if not isinstance(meta, dict):
+        return f"audio={path}"
+    return (f"train_line={meta.get('train_line', '?')} timestamp_line={meta.get('timestamp_line', '?')} "
+            f"audio={path} {meta.get('source_lang')}->{meta.get('target_lang')} "
+            f"masked_turns={meta.get('masked_turns')} recovery_turn={meta.get('recovery_turn')}")
+
+
+def mask_history_text(encoded, tokenizer, replies, turns, *, recovery_turn=None):
     """Apply after audio expansion, before truncation/packing. Never shift or change input IDs."""
     ids, labels = encoded["input_ids"], encoded.get("labels")
     weights = encoded.get("loss_scale")
@@ -45,21 +68,40 @@ def mask_history_text(encoded, tokenizer, replies, turns):
               if token == marker[0] and ids[i:i + len(marker)] == marker]
     if len(starts) != len(replies):
         raise ValueError(f"Expected {len(replies)} assistant turns, found {len(starts)} before masking")
-    for turn in turns:
+    # Validate every target before changing any labels. A normalized byte sequence
+    # may decode differently from the input text while representing exactly the same IDs.
+    ranges = []
+    for turn in list(turns) + ([recovery_turn] if recovery_turn is not None else []):
         start = starts[turn - 1]
-        end = ids.index(stop, start)
+        try:
+            end = ids.index(stop, start)
+        except ValueError as exc:
+            raise ValueError(f"Missing im_end at assistant turn {turn}") from exc
         text = replies[turn - 1]
         # Both protocol markers are registered special tokens. Preserve their original supervision.
         prefix = [DIRECT]
         if text.startswith(DIRECT + SPK_CHANGE):
             prefix.append(SPK_CHANGE)
         body = start + len(prefix)
-        if (body >= end or ids[start:body] != [tokenizer.convert_tokens_to_ids(t) for t in prefix]
-                or tokenizer.decode(ids[start:end], skip_special_tokens=False,
-                                    clean_up_tokenization_spaces=False) != text):
-            raise ValueError(f"Unable to align translated history at assistant turn {turn}")
+        if body >= end:
+            raise ValueError(f"Empty tokenized body at assistant turn {turn}")
+        if ids[start:body] != [tokenizer.convert_tokens_to_ids(t) for t in prefix]:
+            raise ValueError(f"Protocol prefix mismatch at assistant turn {turn}")
+        expected = tokenizer.encode(text, add_special_tokens=False)
+        actual = ids[start:end]
+        if actual != expected:
+            pos = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                       min(len(actual), len(expected)))
+            raise ValueError(f"Token mismatch at assistant turn {turn}, offset {pos}: "
+                             f"template={actual[pos:pos+4]} expected={expected[pos:pos+4]} "
+                             f"lengths={len(actual)}/{len(expected)}")
         if labels[start:end] != ids[start:end]:
             raise ValueError(f"Unexpected existing loss mask at intervention turn {turn}")
+        if weights is not None and any(not float(w) > 0 for w in weights[start:end]):
+            raise ValueError(f"Unexpected loss_scale at assistant turn {turn}")
+        if turn != recovery_turn:
+            ranges.append((body, end))
+    for body, end in ranges:
         labels[body:end] = [-100] * (end - body)
         if weights is not None:
             weights[body:end] = [0.0] * (end - body)

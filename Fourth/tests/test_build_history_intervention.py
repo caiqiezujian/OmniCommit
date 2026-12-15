@@ -37,6 +37,7 @@ def training_file(root, rows):
 
 
 def test_cli_accepts_pipeline_plan_with_noisy_source_and_no_recast(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "ALIGNED_HISTORY", False)
     noisy = tmp_path / "noise" / "acoustic_one.wav"
     row = train(noisy, [DIRECT + "Hello!", WAIT, DIRECT + "See you."])
     del row["recast"]
@@ -55,7 +56,7 @@ def test_cli_accepts_pipeline_plan_with_noisy_source_and_no_recast(tmp_path, mon
     tokens = token_file(source).rename(tmp_path / "tokens.txt")
     result = subprocess.run(
         [sys.executable, "-X", "utf8", builder.__file__, str(source), str(translated), str(output),
-         "--tokens-file", str(tokens), "--workers", "1"],
+         "--tokens-file", str(tokens), "--workers", "1", "--legacy-plan"],
         cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     actual, = lines(output)
@@ -88,7 +89,7 @@ def test_sparse_successes_in_place_parallel_match_serial(tmp_path, monkeypatch):
     for workers in (1, 2):
         output = tmp_path / str(workers) / "train.intervention.jsonl"
         output.parent.mkdir()
-        report = builder.build_dataset(source, translated, output, workers=workers)
+        report = builder.build_dataset(source, translated, output, workers=workers, legacy_plan=True)
         stats = json.loads((output.parent / "intervention_stats.json").read_text(encoding="utf-8"))
         for key, value in dict(train_rows=4, intervention_rows=2, unchanged_rows=2, masked_turns=4).items():
             assert report[key] == stats[key] == value
@@ -111,7 +112,7 @@ def test_sparse_successes_in_place_parallel_match_serial(tmp_path, monkeypatch):
             assert result == expected
             validate_row(result, inventory)
         with pytest.raises(FileExistsError):
-            builder.build_dataset(source, translated, output, workers=workers)
+            builder.build_dataset(source, translated, output, workers=workers, legacy_plan=True)
         assert output.read_bytes() == outputs[-1]
     assert outputs[0] == outputs[1]
     assert [p.read_bytes() for p in inputs] == before
@@ -143,6 +144,6 @@ def test_reject_bad_join_or_unsafe_translation_without_partial_outputs(tmp_path,
     output = tmp_path / "train.intervention.jsonl"
     before = source.read_bytes()
     with pytest.raises(ValueError):
-        builder.build_dataset(source, translated, output, workers=1)
+        builder.build_dataset(source, translated, output, workers=1, legacy_plan=True)
     assert source.read_bytes() == before
     assert not any(p.exists() for p in (output, token_file(output), tmp_path / "intervention_stats.json"))

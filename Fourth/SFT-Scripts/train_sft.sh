@@ -18,6 +18,7 @@ GPU_LIST="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 ATTENTION_MODE=""
 TOKENS_PATH="${DATASET_PATH}.tokens.txt"
 CHECK_INPUT="$DATASET_PATH"
+CHECK_ARGS=()
 # Keep the history mask through the JSONL preprocessor. The template consumes the extra fields.
 DATA_ARGS=(--dataset "$DATASET_PATH" --remove_unused_columns false)
 unset OMNICOMMIT_REQUIRE_HISTORY
@@ -30,6 +31,7 @@ if [[ -d "$DATASET_PATH" ]]; then
     fi
   done
   DATA_ARGS=(--cached_dataset "$DATASET_PATH")
+  CHECK_ARGS=(--cache-manifest "$DATASET_PATH/fourth_cache.json")
   if grep -Eq '"intervention_rows"[[:space:]]*:[[:space:]]*[1-9]' "$DATASET_PATH/fourth_cache.json"; then
     export OMNICOMMIT_REQUIRE_HISTORY=1
     DATA_ARGS+=(--strict true)
@@ -127,7 +129,7 @@ elif [[ "$ATTENTION_MODE" == "--packed-no-flash" || "$ATTENTION_MODE" == "--comp
 fi
 
 echo "[train] template=$template | checker=$checker | plugin=$plugin"
-python3 "$checker" "$CHECK_INPUT" --rows 2 --tokens-file "$TOKENS_PATH" --framework
+python3 "$checker" "$CHECK_INPUT" --rows 2 --tokens-file "$TOKENS_PATH" --framework "${CHECK_ARGS[@]}"
 echo "[train] vocab-update=full (word_embeddings and output_layer)"
 echo "[train] MCore model=$MODEL_PATH | GPUs=$GPU_LIST | output=$OUTPUT_PATH"
 OMNICOMMIT_PACKED_NO_FLASH="$PACKED_NO_FLASH" python3 -m torch.distributed.run \

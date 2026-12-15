@@ -7,6 +7,7 @@
 4. CUDA_VISIBLE_DEVICES=0 python3 translate_vllm.py   正式翻译，重跑同一命令即可续跑
 使用本地 HY-MT1.5-1.8B 和 vLLM，不调用 HTTP 翻译服务。首次建库会读取 shards
 父目录中的 state.sqlite3，若无则尝试 translated.jsonl。也可指定 --success-jsonl。
+跨计划复用已完成的混元译文时用 --reuse-translations 旧的translated.jsonl，按语种和原文匹配。
 只有 shards 也能运行。下游 build_history_intervention.py 的第二个参数请指向新生成的
 vllm_translations/translated.jsonl，原 HTTP 目录的 translated.jsonl 不会被覆盖。
 """
@@ -27,7 +28,7 @@ import unicodedata
 
 
 # --------------------------- 用户配置 ---------------------------
-SHARDS_DIR = Path("/data/yb/Code/OmniCommit/Fourth/datasets/1214/translation_15pct_16x16/shards")
+SHARDS_DIR = Path("/data/yb/Code/OmniCommit/Fourth/datasets/1214/aligned_history_15pct/shards")
 MODEL_PATH = Path("/data/yb/models/HY-MT1.5-1.8B")  # 本地 HF 格式完整模型目录
 OUTPUT_DIR = None               # 默认写到 shards 同级的 vllm_translations/，与原 HTTP 任务隔离
 GPU_ID = "0"                    # 外部 CUDA_VISIBLE_DEVICES 优先，单卡运行
@@ -93,16 +94,26 @@ def rows(files, fingerprint):
                 turns, texts = item.get("translation_turns"), item.get("texts")
                 changes = item.get("speaker_change_turns")
                 recovery = item.get("recovery_turn")
-                if (item.get("sample_id") != index or type(train) is not int or train <= last
+                langs = item.get("languages")
+                if (type(item.get("sample_id")) is not int or item.get("sample_id") != index
+                        or type(train) is not int or train <= last
+                        or type(item.get("timestamp_line")) is not int or item["timestamp_line"] < 1
+                        or not isinstance(langs, list) or src not in langs
+                        or not isinstance(item.get("source_audio"), str) or not item["source_audio"].strip()
                         or "translations" in item or src not in NAMES or dst not in NAMES or src == dst
-                        or src in ("ar", "th") or set(item.get("languages", ())) & {"ar", "th"}
+                        or src in ("ar", "th") or set(langs) & {"ar", "th"}
                         or not isinstance(turns, list) or not isinstance(texts, list)
                         or not 1 <= len(turns) == len(texts) <= 3
                         or not all(type(t) is int and t > 0 for t in turns) or turns != sorted(set(turns))
-                        or not isinstance(changes, list) or not set(changes).issubset(turns)
+                        or not isinstance(changes, list) or not all(type(t) is int for t in changes)
+                        or not set(changes).issubset(turns) or changes != sorted(set(changes))
                         or type(recovery) is not int or recovery <= turns[-1]
-                        or not item.get("recovery_text") or not all(clean(t) for t in texts)):
+                        or not clean(item.get("recovery_text")) or not all(clean(t) for t in texts)):
                     raise ValueError(f"{file} 第 {line} 行计划字段或顺序异常")
+                if "alignment" in item and (not isinstance(item["alignment"], dict)
+                        or item["alignment"].get("version") != 2 or len(turns) != 1
+                        or recovery != turns[0]+1 or not re.fullmatch("[0-9a-f]{64}", item.get("train_sha256", ""))):
+                    raise ValueError(f"{file} 第 {line} 行单轮对齐信息异常")
                 last = train
                 yield item
     if index == 0 or checksum.hexdigest() != fingerprint:
@@ -110,7 +121,7 @@ def rows(files, fingerprint):
 
 
 def clean(text):
-    return isinstance(text, str) and text.strip() and "<" not in text and ">" not in text
+    return isinstance(text, str) and text.strip() and not any(c in text for c in "<>\x00")
 
 
 def reuse(root, fingerprint, success_file):
@@ -140,7 +151,40 @@ def reuse(root, fingerprint, success_file):
         log("[复用] 仅发现分片，按完整计划翻译。若需复用旧成功结果，可指定 --success-jsonl")
 
 
-def prepare(db, root, files, fingerprint, success_file, model):
+def reuse_by_text(db, path):
+    """Only fill pending jobs from matching language pairs and source text, never by old IDs."""
+    detector = language_detector()
+    reused = 0
+    with path.open(encoding="utf-8-sig") as f:
+        for line, raw in enumerate(f, 1):
+            if not raw.strip():
+                continue
+            item = json.loads(raw)
+            if not isinstance(item, dict):
+                raise ValueError(f"旧译文第 {line} 行需要 JSON 对象")
+            src, dst = item.get("source_lang"), item.get("target_lang")
+            texts, results = item.get("texts"), item.get("translations")
+            if (src not in NAMES or dst not in NAMES or src == dst
+                    or not isinstance(texts, list) or not isinstance(results, list)
+                    or not 1 <= len(texts) == len(results) <= 3):
+                raise ValueError(f"旧译文第 {line} 行语种或正文数量异常")
+            for text, result in zip(texts, results):
+                if not clean(text):
+                    continue
+                key = src, dst, text.strip()
+                job = db.execute("SELECT id FROM jobs WHERE src=? AND dst=? AND body=? AND result IS NULL",
+                                 key).fetchone()
+                if job:
+                    checked, error = validate(result, text.strip(), dst, detector)
+                    if not error:
+                        db.execute("UPDATE jobs SET result=? WHERE id=?", (checked, job[0]))
+                        reused += 1
+            if line % 50000 == 0:
+                log(f"[跨计划复用] 已扫描 {line:,} 行，匹配 {reused:,} 个独立翻译任务")
+    return reused
+
+
+def prepare(db, root, files, fingerprint, success_file, model, reuse_translations=None):
     # 独立 SQLite 库，按方向和去首尾空白的原文去重。旧结果保留原字符串及原行号。
     db.executescript("""
         PRAGMA locking_mode=EXCLUSIVE;
@@ -167,6 +211,8 @@ def prepare(db, root, files, fingerprint, success_file, model):
                 db.execute("UPDATE config SET data=? WHERE id=1", (dump(info),))
         if success_file and info["success_file"] != str(success_file):
             raise ValueError("此目录已完成旧结果导入，更换旧结果文件请指定新的 --output-dir")
+        if reuse_translations and info.get("reuse_translations") != str(reuse_translations):
+            raise ValueError("首次建库后不能更换跨计划译文，请指定新的 --output-dir")
         log("[续跑] 复用已建立的本地任务库，无需重新导入原断点")
         return info
     nrows = segments = reused_rows = reused_parts = 0
@@ -195,7 +241,10 @@ def prepare(db, root, files, fingerprint, success_file, model):
                 log(f"[建库] 已扫描 {nrows:,} 行，复用 {reused_rows:,} 行")
         if saved:
             raise ValueError("旧译文编号重复、乱序或超出分片范围")
+        matched = reuse_by_text(db, reuse_translations) if reuse_translations else 0
         info = dict(identity=identity, success_file=str(success_file) if success_file else None,
+                    reuse_translations=str(reuse_translations) if reuse_translations else None,
+                    reused_unique_jobs=matched,
                     plan_rows=nrows, segments=segments, reused_rows=reused_rows, reused_segments=reused_parts)
         db.execute("INSERT INTO config VALUES (1,?)", (dump(info),))
     return info
@@ -405,8 +454,9 @@ def run(args):
     out = (args.output_dir or root.parent / "vllm_translations").expanduser().resolve()
     model = args.model.expanduser().resolve()
     success_file = args.success_jsonl.expanduser().resolve(strict=True) if args.success_jsonl else None
+    reuse_file = args.reuse_translations.expanduser().resolve(strict=True) if args.reuse_translations else None
     if (out in (root, root.parent) or root in out.parents or
-            (success_file and success_file == out / "translated.jsonl")):
+            out / "translated.jsonl" in (success_file, reuse_file)):
         raise ValueError("请为本地翻译选择独立输出目录，防止覆盖原始数据")
     if args.batch_size < 1 or (args.benchmark is not None and args.benchmark < 1):
         raise ValueError("batch 和短测片段数必须为正整数")
@@ -417,7 +467,9 @@ def run(args):
     if not state.exists() and any(out.iterdir()):
         raise ValueError(f"{out} 已包含其他文件，请指定独立输出目录")
     with closing(sqlite3.connect(state, timeout=2)) as db:
-        info = prepare(db, root, files, fingerprint, success_file, model)
+        info = prepare(db, root, files, fingerprint, success_file, model, reuse_file)
+        if info.get("reuse_translations"):
+            log(f"[跨计划复用] 原文和翻译方向匹配 {info['reused_unique_jobs']:,} 个独立任务")
         if args.retry_failed:
             with db:
                 db.execute("UPDATE jobs SET error=NULL WHERE error IS NOT NULL")
@@ -442,7 +494,9 @@ def main():
     parser.add_argument("--model", type=Path, default=MODEL_PATH, help="本地 HY-MT1.5-1.8B 模型目录")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="每批待翻译的独立片段上限")
-    parser.add_argument("--success-jsonl", type=Path, help="首次建库时优先复用指定的原成功文件，代替读取 HTTP 断点库")
+    previous = parser.add_mutually_exclusive_group()
+    previous.add_argument("--success-jsonl", type=Path, help="只用于同一计划，要求原样本编号和全部字段一致")
+    previous.add_argument("--reuse-translations", type=Path, help="首次建库时按原文和翻译方向复用旧计划中的合格译文")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--benchmark", nargs="?", type=int, const=2048, help="短测批大小，默认取 2048 段")
     mode.add_argument("--check-only", action="store_true", help="仅校验分片并建立断点库，无需 vLLM")

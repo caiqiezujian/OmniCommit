@@ -166,6 +166,29 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
     return tokens
 
 
+def check_cache_manifest(path, token_path):
+    """Do not launch GPU workers with an incomplete or incompatible intervention preflight."""
+    from importlib.metadata import version
+    info = json.loads(path.read_text(encoding="utf-8"))
+    if info.get("format", 0) < 3:
+        if info.get("intervention_rows") and "verified_intervention_rows" not in info:
+            print("[提醒] 旧缓存没有全量译文校验记录，建议用新版 prepare_packing_cache.py 重新预检。",
+                  file=sys.stderr)
+        return
+    count = info["intervention_rows"]
+    if (not 0 < count <= info["rows"] or count != info["masked_turns"]
+            or count != info.get("verified_intervention_rows")):
+        raise ValueError("干预行数、屏蔽轮数和预检行数不一致，请重新构建缓存")
+    if token_path.read_text(encoding="utf-8-sig").splitlines() != info["tokens"]:
+        raise ValueError("缓存协议 token 或顺序已变化，请核对 tokens.txt")
+    for package, field in (("ms-swift", "swift"), ("transformers", "transformers"), ("tokenizers", "tokenizers")):
+        current = version(package)
+        if current != info[field]:
+            raise ValueError(f"{package} 缓存环境 {info[field]}、当前训练环境 {current}，"
+                             "请使用原环境或在当前环境重新构建缓存")
+    print(f"[检查] {count:,} 条单轮干预已通过译文和恢复轮监督检查", file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -173,13 +196,17 @@ def main(argv=None):
     parser.add_argument("--rows", type=int, help="Check only the first N records (default: entire file)")
     parser.add_argument("--decode", action="store_true", help="Read and validate every audio crop in checked rows")
     parser.add_argument("--framework", action="store_true", help="Verify that ms-swift registers the training template")
+    parser.add_argument("--cache-manifest", type=Path, help="Check a prepared Fourth training cache before launch")
     args = parser.parse_args(argv)
     if args.rows is not None and args.rows < 1:
         parser.error("--rows must be a positive integer")
     count = 0
     full_dataset = True
     try:
-        tokens = read_tokens(args.tokens_file or Path(str(args.dataset) + ".tokens.txt"))
+        token_path = args.tokens_file or Path(str(args.dataset) + ".tokens.txt")
+        tokens = read_tokens(token_path)
+        if args.cache_manifest:
+            check_cache_manifest(args.cache_manifest, token_path)
         with args.dataset.open(encoding="utf-8-sig") as handle:
             for line_no, line in enumerate(handle, 1):
                 if not line.strip():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从最终 Fourth SFT 训练行规划错误翻译历史。只读 JSONL，不读 WAV，不调用翻译服务。"""
+"""旧版多轮翻译规划。完整时间戳单轮干预请运行 translate_pipeline.py。"""
 from __future__ import annotations
 
 import argparse
@@ -409,6 +409,7 @@ def main():
     parser.add_argument("--seed", type=int, default=SEED, help="固定抽样和位置规划种子")
     parser.add_argument("--percent", type=int, default=PERCENT, help="合格训练行抽样比例，默认 15")
     args = parser.parse_args()
+    print("[旧版] 此脚本仅用于复现多轮计划。单轮对齐和混元分片请运行 translate_pipeline.py。", file=sys.stderr)
     out = args.output or (OUTPUT_DIR if args.train == TRAIN_JSONL else args.train.parent / "translation_plan")
     run(args.train, args.timestamps, out, seed=args.seed, percent=args.percent, audio_root=args.audio_root)
 

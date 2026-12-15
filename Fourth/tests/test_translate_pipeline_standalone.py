@@ -26,7 +26,8 @@ def test_standalone_plan_translation_and_resume(tmp_path):
                              dict(role="assistant", content="<|DIRECT|>" + text)])
         train.append(dict(audios=refs, messages=messages))
         stamps.append(dict(audios=[path], timestamps=[
-            dict(index=i + 1, language="en", source_text="<en><spk1>" + t) for i, t in enumerate(texts)]))
+            dict(index=i + 1, language="en", source_text="<en><spk1>" + t,
+                 start_ms=i*1000, end_ms=(i+1)*1000) for i, t in enumerate(texts)]))
     for name, rows in [("train.jsonl", train), ("timestamps.jsonl", reversed(stamps))]:
         (tmp_path / name).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 

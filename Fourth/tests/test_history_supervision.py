@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
+import unicodedata
 
 import pytest
 
@@ -14,7 +15,8 @@ FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH / "SFT-Scripts"))
 sys.path.insert(0, str(FOURTH))
 from fourth_asr.chunk_refs import encode_chunk_ref
-from fourth_asr.history_intervention import validate_intervention
+from fourth_asr.history_intervention import mask_history_text, validate_intervention
+from fourth_asr.sft_checks import check_cache_manifest
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT
 import audit_encoded_lengths as audit
 import prepare_packing_cache as cache
@@ -29,8 +31,14 @@ class Tokenizer:
     def encode(self, text, **kwargs):
         if text == "<|im_start|>assistant\n":
             return [10, 11, 12]
-        assert text == cache.AUDIO_START + cache.AUDIO_END
-        return [1, 2]
+        if text == cache.AUDIO_START + cache.AUDIO_END:
+            return [1, 2]
+        prefix = []
+        for tag in (DIRECT, SPK_CHANGE, WAIT):
+            if text.startswith(tag):
+                prefix.append(self.convert_tokens_to_ids(tag))
+                text = text[len(tag):]
+        return prefix + [ord(c) + 100 for c in text]
 
     def decode(self, ids, **kwargs):
         return "".join(self.tags[t - 1] if 0 < t <= len(self.tags) else chr(t - 100) for t in ids)
@@ -104,6 +112,57 @@ def recording():
             "history_intervention": dict(source_lang="ko", target_lang="zh", masked_turns=[2, 4], recovery_turn=6)}
 
 
+def aligned_recording():
+    row = recording()
+    row["history_intervention"].update(train_line=123, timestamp_line=52, masked_turns=[2], recovery_turn=3)
+    row["messages"][6]["content"] = DIRECT + "아침에 만나요."
+    return row
+
+
+def test_normalized_tokens_are_allowed_but_mismatched_ids_fail_before_masking(template, monkeypatch):
+    row = aligned_recording()
+    row["messages"][4]["content"] = DIRECT + SPK_CHANGE + "Cafe\u0301"
+    normalized = deepcopy(row)
+    normalized["messages"][4]["content"] = DIRECT + SPK_CHANGE + "Café"
+    replies = [m["content"] for m in row["messages"] if m["role"] == "assistant"]
+    meta = normalized.pop("history_intervention")
+    encoded = Base().encode(normalized)
+    encode = template.tokenizer.encode
+    monkeypatch.setattr(template.tokenizer, "encode",
+                        lambda text, **kwargs: encode(unicodedata.normalize("NFC", text), **kwargs))
+    actual = deepcopy(encoded)
+    mask_history_text(actual, template.tokenizer, replies, meta["masked_turns"], recovery_turn=3)
+    assert actual["input_ids"] == encoded["input_ids"]
+    assert audit.check_assistant_turns(row["messages"], actual, template.tokenizer, masked_turns=[2]) == 4
+    # A genuine ID mismatch in the next supervised turn must not partially change labels.
+    replies[2] = DIRECT + "잘못된 결과"
+    before = deepcopy(encoded)
+    with pytest.raises(ValueError, match="Token mismatch at assistant turn 3"):
+        mask_history_text(encoded, template.tokenizer, replies, [2], recovery_turn=3)
+    assert encoded == before
+
+
+def test_every_intervention_checked_even_outside_native_probes(tmp_path, template, monkeypatch):
+    row = aligned_recording()
+    plain = deepcopy(row)
+    plain.pop("history_intervention")
+    source = tmp_path / "train.jsonl"
+    source.write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in [plain, row]))
+    counter = cache.LengthCounter(template, template.tokenizer)
+    counter.audio_token_count = lambda n, longest: 7
+    monkeypatch.setattr(cache, "load_counter", lambda *args: counter)
+    encode = template.tokenizer.encode
+    target = row["messages"][4]["content"]
+    monkeypatch.setattr(template.tokenizer, "encode", lambda text, **kw: encode(text, **kw) + [42] *
+                        (text == target))
+    with pytest.raises(ValueError, match=r"train_line=123 timestamp_line=52.*Token mismatch at assistant turn 2"):
+        template.encode(row)
+    gen = cache.generate_rows([(0, source.stat().st_size)], source, str(tmp_path), "[]", aligned=True)
+    assert next(gen)["history_intervention"] is None
+    with pytest.raises(ValueError, match=r"train_line=123 timestamp_line=52.*Token mismatch at assistant turn 2"):
+        next(gen)
+
+
 @pytest.mark.parametrize("weights", [True, False])
 def test_only_selected_body_is_masked_and_identical_later_text_still_supervised(template, weights):
     template.weights = weights
@@ -153,9 +212,11 @@ def test_preflight_rejects_collator_losing_mask(template, monkeypatch, key):
         cache.check_history_packing(cache.LengthCounter(template, template.tokenizer), [row])
 
 
-def test_real_arrow_keeps_intervention_and_audits_sparse_row(tmp_path, template, monkeypatch, capsys):
+@pytest.mark.parametrize("aligned", [False, True])
+def test_real_arrow_keeps_intervention_and_audits_sparse_row(tmp_path, template, monkeypatch, capsys, aligned):
     datasets = pytest.importorskip("datasets")
-    changed = recording()
+    changed = aligned_recording() if aligned else recording()
+    masks = 1 if aligned else 2
     normal = deepcopy(changed)
     normal.pop("history_intervention")
     normal["messages"][4]["content"] = DIRECT + SPK_CHANGE + "내일입니다"
@@ -169,7 +230,7 @@ def test_real_arrow_keeps_intervention_and_audits_sparse_row(tmp_path, template,
         f.readline()
         offset = f.tell()
     report = dict(output_jsonl=str(source), first_intervention_offset=offset, first_plain_offset=0,
-                  train_rows=4, intervention_rows=1, masked_turns=2)
+                  train_rows=4, intervention_rows=1, masked_turns=masks, alignment_version=2 if aligned else 1)
     (tmp_path / "intervention_stats.json").write_text(json.dumps(report), encoding="utf-8")
     counter = cache.LengthCounter(template, template.tokenizer)
     counter.audio_token_count = lambda n, longest: 7
@@ -179,15 +240,27 @@ def test_real_arrow_keeps_intervention_and_audits_sparse_row(tmp_path, template,
         get_cached_dataset=lambda args: ([datasets.load_from_disk(args.cached_dataset[0])], [])))
     out = tmp_path / "cache"
     cache.run(SimpleNamespace(dataset=source, model=tmp_path, output=out, tokens_file=None, workers=1,
-                              verify_rows=1, shuffle_seed=None, max_length=4096))
+                              verify_rows=1, shuffle_seed=None, max_length=4096, verify_intervention_audio=aligned))
     assert "packing 后监督位置一致" in capsys.readouterr().out
     saved = datasets.load_from_disk(str(out))
     assert saved[0]["history_intervention"] is None
     assert saved[2]["history_intervention"] == changed["history_intervention"]
     assert saved[2]["length"] == len(template.encode(changed)["input_ids"]) != saved[0]["length"]
     summary = json.loads((out / "fourth_cache.json").read_text(encoding="utf-8"))
-    assert (summary["intervention_rows"], summary["masked_turns"], summary["over_limit"]) == (1, 2, 0)
+    assert (summary["intervention_rows"], summary["masked_turns"], summary["over_limit"]) == (1, masks, 0)
     assert json.loads((out / "check.jsonl").read_text(encoding="utf-8").splitlines()[0]) == changed
+    if aligned:
+        assert summary["verified_intervention_rows"] == 1 and summary["format"] == 3
+        assert summary["verify_intervention_audio"]
+        monkeypatch.setattr("importlib.metadata.version", lambda name: "3.14.2")
+        manifest = out / "fourth_cache.json"
+        check_cache_manifest(manifest, out / "tokens.txt")
+        for update, reason in [({"verified_intervention_rows": 0}, "预检行数"),
+                               ({"tokens": list(reversed(summary["tokens"]))}, "协议 token"),
+                               ({"tokenizers": "other"}, "tokenizers")]:
+            manifest.write_text(json.dumps(dict(summary, **update)), encoding="utf-8")
+            with pytest.raises(ValueError, match=reason):
+                check_cache_manifest(manifest, out / "tokens.txt")
 
 
 def test_cached_launch_requires_history_and_runs_one_epoch(tmp_path):

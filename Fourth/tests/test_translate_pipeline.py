@@ -55,6 +55,7 @@ def stats():
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, "ALIGNED_HISTORY", False)  # Legacy multi-fragment HTTP plans.
     class LocalServer(ThreadingHTTPServer):
         request_queue_size = 64
 

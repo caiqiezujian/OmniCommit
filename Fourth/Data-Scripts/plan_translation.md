@@ -1,4 +1,6 @@
-# 从上轮 SFT 数据规划翻译任务
+# 旧版多轮翻译规划
+
+当前单轮干预请直接看 [完整时间戳抽样、混元翻译和训练](../SFT-Scripts/history_intervention.md)。新流程使用 `translate_pipeline.py`，要求两轮相邻且各自完整对齐。下文只用于复现旧版 `plan_translation.py` 实验。
 
 在 OmniCommit 仓库根目录运行。下面前两个参数分别是最终训练 JSONL 和生成这些训练行的原始标注，第三个参数是新的输出目录。也可以修改脚本开头的路径后直接运行。
 

@@ -109,6 +109,10 @@ def test_offline_cpu_workers(monkeypatch, options, expected):
 @pytest.mark.parametrize("workers", [1, 8])
 def test_native_arrow_round_trip(tmp_path, monkeypatch, workers):
     datasets = pytest.importorskip("datasets")
+    # Spawn needs a worker importable by name. With pytest's importlib loader,
+    # dill can otherwise try to pickle the entire pytest session and its log files.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    from test_packing_cache import fake_generate_rows as worker
     source = tmp_path / "train.jsonl"
     records = [row(f"<|DIRECT|>English 您好 {i}。") for i in range(24)]
     source.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8")
@@ -117,7 +121,7 @@ def test_native_arrow_round_trip(tmp_path, monkeypatch, workers):
     out = tmp_path / "cache"
     monkeypatch.setattr(cache, "version", lambda _: "3.14.2")
     monkeypatch.setattr(cache, "load_counter", fake_counter)
-    monkeypatch.setattr(cache, "generate_rows", fake_generate_rows)
+    monkeypatch.setattr(cache, "generate_rows", worker)
     monkeypatch.setitem(sys.modules, "swift.llm.infer", SimpleNamespace(
         get_cached_dataset=lambda args: ([datasets.load_from_disk(args.cached_dataset[0])], [])))
     cache.run(SimpleNamespace(dataset=source, model=tmp_path, output=out, tokens_file=None,

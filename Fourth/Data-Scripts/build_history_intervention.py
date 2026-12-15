@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """将成功译文按原始训练行号写入等行数的新 SFT 数据，供 Fourth 训练模板屏蔽译文正文。
 
-在仓库根目录执行 python3 Fourth/Data-Scripts/build_history_intervention.py
-也可依次指定原始 train.jsonl、translated.jsonl 和新输出 JSONL，末尾可加 --workers 32。
+在仓库根目录执行 python3 Fourth/Data-Scripts/build_history_intervention.py TRAIN TRANSLATED OUTPUT --workers 32
+默认核对新版单轮对齐计划，自动查找 input.txt。仅复现旧多轮实验时传 --legacy-plan。
 输入必须是规划翻译时的完整训练集，不能用 sampled_train.jsonl 或重新洗牌后的文件。
 """
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+import hashlib
 import json
+import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -24,8 +26,8 @@ from fourth_asr.sft_checks import read_tokens, validate_row
 
 # 与 translate_pipeline.py 使用同一份训练集。原始 JSONL、音频、翻译结果都不会被覆盖。
 TRAIN_JSONL = Path("/data/yb/Code/OmniCommit/Fourth/datasets/1214/train.jsonl")
-TRANSLATED_JSONL = TRAIN_JSONL.parent / "translation_15pct_16x16/translated.jsonl"
-OUTPUT_JSONL = TRAIN_JSONL.parent / "train.intervention.jsonl"
+TRANSLATED_JSONL = TRAIN_JSONL.parent / "aligned_history_15pct/vllm_translations/translated.jsonl"
+OUTPUT_JSONL = TRAIN_JSONL.parent / "aligned_history_15pct/sft/train.intervention.jsonl"
 WORKERS = 32
 BATCH_BYTES = 2 * 1024 * 1024
 LANGUAGES = frozenset("zh en ko ja ru fr de it es pt ar th".split())
@@ -57,8 +59,58 @@ def translation_rows(stream):
         raise ValueError("译文文件中没有成功记录")
 
 
+def checked_translations(stream, plan, manifest):
+    """核对新计划的每一条成功记录。允许漏掉失败编号，禁止按旧行号拼接或篡改计划。"""
+    if manifest["inputs"]["version"] != 2:
+        raise ValueError("需要新版单轮对齐计划，请使用 translate_pipeline.py 重新筛选")
+    records = translation_rows(stream)
+    current = next(records)
+    checksum = hashlib.sha256()
+    count = 0
+    with plan.open("rb") as f:
+        for count, raw in enumerate(f, 1):
+            checksum.update(raw)
+            if not current:
+                continue
+            sample = current.get("sample_id")
+            if type(sample) is not int or sample < count:
+                raise ValueError("新版译文必须带按顺序排列的 sample_id")
+            if sample == count:
+                if not isinstance(current.get("alignment"), dict) or current["alignment"].get("version") != 2:
+                    raise ValueError(f"缺少单轮对齐信息，sample_id={sample}")
+                if {k: v for k, v in current.items() if k != "translations"} != json.loads(raw):
+                    raise ValueError(f"译文与新计划不符，sample_id={sample}，请核对翻译目录")
+                yield current
+                current = next(records, None)
+    if current or count != manifest["selected"] or checksum.hexdigest() != manifest["checksums"][0]:
+        raise ValueError("译文编号超出计划或 input.txt 不完整，请核对 manifest.json")
+
+
+def verify_alignment(row, item):
+    proof = item["alignment"]
+    turns = item["translation_turns"]
+    if (not isinstance(proof, dict) or proof.get("version") != 2 or len(turns) != 1
+            or item["recovery_turn"] != turns[0] + 1 or not proof.get("speaker")
+            or proof["recovery"]["index"] != proof["history"]["index"] + 1):
+        raise ValueError("新计划需要同一说话人的相邻两轮和两个完整时间戳")
+    if proof.get("used_previous_lang") and proof.get("previous_lang") != item["target_lang"]:
+        raise ValueError("前文语种与目标语种不一致")
+    if any(e["kind"] == "switch_deferred" for e in row.get("recast", {}).get("events", [])):
+        raise ValueError("检测到强制等待换人数据")
+    for turn, key in ((turns[0], "history"), (turns[0]+1, "recovery")):
+        ref = decode_chunk_ref(row["audios"][turn-1])
+        start, end = proof[key]["speech_ms"]
+        lo, hi = proof[key]["audio_ms"]
+        if (not all(type(v) in (float, int) and math.isfinite(v) for v in (lo, hi, start, end))
+                or [lo, hi] != [ref["start"]*1000, ref["end"]*1000]
+                or not lo-1e-6 <= start < end <= hi+1e-6):
+            raise ValueError(f"第 {turn} 轮真实音频区间与计划不符")
+    if SPK_CHANGE in row["messages"][2 * item["recovery_turn"]]["content"]:
+        raise ValueError("恢复轮发生换人")
+
+
 def apply_translation(row, item, tokens):
-    """只接受连续的 1～3 个 DIRECT，可跨 WAIT，后接一轮未修改的原语 DIRECT。"""
+    """新计划仅改一轮，下一轮保留原文。旧版多轮计划需在入口显式开启。"""
     if not isinstance(row, dict) or "history_intervention" in row:
         raise ValueError("请使用未干预过的原始训练行")
     src, dst = item["source_lang"], item["target_lang"]
@@ -72,6 +124,9 @@ def apply_translation(row, item, tokens):
                                        masked_turns=turns, recovery_turn=recovery)
     # 与训练模板共用轮次校验，先验证原有 DIRECT、WAIT、换人标签和音频引用。
     validate_row(row, tokens, allow_header_lookup=True)
+    if "alignment" in item:
+        verify_alignment(row, item)
+        row["history_intervention"].update(train_line=item["train_line"], timestamp_line=item["timestamp_line"])
     if decode_chunk_ref(row["audios"][0])["path"] != item.get("source_audio"):
         raise ValueError("source_audio 与音频引用不符")
     messages = row["messages"]
@@ -92,7 +147,7 @@ def apply_translation(row, item, tokens):
                 or reply(t) != prefix + text):
             raise ValueError(f"第 {t} 轮原文或 recovery_text 不匹配")
     for t, value in zip(turns, values):
-        if not isinstance(value, str) or not value.strip() or "<" in value or ">" in value:
+        if not isinstance(value, str) or not value.strip() or any(c in value for c in "<>\n\r\x00"):
             raise ValueError(f"第 {t} 轮译文为空或含有保留标记")
         messages[2 * t]["content"] = DIRECT + (SPK_CHANGE if t in changes else "") + value
 
@@ -101,6 +156,10 @@ def rewrite_batch(edits, tokens):
     result = []
     for index, raw, item in edits:
         try:
+            if "alignment" in item:
+                actual = hashlib.sha256(raw.removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n")).hexdigest()
+                if actual != item["train_sha256"]:
+                    raise ValueError("与抽样时的原始训练行不一致，请检查是否换了文件或轮次")
             row = json.loads(raw)
             apply_translation(row, item, tokens)
             updated = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
@@ -151,11 +210,20 @@ def ordered_batches(source, workers, tokens):
             yield rows, task.result() if task else []
 
 
-def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKERS, tokens_file=None):
+def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKERS, tokens_file=None,
+                  plan=None, legacy_plan=False):
     if type(workers) is not int or workers < 1:
         raise ValueError("workers 必须是正整数")
     train, translated, output = (Path(p).expanduser().absolute() for p in
                                  (train_jsonl, translated_jsonl, output_jsonl))
+    if not legacy_plan:
+        if plan is None:
+            plan = next((p / "input.txt" for p in (translated.parent, translated.parent.parent)
+                         if (p / "input.txt").is_file() and (p / "manifest.json").is_file()), None)
+        if plan is None:
+            raise ValueError("缺少新版对齐计划，请用 --plan 指定含 manifest.json 的目录下的 input.txt")
+        plan = Path(plan)
+        manifest = json.loads((plan.parent / "manifest.json").read_text(encoding="utf-8"))
     token_path = Path(tokens_file).expanduser() if tokens_file else Path(str(train) + ".tokens.txt")
     tokens = read_tokens(token_path)
     token_data = token_path.read_bytes()
@@ -174,7 +242,9 @@ def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKER
     with TemporaryDirectory(prefix=".history-", dir=output.parent) as temp:
         stage = Path(temp)
         with train.open("rb") as src, translated.open("rb") as data, (stage / output.name).open("wb") as writer:
-            blocks = batches(src, translation_rows(data))
+            records = translation_rows(data) if legacy_plan else checked_translations(data, plan, manifest)
+            source_stat = os.fstat(src.fileno())
+            blocks = batches(src, records)
             for lines, updates in ordered_batches(blocks, workers, tokens):
                 indices = set()
                 for index, raw, width, direction in updates:
@@ -192,7 +262,15 @@ def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKER
                         if count % 50000 == 0:
                             print(f"[进度] {count:,} 行，干预 {changed:,} 行，屏蔽 {masked:,} 轮正文", flush=True)
                     writer.write(raw)
+            current_stat = train.stat()
+            if not os.path.samestat(source_stat, current_stat) or (
+                    source_stat.st_size, source_stat.st_mtime_ns) != (current_stat.st_size, current_stat.st_mtime_ns):
+                raise ValueError("构建期间训练集发生变化，未发布结果")
+            if not legacy_plan and (count != manifest["train_rows"] or
+                                    current_stat.st_size != manifest["inputs"]["fingerprints"][0][2]):
+                raise ValueError("训练集行数或大小与抽样时不一致，请传入原始完整训练集")
         stats = dict(output_jsonl=str(output), train_rows=count, intervention_rows=changed,
+                     alignment_version=1 if legacy_plan else 2, plan=None if legacy_plan else str(plan),
                      unchanged_rows=count - changed, masked_turns=masked, directions=dict(directions), **first)
         (stage / report.name).write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (stage / token_out.name).write_bytes(token_data)
@@ -218,10 +296,14 @@ def main(argv=None):
     parser.add_argument("output", type=Path, nargs="?", default=OUTPUT_JSONL)
     parser.add_argument("--workers", type=int, default=WORKERS, help="校验并替换历史正文的 CPU 进程数，默认 %(default)s")
     parser.add_argument("--tokens-file", type=Path, help="默认读取 TRAIN_JSONL.tokens.txt")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", type=Path, help="新版抽样目录中的 input.txt，默认从译文上级目录查找")
+    mode.add_argument("--legacy-plan", action="store_true", help="仅用于复现早期未对齐、多轮替换的旧计划")
     args = parser.parse_args(argv)
     try:
-        build_dataset(args.train, args.translated, args.output, workers=args.workers, tokens_file=args.tokens_file)
-    except (ValueError, OSError) as exc:
+        build_dataset(args.train, args.translated, args.output, workers=args.workers, tokens_file=args.tokens_file,
+                      plan=args.plan, legacy_plan=args.legacy_plan)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 
 
