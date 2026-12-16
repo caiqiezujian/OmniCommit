@@ -532,7 +532,9 @@ def test_live_packet_journal_tracks_turns_conflict_and_exact_returned_src(tmp_pa
         assert packet["silence_ms"] == 30 and packet["upload_ms"] >= 0 and packet["decode_ms"] >= 0
         finished, = [r for r in detailed_rows if r["event"] == "request_finished" and r["operation"] == "chunks"]
         assert 0 <= finished["worker_wait_ms"] <= finished["duration_ms"]
-    assert [r["事件"] for r in rows[-3:]] == ["收尾请求", "返回", "返回"]
+    assert [r["事件"] for r in rows[-4:]] == ["收尾请求", "返回", "收尾请求", "返回"]
+    assert rows[-2]["原始类型"] == "未传" and rows[-2]["判定"] == "暂停"
+    assert rows[-1]["说明"] == "已暂停，无待发正文"
     assert rows[-1]["HTTP"] == 200 and rows[-1]["src"] == ""
 
 

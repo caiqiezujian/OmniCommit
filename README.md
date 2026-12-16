@@ -132,6 +132,16 @@ python tools/compare_web_runs.py "$A" "$B" --at 67.5 --context 3
 
 ### 暂停、结束与日志
 
-调用 `POST /v1/meetings/{meeting_id}/end`，传 `{"post_msg_end_msg":false}` 表示暂停，释放待发正文，会议号可以继续使用。传 `{"post_msg_end_msg":true}` 表示真正结束。有暂存的说话人末段时，读取这次响应的 `src`。
+调用 `POST /v1/meetings/{meeting_id}/end` 时，建议使用 JSON 布尔值。每次都要读取响应的 `src`，其中可能含有暂存的最后一句。
+
+| `post_msg_end_msg` 的值 | 服务行为 |
+| --- | --- |
+| `true`、`"True"`、`"true"` | 正式结束，成功后释放会议名额 |
+| `false`、`"False"`、`"false"`、省略字段或不发请求体 | 暂停并发出待发正文，同一会议可继续 |
+| 其他字段值，如 `1`、`"yes"`、`null` | HTTP 422，会议状态不变 |
+
+同一会议先发 `false` 再发 `"True"` 时，`events.jsonl` 依次记录「收尾请求」和「会议结束请求」。每次都能看到原始字段值、原始类型、判定和请求号。两次请求重叠时，第二条还会标出在途请求号，待发正文只返回一次。核对「会议已结束」里的终止请求号和「已释放会议名额」即可确认实际释放。重复结束同一场会议也可能收到 200，只会释放一次。
+
+全局 `logs/http-requests.jsonl` 中按会议号和 `"operation":"end"` 筛选。`request_finished` 的 `status` 表示最终状态，`meeting_released` 表示这次处理是否实际释放了名额。若收到 409 或 429，请等在途请求完成或稍后重试正式结束。
 
 按 `http_config.sh` 中的 `--debug-dir` 查找会议号对应的目录。`events.jsonl` 的「收包」记录音频区间，「逐轮」记录实际模型调用和本步写入模型历史的回复，「换人回包」记录本次暂存和上次暂存的去向，「返回」中的 `src` 是客户端实际收到的正文。使用 `HTTP_EVENT_LOG_MODE=detailed` 时，还会生成 `trace.jsonl`，可核对模型每次收到的音频长度及上下文。

@@ -13,7 +13,7 @@ import math
 import sys
 import time
 import traceback
-from typing import Optional
+from typing import Literal, Optional, Union
 from urllib.parse import quote
 from uuid import uuid4
 import wave
@@ -51,7 +51,23 @@ class Transcript(BaseModel):
 
 
 class EndSignal(BaseModel):
-    post_msg_end_msg: StrictBool = False
+    # Only these gateway spellings are valid. In particular, bool("false") is True.
+    post_msg_end_msg: Union[StrictBool, Literal["True", "true", "False", "false"]] = False
+
+    @property
+    def final(self):
+        return self.post_msg_end_msg is True or self.post_msg_end_msg in ("True", "true")
+
+    @property
+    def raw(self):
+        fields = self.model_fields_set if hasattr(self, "model_fields_set") else self.__fields_set__
+        return self.post_msg_end_msg if "post_msg_end_msg" in fields else None
+
+    @property
+    def raw_type(self):
+        if self.raw is None:
+            return "missing"
+        return "boolean" if isinstance(self.raw, bool) else "string"
 
 
 class PacketRejected(HTTPException):
@@ -728,6 +744,7 @@ class PacketRequest:
     active_turn: Optional[tuple[int, float]] = None
     error_type: Optional[str] = None
     error_message: Optional[str] = None
+    end_signal: Optional[EndSignal] = None
 
     def elapsed_ms(self):
         return round((time.perf_counter() - self.started) * 1000, 1)
@@ -738,7 +755,8 @@ class PacketRequest:
 
     def note(self, event, *, include_id=True, **fields):
         if self.archive is not None:
-            packet = {"包": self.packet_number} if self.operation == "chunks" else {"操作": "收尾"}
+            operation = "结束" if self.end_signal is not None and self.end_signal.final else "收尾"
+            packet = {"包": self.packet_number} if self.operation == "chunks" else {"操作": operation}
             self.archive.note(event, self.request_id if include_id else None, **packet, **fields)
 
     def debug(self, event, **fields):
@@ -746,6 +764,9 @@ class PacketRequest:
             self.archive.event(self.request_id, event, operation=self.operation, **fields)
 
     def log(self, event, *, level=logging.INFO, **fields):
+        if self.end_signal is not None:
+            fields.update(post_msg_end_msg=self.end_signal.raw, end_signal_type=self.end_signal.raw_type,
+                          end_requested=self.end_signal.final)
         try:
             request_event(event, level=level, meeting_id=self.meeting_id[:256], request_id=self.request_id,
                           operation=self.operation, peer=self.peer, **fields)
@@ -1172,11 +1193,13 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             headers["X-Request-ID"] = request_id
         return JSONResponse(body, status_code=code, headers=headers)
 
-    def empty_end(trace, *, ended=False):
+    def empty_end(trace, *, ended=False, reason):
         trace.log("request_finished", status_code=200, status="ended" if ended else "flushed", action=None,
-                  audio_seconds=0., turns=0, src_chars=0, duration_ms=trace.elapsed_ms())
-        trace.note("返回", HTTP=200, src="", post_msg_end_msg=bool(trace.final_request_id),
-                   说明="会议已结束" if ended else "无待处理尾音，会议可继续",
+                  audio_seconds=0., turns=0, src_chars=0, duration_ms=trace.elapsed_ms(), end_reason=reason,
+                  meeting_released=False)
+        trace.note("返回", HTTP=200, src="", 会议状态="已结束" if ended else "可继续",
+                   说明={"joined": "上一条收尾请求已一并处理", "already_ended": "会议此前已结束",
+                       "no_session": "没有活跃会议", "already_flushed": "已暂停，无待发正文"}[reason],
                    整包耗时_ms=trace.elapsed_ms())
         trace.debug("response", status_code=200, body={"src": ""})
         return respond((200, {"src": ""}), trace.request_id)
@@ -1253,18 +1276,27 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             meeting.last_request_id = trace.request_id
             meeting.touched = time.monotonic()
             meeting.flushed = ending and code == 200
+            end_fields = {"meeting_released": False} if ending else {}
             if meeting.flushed and trace.final_request_id:
                 body["status"] = "ended"
                 meeting.last_request_id = trace.final_request_id
                 retire(meeting, outcome)
-                trace.note("会议已结束", 终止请求号=trace.final_request_id)
+                end_fields.update(meeting_released=True, final_request_id=trace.final_request_id)
+                if trace.archive is not None:
+                    # A later final signal can upgrade a still-running soft flush.
+                    trace.archive.note("会议已结束", trace.final_request_id, 操作="结束",
+                                       终止请求号=trace.final_request_id, 已释放会议名额=True)
             trace.log("request_finished", level=logging.ERROR if code >= 500 else logging.INFO,
                       status_code=code, status=body["status"], action=body["action"],
                       audio_seconds=round(len(pcm) / SAMPLE_RATE, 6), turns=len(body["turns"]),
                       src_chars=len(body["text"]), upload_ms=upload_ms, worker_wait_ms=worker_wait_ms,
-                      duration_ms=trace.elapsed_ms())
+                      duration_ms=trace.elapsed_ms(), **end_fields)
             if trace.archive is not None:
-                trace.note("返回", **response_fields(code, body), 整包耗时_ms=trace.elapsed_ms())
+                fields = response_fields(code, body)
+                if ending:
+                    fields["会议状态"] = {"ended": "已结束", "flushed": "已暂停，可继续"}.get(
+                        body["status"], "收尾失败，会议保留")
+                trace.note("返回", **fields, 整包耗时_ms=trace.elapsed_ms())
             if trace.detailed:
                 trace.debug("response", status_code=code, body={"src": body["text"]} if code == 200 else body,
                             heard_seconds=body.get("heard_seconds"), buffered_seconds=body.get("buffered_seconds"))
@@ -1273,8 +1305,11 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             meeting.job = None
             reserved.pop(meeting.meeting_id, None)
 
-    async def post(key, request, ending, *, final=False):
-        trace = PacketRequest(key, "end" if ending else "chunks", request.client.host if request.client else None)
+    async def post(key, request, *, end_signal=None):
+        ending = end_signal is not None
+        final = ending and end_signal.final
+        trace = PacketRequest(key, "end" if ending else "chunks", request.client.host if request.client else None,
+                              end_signal=end_signal)
         if final:
             trace.final_request_id = trace.request_id
         if not key.strip() or len(key) > 256 or key in {".", ".."}:
@@ -1285,6 +1320,16 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
             owner = reserved.get(key) or active.get(key) or terminal.get(key)
             if owner is not None and owner.archive is not None:
                 attach_archive(trace, owner.archive, request)
+        if ending:
+            # Log each /end before it can join an in-flight flush or return early.
+            blocker = reserved.get(key)
+            trace.log("request_started", blocking_request_id=blocker.request_id if blocker else None)
+            fields = {"post_msg_end_msg": end_signal.raw,
+                      "原始类型": {"missing": "未传", "boolean": "布尔值", "string": "字符串"}[end_signal.raw_type],
+                      "判定": "正式结束" if final else "暂停"}
+            if blocker:
+                fields["在途请求号"] = blocker.request_id
+            trace.note("会议结束请求" if final else "收尾请求", **fields)
         # A flush has no new audio. Wait until its tail commits before admitting
         # the next packet so a late model reply cannot overwrite newer history.
         while (blocker := reserved.get(key)) is not None and blocker.operation == "end":
@@ -1292,18 +1337,18 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 blocker.final_request_id = trace.request_id
             code, _ = await asyncio.shield(active[key].job)
             if ending and code == 200:
-                return empty_end(trace, ended=bool(blocker.final_request_id))
+                return empty_end(trace, ended=bool(blocker.final_request_id), reason="joined")
         if ending and key not in reserved:
             if key in terminal and terminal[key].outcome[1]["status"] == "ended":
-                return empty_end(trace, ended=True)
+                return empty_end(trace, ended=True, reason="already_ended")
             if key not in active and key not in terminal:
                 if final:
                     remember_closed(key, (200, {"meeting_id": key, "status": "ended", "text": "", "turns": [],
                                                "action": None, "gaps": [], "heard_seconds": 0., "buffered_seconds": 0.}),
                                     trace.request_id, trace.archive)
-                return empty_end(trace, ended=final)
+                return empty_end(trace, ended=final, reason="no_session")
             if key in active and active[key].flushed and not final:
-                return empty_end(trace)
+                return empty_end(trace, reason="already_flushed")
         reserve(trace)
         job = None
         try:
@@ -1311,13 +1356,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 # Publish the first admitted packet's archive before awaiting any upload bytes.
                 archive = DebugArchive(debug_dir, key, trace.request_id, detailed=event_log_mode == "detailed")
                 attach_archive(trace, archive, request)
-            trace.log("request_started")
             if ending:
-                trace.note("会议结束请求" if final else "收尾请求", post_msg_end_msg=final)
                 pcm = np.empty(0, dtype=np.float32)
                 silence_ms = None
                 upload_ms = 0.0
             else:
+                trace.log("request_started")
                 try:
                     read_start = time.perf_counter()
                     media, body = await asyncio.wait_for(read_packet_body(request, sample_limit), upload_timeout_seconds)
@@ -1408,12 +1452,12 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                          409: {"description": "Outstanding audio request or explicitly ended meeting"},
                          429: {"description": "Capacity reached; packet was not accepted"}})
     async def chunk(meeting_id: str, request: Request):
-        return await post(meeting_id, request, False)
+        return await post(meeting_id, request)
 
     @app.post("/v1/meetings/{meeting_id}/end", response_model=Transcript,
-              summary="Deliver pending text; post_msg_end_msg=true also closes the meeting")
+              summary='Deliver pending text. Boolean true or strings "True" and "true" close the meeting.')
     async def end(meeting_id: str, request: Request, signal: Optional[EndSignal] = None):
-        return await post(meeting_id, request, True, final=signal is not None and signal.post_msg_end_msg)
+        return await post(meeting_id, request, end_signal=signal if signal is not None else EndSignal())
 
     @app.get("/v1/meetings/{meeting_id}/result", include_in_schema=False)
     async def result(meeting_id: str):

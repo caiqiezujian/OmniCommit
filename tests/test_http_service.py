@@ -458,7 +458,7 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
                                                    headers={"Content-Type": "application/json"}))
             try:
                 await asyncio.wait_for(waiting.wait(), timeout=2)
-                busy = await client.post(path + "/end")
+                busy = await client.post(path + "/end", json={"post_msg_end_msg": "True"})
                 assert busy.status_code == 409
             finally:
                 release.set()
@@ -468,6 +468,7 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
             assert (busy_log["reason"], busy_log["operation"], busy_log["blocking_operation"],
                     busy_log["blocking_phase"]) == ("in_flight", "end", "chunks", "upload")
             assert busy_log["blocking_request_id"] == accepted.headers["X-Request-ID"]
+            assert busy_log["post_msg_end_msg"] == "True" and busy_log["end_requested"] is True
             assert busy_log["blocking_elapsed_ms"] >= 0
             finished, = request_records("request_finished", response=accepted)
             assert finished["meeting_id"] == "upload" and finished["status_code"] == 200
@@ -481,7 +482,9 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
             assert len({r.headers["X-Request-ID"] for r in (accepted, busy, end, second_flush)}) == 4
             timeline, = (tmp_path / "upload").glob("*/events.jsonl")
             rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
-            rejected, = [r for r in rows if r.get("请求号") == busy.headers["X-Request-ID"]]
+            signal, rejected = [r for r in rows if r.get("请求号") == busy.headers["X-Request-ID"]]
+            assert signal["判定"] == "正式结束" and rejected["HTTP"] == 409
+            assert not any(r["事件"] == "会议已结束" for r in rows)
             assert (rejected["占用阶段"], rejected["占用包"]) == ("接收上传", 1)
         for record in caplog.records:
             if record.name == "omnicommit_asr.http_requests":
