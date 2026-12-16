@@ -52,16 +52,16 @@ class Transcript(BaseModel):
 
 class EndSignal(BaseModel):
     # Only these gateway spellings are valid. In particular, bool("false") is True.
-    post_msg_end_msg: Union[StrictBool, Literal["True", "true", "False", "false"]] = False
+    post_end_msg: Union[StrictBool, Literal["True", "true", "False", "false"]] = False
 
     @property
     def final(self):
-        return self.post_msg_end_msg is True or self.post_msg_end_msg in ("True", "true")
+        return self.post_end_msg is True or self.post_end_msg in ("True", "true")
 
     @property
     def raw(self):
         fields = self.model_fields_set if hasattr(self, "model_fields_set") else self.__fields_set__
-        return self.post_msg_end_msg if "post_msg_end_msg" in fields else None
+        return self.post_end_msg if "post_end_msg" in fields else None
 
     @property
     def raw_type(self):
@@ -767,7 +767,7 @@ class PacketRequest:
         if self.end_signal is not None:
             fields.update(end_signal_type=self.end_signal.raw_type, end_requested=self.end_signal.final)
             if self.end_signal.raw is not None:
-                fields["post_msg_end_msg"] = self.end_signal.raw
+                fields["post_end_msg"] = self.end_signal.raw
         try:
             request_event(event, level=level, meeting_id=self.meeting_id[:256], request_id=self.request_id,
                           operation=self.operation, peer=self.peer, **fields)
@@ -1335,9 +1335,9 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                       "原始类型": {"missing": "未传", "boolean": "布尔值", "string": "字符串"}[end_signal.raw_type],
                       "判定": "正式结束" if final else "暂停"}
             if end_signal.raw is not None:
-                fields["post_msg_end_msg"] = end_signal.raw
+                fields["post_end_msg"] = end_signal.raw
             else:
-                missing = "请求体为空" if received.get("请求体格式") == "空" else "JSON 顶层没有 post_msg_end_msg"
+                missing = "请求体为空" if received.get("请求体格式") == "空" else "JSON 顶层没有 post_end_msg"
                 fields["判定原因"] = f"{missing}，默认暂停"
                 if received["URL参数"] or "结束相关请求头" in received:
                     fields["判定原因"] += "。只读取 JSON 中的结束标志"
@@ -1469,7 +1469,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         return await post(meeting_id, request)
 
     @app.post("/v1/meetings/{meeting_id}/end", response_model=Transcript,
-              summary='Deliver pending text. Boolean true or strings "True" and "true" close the meeting.')
+              summary='Flush pending text or close the meeting with post_end_msg=true.')
     async def end(meeting_id: str, request: Request, signal: Optional[EndSignal] = None):
         return await post(meeting_id, request, end_signal=signal if signal is not None else EndSignal())
 

@@ -369,7 +369,7 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
                 result = await asyncio.shield(task)
                 task = None
                 if flush_only:
-                    # Like POST /end with post_msg_end_msg=false: no new turn or EOS.
+                    # Like POST /end with post_end_msg=false: no new turn or EOS.
                     result.update(event="flush", turn=session.turn_count)
                 if cursor is not None:
                     source_heard = attempted_source_end

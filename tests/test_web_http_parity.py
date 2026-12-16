@@ -107,7 +107,7 @@ def test_packet_parity(durations, replies, expected, tail):
             assert web_model.calls == http_model.calls
             assert len(row["model_calls"]) == len(web_model.calls) - before
             assert all(call["方式"] for call in row["model_calls"])
-        assert client.post(MEETING + "/end", json={"post_msg_end_msg": True}).json()["src"] == tail
+        assert client.post(MEETING + "/end", json={"post_end_msg": True}).json()["src"] == tail
         ws.send_json({"type": "end"})
         end = ws.receive_json()
         assert end["event"] == "end_of_audio"
@@ -154,7 +154,7 @@ def test_manual_flush_matches_nonfinal_http_end_and_preserves_the_replied_histor
             check_delivery(row, expected)
             assert row["turn"] == index + 1
             if index == 0:
-                response = http.post(MEETING + "/end", json={"post_msg_end_msg": False})
+                response = http.post(MEETING + "/end", json={"post_end_msg": False})
                 ws.send_json({"type": "flush"})
                 flushed = ws.receive_json()
                 assert response.json()["src"] == SPK_CHANGE + "明天"

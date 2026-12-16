@@ -361,7 +361,7 @@ def test_repeated_capacity_rejections_do_not_create_meeting_archives(request_rec
             entry, = request_records("request_rejected", response=rejected)
             assert entry["reason"] == "meeting_capacity"
         assert not (tmp_path / "waiting").exists()
-        assert_src(client.post(BASE + "live/end", json={"post_msg_end_msg": True}), "")
+        assert_src(client.post(BASE + "live/end", json={"post_end_msg": True}), "")
         accepted = audio(client, "waiting")
         assert_src(accepted, "")
     events, = (tmp_path / "waiting").glob("*/events.jsonl")
@@ -391,7 +391,7 @@ def test_meeting_continues_after_hours_without_audio(meeting_clock, pause, setti
         assert client.get("/health").json()["idle_timeout_seconds"] is None
         assert_src(audio(client, "break"), "first")
         if pause:
-            assert_src(client.post(path + "/end", json={"post_msg_end_msg": False}), "")
+            assert_src(client.post(path + "/end", json={"post_end_msg": False}), "")
         meeting_clock.return_value += 4 * 3600
         assert_src(audio(client, "break"), "again")
         result = client.get(path + "/result").json()
@@ -404,7 +404,7 @@ def test_closed_results_have_bounded_size_and_retention(meeting_clock):
     with TestClient(app(ReplayBackend(), max_meetings=1)) as client:
         for key in ("oldest", "middle", "latest"):
             assert audio(client, key).status_code == 200
-            assert client.post(BASE + key + "/end", json={"post_msg_end_msg": True}).status_code == 200
+            assert client.post(BASE + key + "/end", json={"post_end_msg": True}).status_code == 200
         assert client.get(BASE + "oldest/result").status_code == 404
         assert client.get(BASE + "middle/result").status_code == 200
         ended = audio(client, "latest")
@@ -458,7 +458,7 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
                                                    headers={"Content-Type": "application/json"}))
             try:
                 await asyncio.wait_for(waiting.wait(), timeout=2)
-                busy = await client.post(path + "/end", json={"post_msg_end_msg": "True"})
+                busy = await client.post(path + "/end", json={"post_end_msg": "True"})
                 assert busy.status_code == 409
             finally:
                 release.set()
@@ -468,7 +468,7 @@ def test_conflict_during_upload_links_both_requests_and_allows_later_flushes(req
             assert (busy_log["reason"], busy_log["operation"], busy_log["blocking_operation"],
                     busy_log["blocking_phase"]) == ("in_flight", "end", "chunks", "upload")
             assert busy_log["blocking_request_id"] == accepted.headers["X-Request-ID"]
-            assert busy_log["post_msg_end_msg"] == "True" and busy_log["end_requested"] is True
+            assert busy_log["post_end_msg"] == "True" and busy_log["end_requested"] is True
             assert busy_log["blocking_elapsed_ms"] >= 0
             finished, = request_records("request_finished", response=accepted)
             assert finished["meeting_id"] == "upload" and finished["status_code"] == 200

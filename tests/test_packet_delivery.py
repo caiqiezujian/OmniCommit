@@ -169,7 +169,7 @@ def test_probe_with_another_change_releases_previous_draft_without_redecode(open
         assert receive(client, 2) == opening
         assert receive(client, 3) == speakers[0]
         assert receive(client, 1) == speakers[1]
-        assert client.post(BASE + "/end", json={"post_msg_end_msg": False}).json()["src"] == speakers[2]
+        assert client.post(BASE + "/end", json={"post_end_msg": False}).json()["src"] == speakers[2]
     assert [history for _, history in model.calls] == [[], [first], [first, second]]
 
 
@@ -461,7 +461,7 @@ def test_pending_only_delivered_once_on_end(real_end, opening, wait):
         if wait:
             assert receive(client, 2) == ""
         for expected in (SPK_CHANGE + "再见。", ""):
-            response = client.post(BASE + "/end", json={"post_msg_end_msg": real_end})
+            response = client.post(BASE + "/end", json={"post_end_msg": real_end})
             assert response.status_code == 200
             assert response.json()["src"] == expected
         if real_end:

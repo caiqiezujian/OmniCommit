@@ -61,7 +61,7 @@ def end_request_fields(request, body, *, malformed_json=False):
     media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     fields = {"内容类型": media[:96] or "未指定", "URL参数": _end_params(request.scope.get("query_string", b""))}
     flags = {k: v for k, v in request.headers.items()
-             if k.lower().replace("-", "_").removeprefix("x_") in ("post_msg_end_msg", "post_end_msg")}
+             if k.lower().replace("-", "_").removeprefix("x_") == "post_end_msg"}
     if flags:
         fields["结束相关请求头"] = _end_value(flags)
     if isinstance(body, bytes):
@@ -83,7 +83,7 @@ def end_request_fields(request, body, *, malformed_json=False):
     if malformed_json:
         # Never echo arbitrary unparseable text, which may contain secrets.
         if isinstance(body, str) and re.fullmatch(
-                r"""[\s{"']*(?:post_(?:msg_)?end_msg["']?\s*[:=]\s*["']?)?(?:true|false|null|0|1)[\s}"']*""",
+                r"""[\s{"']*(?:post_end_msg["']?\s*[:=]\s*["']?)?(?:true|false|null|0|1)[\s}"']*""",
                 body, re.IGNORECASE):
             return dict(fields, 请求体格式="非标准 JSON", 请求体=body)
         return dict(fields, 请求体格式="无法解析", 请求体="（未记录原文）")

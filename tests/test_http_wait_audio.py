@@ -232,7 +232,7 @@ def test_healthy_session_never_creates_audio_on_disk(tmp_path, termination):
         folder = session_folder(tmp_path, "healthy")
         assert {p.name for p in folder.iterdir()} == {"events.jsonl"}
         if termination == "end":
-            response = client.post(BASE + "healthy/end", json={"post_msg_end_msg": True})
+            response = client.post(BASE + "healthy/end", json={"post_end_msg": True})
             assert response.status_code == 200
         elif termination == "pause_resume":
             end(client, "healthy")
