@@ -142,6 +142,8 @@ python tools/compare_web_runs.py "$A" "$B" --at 67.5 --context 3
 
 同一会议先发 `false` 再发 `"True"` 时，`events.jsonl` 依次记录「收尾请求」和「会议结束请求」。每次都能看到原始字段值、原始类型、判定和请求号。两次请求重叠时，第二条还会标出在途请求号，待发正文只返回一次。核对「会议已结束」里的终止请求号和「已释放会议名额」即可确认实际释放。重复结束同一场会议也可能收到 200，只会释放一次。
 
-全局 `logs/http-requests.jsonl` 中按会议号和 `"operation":"end"` 筛选。`request_finished` 的 `status` 表示最终状态，`meeting_released` 表示这次处理是否实际释放了名额。若收到 409 或 429，请等在途请求完成或稍后重试正式结束。
+排查对方实际发来的内容时，在 `events.jsonl` 搜索「实际请求」。它会显示内容类型、URL 参数、请求体和结束相关请求头（如有）。可以区分无请求体、空对象 `{}`、字段名不同、传入 JSON 空值和把参数放进 URL 等情况。只有 JSON 顶层的 `post_msg_end_msg` 参与判定。收到 `{"post_end_msg":"True"}` 时会照样记下这个字段，并注明为什么按暂停处理。HTTP 422 时查看「拒绝」事件。日志会隐藏常见凭据、音频等敏感字段，限制字段长度和层级，省略超过 4096 字节的请求体或查询串。
+
+全局 `logs/http-requests.jsonl` 中按会议号和 `"operation":"end"` 筛选。查看 `request_started` 或校验失败时 `request_rejected` 的 `end_request` 字段。`request_finished` 的 `status` 表示最终状态，`meeting_released` 表示这次处理是否实际释放了名额。若收到 409 或 429，请等在途请求完成或稍后重试正式结束。
 
 按 `http_config.sh` 中的 `--debug-dir` 查找会议号对应的目录。`events.jsonl` 的「收包」记录音频区间，「逐轮」记录实际模型调用和本步写入模型历史的回复，「换人回包」记录本次暂存和上次暂存的去向，「返回」中的 `src` 是客户端实际收到的正文。使用 `HTTP_EVENT_LOG_MODE=detailed` 时，还会生成 `trace.jsonl`，可核对模型每次收到的音频长度及上下文。

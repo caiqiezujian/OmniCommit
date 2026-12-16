@@ -87,6 +87,68 @@ def read_log(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def test_end_reports_actual_inputs_before_unknown_fields_are_dropped(tmp_path):
+    app = create_app(ReplayBackend, ASRStreamOptions(chunk_seconds=1), debug_dir=tmp_path)
+    log = tmp_path / "requests.jsonl"
+    with open_request_log(log), TestClient(app) as client:
+        assert_src(client.post(MEETING + "/chunks", headers=PCM, content=FULL), "")
+        empty = client.post(MEETING + "/end")
+        obj = client.post(MEETING + "/end", json={})
+        wrong = client.post(MEETING + "/end", json={"post_end_msg": "True", "nested": FINAL})
+        query = client.post(MEETING + "/end?post_msg_end_msg=True&flag=1&flag=2",
+                            headers={"post-msg-end-msg": "true"})
+        literal_null = client.post(MEETING + "/end", content=b"null", headers={"Content-Type": "application/json"})
+        for response in (empty, obj, wrong, query, literal_null):
+            assert_src(response, "")
+        assert client.get("/health").json()["active_meetings"] == 1
+        assert_src(client.post(MEETING + "/end", json=FINAL), "")
+        assert client.get("/health").json()["active_meetings"] == 0
+
+    rows = read_log(next(tmp_path.rglob("events.jsonl")))
+    signals = [r for r in rows if "实际请求" in r]
+    assert len(signals) == 6
+    assert all("post_msg_end_msg" not in r and r["判定原因"] for r in signals[:-1])
+    inputs = [r["实际请求"] for r in signals]
+    assert inputs[0]["请求体格式"] == "空" and inputs[0]["请求体字节数"] == 0
+    assert inputs[1]["请求体"] == {}
+    assert inputs[2]["请求体"] == {"post_end_msg": "True", "nested": FINAL}
+    assert inputs[3]["URL参数"] == {"post_msg_end_msg": "True", "flag": ["1", "2"]}
+    assert inputs[3]["结束相关请求头"] == {"post-msg-end-msg": "true"}
+    assert inputs[4]["请求体"] is None and inputs[4]["请求体格式"] == "JSON"
+    assert inputs[5]["请求体"] == FINAL
+    global_rows = [r for r in read_log(log) if "end_request" in r]
+    assert [r["end_request"] for r in global_rows] == inputs
+    assert [r["request_id"] for r in global_rows] == [r["请求号"] for r in signals]
+    assert all("post_msg_end_msg" not in r for r in global_rows[:-1])
+
+
+def test_end_validation_errors_and_redaction_in_both_logs(tmp_path):
+    app = create_app(ReplayBackend, ASRStreamOptions(chunk_seconds=1), debug_dir=tmp_path)
+    log = tmp_path / "requests.jsonl"
+    with open_request_log(log), TestClient(app) as client:
+        assert_src(client.post(MEETING + "/chunks", headers=PCM, content=FULL), "")
+        path = MEETING + "/end?api_key=private-query"
+        assert client.post(path, data={"post_msg_end_msg": "True", "password": "private-value"}).status_code == 422
+        assert client.post(path, json={"post_msg_end_msg": None}).status_code == 422
+        bad = '{"post_msg_end_msg":True}'
+        assert client.post(path, content=bad, headers={"Content-Type": "application/json"}).status_code == 422
+        assert_src(client.post(path, headers={"Authorization": "private-header"},
+                               json={"details": {"access_token": "private-json", "flag": False},
+                                     "audio": "private-audio"}), "")
+        assert_src(client.post(path, json={"padding": "private-large" * 500}), "")
+        assert client.get("/health").json()["active_meetings"] == 1
+    journal = next(tmp_path.rglob("events.jsonl"))
+    records = [r["实际请求"] for r in read_log(journal) if "实际请求" in r]
+    assert records == [r["end_request"] for r in read_log(log) if "end_request" in r]
+    assert records[0]["请求体格式"] == "表单" and records[0]["请求体"]["post_msg_end_msg"] == "True"
+    assert records[1]["请求体"] == {"post_msg_end_msg": None}
+    assert records[2]["请求体"] == bad and records[2]["请求体格式"] == "非标准 JSON"
+    assert records[3]["请求体"]["details"]["flag"] is False
+    assert "已省略" in records[4]["请求体"]
+    for file in (journal, log):
+        assert "private-" not in file.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(("pause", "final"), [(False, "True"), ("False", "true"), ("false", True)])
 def test_end_journal_keeps_original_signal_and_actual_state(tmp_path, pause, final):
     tail = "<|SPK_CHANGE|>再见"

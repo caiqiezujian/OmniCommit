@@ -4,9 +4,11 @@ import hashlib
 from itertools import count
 import json
 import logging
+import math
 from pathlib import Path, PureWindowsPath
 import re
 import threading
+from urllib.parse import parse_qsl
 
 import soundfile as sf
 
@@ -16,6 +18,76 @@ from .runtime.streaming import GenerationTruncated, SAMPLE_RATE
 
 
 BEIJING = timezone(timedelta(hours=8))
+
+
+_PRIVATE_FIELD = re.compile(
+    r"token|password|passwd|secret|authorization|cookie|credential|api[_-]?key|signature|audio|"
+    r"^(auth|key|pwd|session|text|src|transcript|recording|pcm|wav)$", re.I)
+
+
+def _end_value(value, depth=0):
+    """Keep JSON types and unexpected gateway keys, without dumping credentials or media."""
+    if depth >= 5:
+        return "（层级过深，已省略）"
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if len(result) >= 32:
+                result["…"] = "其余字段已省略"
+                break
+            private = _PRIVATE_FIELD.search(key) or (key.lower() == "data" and isinstance(item, str))
+            result[key[:100]] = "（已隐藏）" if private else _end_value(item, depth + 1)
+        return result
+    if isinstance(value, list):
+        return [_end_value(item, depth + 1) for item in value[:16]] + (["…"] if len(value) > 16 else [])
+    if isinstance(value, str):
+        return value if len(value) <= 160 else "（长字符串已省略）"
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _end_params(raw):
+    if len(raw) > 4096:
+        return "（参数超过 4096 字节，已省略）"
+    params = {}
+    for name, value in parse_qsl(raw.decode("utf-8", "replace"), keep_blank_values=True):
+        params.setdefault(name, []).append(value)
+    return _end_value({k: items[0] if len(items) == 1 else items for k, items in params.items()})
+
+
+def end_request_fields(request, body, *, malformed_json=False):
+    """Describe only /end. The caller supplies the already-read body, never a live stream."""
+    media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    fields = {"内容类型": media[:96] or "未指定", "URL参数": _end_params(request.scope.get("query_string", b""))}
+    flags = {k: v for k, v in request.headers.items()
+             if k.lower().replace("-", "_").removeprefix("x_") in ("post_msg_end_msg", "post_end_msg")}
+    if flags:
+        fields["结束相关请求头"] = _end_value(flags)
+    if isinstance(body, bytes):
+        fields["请求体字节数"] = len(body)
+    elif request.headers.get("content-length", "").isdigit():
+        fields["请求体字节数"] = int(request.headers["content-length"])
+    if fields.get("请求体字节数", 0) > 4096:
+        return dict(fields, 请求体="（超过 4096 字节，已省略）")
+    if body == b"":
+        return dict(fields, 请求体格式="空", 请求体="（无请求体）")
+    if isinstance(body, bytes) and media == "application/x-www-form-urlencoded":
+        return dict(fields, 请求体格式="表单", 请求体=_end_params(body))
+    if isinstance(body, bytes):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            body = body.decode("utf-8", "replace")
+            malformed_json = True
+    if malformed_json:
+        # Never echo arbitrary unparseable text, which may contain secrets.
+        if isinstance(body, str) and re.fullmatch(
+                r"""[\s{"']*(?:post_(?:msg_)?end_msg["']?\s*[:=]\s*["']?)?(?:true|false|null|0|1)[\s}"']*""",
+                body, re.IGNORECASE):
+            return dict(fields, 请求体格式="非标准 JSON", 请求体=body)
+        return dict(fields, 请求体格式="无法解析", 请求体="（未记录原文）")
+    return dict(fields, 请求体格式="JSON", 请求体=_end_value(body))
 
 
 def history_log_fields(history, *, replies=None):

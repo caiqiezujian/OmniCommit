@@ -26,7 +26,7 @@ from pydantic import BaseModel, StrictBool
 from starlette.requests import ClientDisconnect
 
 from .debug_backend import DebugBackend
-from .http_debug import (DebugArchive, TurnJournal, REJECTIONS, response_fields, turn_fields,
+from .http_debug import (DebugArchive, TurnJournal, REJECTIONS, end_request_fields, response_fields, turn_fields,
                          wait_review_fields, window_change_fields)
 from .http_logging import request_event
 from .http_output_guard import DEFAULT_REPEAT_EARLY_STOP_COUNT, repeated_tail
@@ -765,8 +765,9 @@ class PacketRequest:
 
     def log(self, event, *, level=logging.INFO, **fields):
         if self.end_signal is not None:
-            fields.update(post_msg_end_msg=self.end_signal.raw, end_signal_type=self.end_signal.raw_type,
-                          end_requested=self.end_signal.final)
+            fields.update(end_signal_type=self.end_signal.raw_type, end_requested=self.end_signal.final)
+            if self.end_signal.raw is not None:
+                fields["post_msg_end_msg"] = self.end_signal.raw
         try:
             request_event(event, level=level, meeting_id=self.meeting_id[:256], request_id=self.request_id,
                           operation=self.operation, peer=self.peer, **fields)
@@ -1140,7 +1141,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
-        # The only typed request body is /end. Never log input values from validation errors.
+        # The only typed request body is /end. Use FastAPI's captured input, not another receive().
         key = request.path_params.get("meeting_id", "")
         trace = PacketRequest(key, "end", request.client.host if request.client else None)
         owner = reserved.get(key) or active.get(key) or terminal.get(key)
@@ -1148,8 +1149,11 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
         errors = [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
         body = {"reason": "invalid_end_signal", "detail": errors, "request_id": trace.request_id,
                 "meeting_id": key, "accepted": False}
-        trace.log("request_rejected", level=logging.WARNING, status_code=422, reason=body["reason"], detail=errors)
-        trace.note("拒绝", HTTP=422, 原因="结束请求格式无效", 错误码=body["reason"], 详情=errors)
+        received = end_request_fields(request, exc.body, malformed_json=any(
+            e["type"] in ("json_invalid", "value_error.jsondecode") for e in errors))
+        trace.log("request_rejected", level=logging.WARNING, status_code=422, reason=body["reason"],
+                  detail=errors, end_request=received)
+        trace.note("拒绝", HTTP=422, 原因="结束请求格式无效", 错误码=body["reason"], 实际请求=received, 详情=errors)
         return respond((422, body), trace.request_id)
 
     @app.get("/health")
@@ -1322,11 +1326,21 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 attach_archive(trace, owner.archive, request)
         if ending:
             # Log each /end before it can join an in-flight flush or return early.
+            # FastAPI cached these bytes before dropping unknown fields from EndSignal.
+            received = end_request_fields(request, await request.body())
             blocker = reserved.get(key)
-            trace.log("request_started", blocking_request_id=blocker.request_id if blocker else None)
-            fields = {"post_msg_end_msg": end_signal.raw,
+            trace.log("request_started", end_request=received,
+                      blocking_request_id=blocker.request_id if blocker else None)
+            fields = {"实际请求": received,
                       "原始类型": {"missing": "未传", "boolean": "布尔值", "string": "字符串"}[end_signal.raw_type],
                       "判定": "正式结束" if final else "暂停"}
+            if end_signal.raw is not None:
+                fields["post_msg_end_msg"] = end_signal.raw
+            else:
+                missing = "请求体为空" if received.get("请求体格式") == "空" else "JSON 顶层没有 post_msg_end_msg"
+                fields["判定原因"] = f"{missing}，默认暂停"
+                if received["URL参数"] or "结束相关请求头" in received:
+                    fields["判定原因"] += "。只读取 JSON 中的结束标志"
             if blocker:
                 fields["在途请求号"] = blocker.request_id
             trace.note("会议结束请求" if final else "收尾请求", **fields)
