@@ -85,7 +85,7 @@ def defer_switches(units, replies):
     return deferred
 
 
-def recast_record(record, root, args):
+def recast_record(record, root, args, *, schedule=None):
     record = normalize_source_record(record)
     paths = record.get("audios")
     if not isinstance(paths, list) or len(paths) != 1 or not isinstance(paths[0], str) or not paths[0].strip():
@@ -120,11 +120,20 @@ def recast_record(record, root, args):
                 raise ValueError("source text disagrees before punctuation edits")
             units = revised
             expected = POLICY.parse_reply(POLICY.render_reply([s for u in units for s in u.spans])[0])
-    row = build_sft_row(units, path, frames, rate, 1000, args.number_format,
-                        protocol=POLICY, release_completed=True, open_end=open_end)
+
+    def render(release_units):
+        return build_sft_row(release_units, path, frames, rate, 1000, args.number_format,
+                             protocol=POLICY, release_completed=True, open_end=open_end)
+
+    # Experiments may reschedule text, but share the audio grid, tail handling,
+    # transcript checks, metadata and training protocol with the reference run.
+    if schedule is None:
+        row = render(units)
+        deferred = defer_switches(units, row["messages"][2:2 + 2*len(row["audios"]):2])
+    else:
+        row, deferred = schedule(units, render)
     n = len(row["audios"])
     replies = row["messages"][2:2 + 2*n:2]
-    deferred = defer_switches(units, replies)
     changes = checked_changes(expected, replies, POLICY)
     waits = sum(m["content"] == WAIT for m in replies)
     events = [{"turn": t, "kind": "speaker_change"} for t in changes]
@@ -161,26 +170,26 @@ def process_line(raw, root, args):
         return None, None, None, str(exc)
 
 
-def process_batch(lines, root, args):
-    return [process_line(raw, root, args) for raw in lines]
+def process_batch(lines, root, args, processor=process_line):
+    return [processor(raw, root, args) for raw in lines]
 
 
-def ordered_results(source, root, args):
+def ordered_results(source, root, args, processor=process_line):
     if args.workers == 1:
         for raw in source:
-            yield process_line(raw, root, args)
+            yield processor(raw, root, args)
         return
 
     # Bound queued inputs and completed outputs even if an early WAV is slow.
     batches = iter(lambda: list(islice(source, 8)), [])
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        pending = deque(pool.submit(process_batch, batch, root, args)
+        pending = deque(pool.submit(process_batch, batch, root, args, processor)
                         for batch in islice(batches, 2 * args.workers))
         while pending:
             results = pending.popleft().result()
             batch = next(batches, None)
             if batch is not None:
-                pending.append(pool.submit(process_batch, batch, root, args))
+                pending.append(pool.submit(process_batch, batch, root, args, processor))
             yield from results
 
 
