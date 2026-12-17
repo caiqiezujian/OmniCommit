@@ -72,7 +72,7 @@ def test_parallel_cli_preserves_reference_and_protects_language_wait(tmp_path):
     original = ("\n".join(lines) + "\n").encode()
     source.write_bytes(original)
     old, single, parallel = (tmp_path / name for name in ("old", "single", "parallel"))
-    run_script(source, old, script="recast_1s.py")
+    run_script(source, old, "--legacy", script="recast_1s.py")
     options = ("--language-window-ms", "1000", "--early-clauses", "--limit", "10")
     for out, workers in ((single, "1"), (parallel, "2")):
         run_script(source, out, "--workers", workers, *options)

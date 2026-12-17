@@ -14,7 +14,10 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import decode_chunk_ref
-from fourth_asr.history_intervention import history_location, mask_history_text, validate_intervention
+from fourth_asr.history_intervention import (
+    V3_TOKEN_FIELDS, V3_TURN_LIMITS, history_location, mask_history_text, validate_intervention,
+    validate_v3_totals,
+)
 from fourth_asr.training_audio import SAMPLE_RATE
 
 AUDIO_START = "<|audio_start|>"
@@ -75,7 +78,7 @@ class LengthCounter:
         if meta is not None:
             # Run the training hook on every translated row, including ones outside the
             # native audio probes. The audio placeholders never occur inside replies.
-            mask_history_text(encoded, self.tokenizer, replies, turns, recovery_turn=meta["recovery_turn"])
+            mask_history_text(encoded, self.tokenizer, replies, turns, recovery_turn=meta["recovery_turn"], meta=meta)
         ids = list(encoded["input_ids"])
         starts = [i for i, token in enumerate(ids) if token == self.start]
         if len(starts) != len(chunks) or any(ids[i + 1:i + 2] != [self.end] for i in starts):
@@ -96,7 +99,7 @@ class LengthCounter:
                 raise ValueError(f"Fast/native token sequences differ (lengths {length}/{native['length']})")
             if meta is not None:
                 from audit_encoded_lengths import check_assistant_turns
-                check_assistant_turns(row["messages"], native, self.tokenizer, masked_turns=turns)
+                check_assistant_turns(row["messages"], native, self.tokenizer, intervention=meta)
         return length
 
 
@@ -135,20 +138,26 @@ def cache_row(row, length):
 
 def check_history_packing(counter, rows):
     """Check the training reader, not just the pre-Arrow JSONL, including the next clean reply."""
+    plain = next((r for r in rows if r["history_intervention"] is None), None)
+    checked = set()
+    for row in rows:
+        meta = row["history_intervention"]
+        if meta is not None and meta.get("mode") not in checked:
+            _check_history_pair(counter, row, plain or row)
+            checked.add(meta.get("mode"))
+    return checked
+
+
+def _check_history_pair(counter, first, other):
     from audit_encoded_lengths import check_assistant_turns
 
-    first = next((r for r in rows if r["history_intervention"] is not None), None)
-    if first is None:
-        return
-    other = next((r for r in rows if r["history_intervention"] is None), first)
     examples = []
     for row in (first, other):
         encoded = counter.template.encode(deepcopy(row), return_length=True)
         if len(encoded["input_ids"]) != row["length"]:
             raise ValueError("Stored length differs from native encoding after history intervention")
         meta = row["history_intervention"]
-        masked = check_assistant_turns(row["messages"], encoded, counter.tokenizer,
-                                       masked_turns=meta["masked_turns"] if meta else ())
+        masked = check_assistant_turns(row["messages"], encoded, counter.tokenizer, intervention=meta)
         if meta:
             print(f"[干预检查] 第 {meta['masked_turns']} 轮仅屏蔽译文正文 {masked} token，"
                   f"第 {meta['recovery_turn']} 轮及后续回复正常监督", flush=True)
@@ -165,7 +174,7 @@ def check_history_packing(counter, rows):
     print("[干预检查] 缓存回读和 packing 后监督位置一致", flush=True)
 
 
-def generate_rows(ranges, source, model, tokens_json, verify_intervention_audio=False, aligned=None):
+def generate_rows(ranges, source, model, tokens_json, verify_intervention_audio=False, aligned=None, v3=None):
     counter = load_counter(model, json.loads(tokens_json))
     for start, stop in ranges:
         for offset, row in read_range(source, start, stop):
@@ -173,6 +182,8 @@ def generate_rows(ranges, source, model, tokens_json, verify_intervention_audio=
                 meta = row.get("history_intervention")
                 if meta is not None and aligned is not None and ("train_line" in meta) != aligned:
                     raise ValueError("Mixed legacy and aligned intervention rows")
+                if meta is not None and v3 is not None and (meta.get("version") == 3) != v3:
+                    raise ValueError("Mixed v3 and older intervention rows")
                 length = counter.count(row, verify=verify_intervention_audio and meta is not None)
             except Exception as exc:
                 where = history_location(row.get("history_intervention"), row.get("audios"))
@@ -241,10 +252,16 @@ def run(args):
     ranges = [(i * size // workers, (i + 1) * size // workers) for i in range(workers)]
     history = {"source_lang": Value("string"), "target_lang": Value("string"),
                "masked_turns": [Value("int64")], "recovery_turn": Value("int64")}
-    aligned = next(("train_line" in row["history_intervention"] for row, _ in samples.values()
-                    if row.get("history_intervention") is not None), None)
+    sample_meta = next((row["history_intervention"] for row, _ in samples.values()
+                        if row.get("history_intervention") is not None), None)
+    aligned = "train_line" in sample_meta if sample_meta is not None else None
+    v3 = sample_meta.get("version") == 3 if sample_meta is not None else None
     if aligned is not False:
         history.update(train_line=Value("int64"), timestamp_line=Value("int64"))
+    if v3 is not False:
+        # Even if all native probes missed sparse interventions, keep every v3 column.
+        history.update(version=Value("int64"), mode=Value("string"))
+        history.update({key: Value("int64") for key in V3_TOKEN_FIELDS})
     features = Features({"messages": [{"role": Value("string"), "content": Value("string")}],
                          "history_intervention": history,
                          "audios": [Value("string")], "length": Value("int64")})
@@ -259,7 +276,7 @@ def run(args):
             dataset_shuffle=False, max_length=max(row["length"] for row in probe_rows)))
         if len(train) != 1 or list(train[0]) != probe_rows:
             raise RuntimeError(f"ms-swift {swift_version} did not read the packing cache as expected")
-        check_history_packing(counter, list(train[0]))
+        checked = check_history_packing(counter, list(train[0]))
         del train
         print(f"[check] ms-swift {swift_version} cached dataset reader passed", flush=True)
         print(f"[缓存] CPU 进程数 {workers}，全量检查干预标签和恢复轮，"
@@ -268,7 +285,7 @@ def run(args):
                                       cache_dir=str(Path(work) / "work"),
                                       gen_kwargs={"source": str(source), "model": str(model),
                                                   "tokens_json": json.dumps(tokens), "ranges": ranges,
-                                                  "verify_intervention_audio": native_all, "aligned": aligned})
+                                                  "verify_intervention_audio": native_all, "aligned": aligned, "v3": v3})
         current_stat = source.stat()
         if (current_stat.st_size, current_stat.st_mtime_ns) != (size, source_stat.st_mtime_ns):
             raise RuntimeError("Source JSONL changed during preprocessing. Use a complete, closed JSONL.")
@@ -276,8 +293,26 @@ def run(args):
         changed = len(data) - column.null_count
         masked = pc.sum(pc.list_value_length(pc.struct_field(column, "masked_turns"))).as_py() or 0
         tagged = (pc.count(pc.struct_field(column, "train_line")).as_py() if "train_line" in history else 0)
-        if tagged and (tagged != changed or masked != changed):
+        versioned = (pc.count(pc.struct_field(column, "version")).as_py() if "version" in history else 0)
+        by_mode = {}
+        if versioned:
+            if versioned != changed or tagged != changed:
+                raise RuntimeError("Mixed versions or missing v3 metadata in intervention cache")
+            modes = pc.struct_field(column, "mode")
+            for name in V3_TURN_LIMITS:
+                matches = pc.equal(modes, name)
+                by_mode[name] = pc.sum(matches).as_py() or 0
+                if by_mode[name] and name not in checked:
+                    first = pc.index(matches, True).as_py()
+                    check_history_packing(counter, [data[first], probe_rows[0]])
+            validate_v3_totals(changed, masked, by_mode)
+            del modes, matches
+        elif tagged and (tagged != changed or masked != changed):
             raise RuntimeError("Aligned intervention cache must retain exactly one mask per translated row")
+        if stats and changed and (stats.get("alignment_version") == 3 or versioned):
+            if (stats.get("alignment_version") != 3 or not versioned or
+                    dict.fromkeys(V3_TURN_LIMITS, 0) | stats.get("by_mode", {}) != by_mode):
+                raise RuntimeError("v3 intervention modes differ from intervention_stats.json")
         if stats and stats.get("alignment_version") == 2 and tagged != changed:
             raise RuntimeError("Aligned row numbers lost in packing cache")
         if stats and (len(data), changed, masked) != (stats["train_rows"], stats["intervention_rows"],
@@ -285,7 +320,7 @@ def run(args):
             raise RuntimeError("History intervention totals differ from intervention_stats.json")
         if not changed:
             data = data.remove_columns("history_intervention")
-        elif not any(r["history_intervention"] for r in probe_rows):
+        elif not versioned and not checked:
             # Also handle a relocated or hand-built file without the builder's offset sidecar.
             first = pc.index(pc.is_valid(column), True).as_py()
             check_history_packing(counter, [data[first], probe_rows[0]])
@@ -310,7 +345,9 @@ def run(args):
             for row, _ in list(samples.values())[:2]:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         (staged / "fourth_cache.json").write_text(json.dumps({
-            "format": 3 if tagged else 2 if changed else 1, "source": str(source), "rows": count, "hf_model": str(model),
+            "format": 4 if versioned else 3 if tagged else 2 if changed else 1,
+            **({"by_mode": by_mode} if versioned else {}),
+            "source": str(source), "rows": count, "hf_model": str(model),
             "intervention_rows": changed, "masked_turns": masked, "length_limit": limit, "over_limit": over,
             "verified_intervention_rows": changed, "verify_intervention_audio": native_all,
             "tokenizers": version("tokenizers") if changed else None,

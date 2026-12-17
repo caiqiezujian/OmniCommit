@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""单张 GPU 离线翻译 translate_pipeline.py 的 shards/part-XX/input.txt。
+"""单张 GPU 离线翻译 plan_history_mix.py 或 translate_pipeline.py 的 shards/part-XX/input.txt。
 
 1. 修改 SHARDS_DIR、MODEL_PATH。先退出原 HTTP 翻译任务，保留原目录。
 2. python3 translate_vllm.py --check-only   只校验分片并建立可续跑的本地任务库
@@ -95,6 +95,7 @@ def rows(files, fingerprint):
                 changes = item.get("speaker_change_turns")
                 recovery = item.get("recovery_turn")
                 langs = item.get("languages")
+                v3 = item.get("version") == 3
                 if (type(item.get("sample_id")) is not int or item.get("sample_id") != index
                         or type(train) is not int or train <= last
                         or type(item.get("timestamp_line")) is not int or item["timestamp_line"] < 1
@@ -103,13 +104,19 @@ def rows(files, fingerprint):
                         or "translations" in item or src not in NAMES or dst not in NAMES or src == dst
                         or src in ("ar", "th") or set(langs) & {"ar", "th"}
                         or not isinstance(turns, list) or not isinstance(texts, list)
-                        or not 1 <= len(turns) == len(texts) <= 3
+                        or not 1 <= len(turns) == len(texts) <= (32 if v3 else 3)
                         or not all(type(t) is int and t > 0 for t in turns) or turns != sorted(set(turns))
                         or not isinstance(changes, list) or not all(type(t) is int for t in changes)
                         or not set(changes).issubset(turns) or changes != sorted(set(changes))
                         or type(recovery) is not int or recovery <= turns[-1]
                         or not clean(item.get("recovery_text")) or not all(clean(t) for t in texts)):
                     raise ValueError(f"{file} 第 {line} 行计划字段或顺序异常")
+                if v3 and (item.get("mode") not in ("token", "sentence", "paragraph")
+                           or changes or "alignment" in item
+                           or item["mode"] == "token" and len(turns) != 1
+                           or item["mode"] == "paragraph" and len(turns) < 2
+                           or not re.fullmatch("[0-9a-f]{64}", item.get("train_sha256", ""))):
+                    raise ValueError(f"{file} 第 {line} 行分组干预计划异常")
                 if "alignment" in item and (not isinstance(item["alignment"], dict)
                         or item["alignment"].get("version") != 2 or len(turns) != 1
                         or recovery != turns[0]+1 or not re.fullmatch("[0-9a-f]{64}", item.get("train_sha256", ""))):
@@ -166,7 +173,7 @@ def reuse_by_text(db, path):
             texts, results = item.get("texts"), item.get("translations")
             if (src not in NAMES or dst not in NAMES or src == dst
                     or not isinstance(texts, list) or not isinstance(results, list)
-                    or not 1 <= len(texts) == len(results) <= 3):
+                    or not 1 <= len(texts) == len(results) <= (32 if item.get("version") == 3 else 3)):
                 raise ValueError(f"旧译文第 {line} 行语种或正文数量异常")
             for text, result in zip(texts, results):
                 if not clean(text):

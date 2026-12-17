@@ -28,7 +28,7 @@ def render(root, segments, ms, *, window=1000, early=False, extra=None, tail="ke
     args = SimpleNamespace(tail_policy=tail, number_format="normalized", continuation_gap_ms=None,
                            language_window_ms=window, early_clauses=early)
     row, stats, audit = experiment(record, root, args)
-    baseline, _, _ = recast_record(record, root, args)
+    baseline, _, _ = recast_record(record, root, SimpleNamespace(**vars(args), legacy=True))
     assert json.dumps(record) == before
     assert row["audios"] == baseline["audios"]
     validate_row(row, decode=True)

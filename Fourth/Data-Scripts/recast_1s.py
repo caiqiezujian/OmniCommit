@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Build Fourth 1 s SFT, deferring a new speaker's opening until the next audio turn."""
+"""Build Fourth 1 s SFT from timed spans, deferring only fresh language switches."""
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
+import hashlib
 from itertools import islice
 import json
 from pathlib import Path
@@ -38,26 +41,67 @@ class RecastProtocol(FourthProtocol):
 POLICY = RecastProtocol("speaker", DIRECT, speaker_changes=True)
 
 
-def switch_onset_turns(units):
-    """One onset per SPK_CHANGE in transcript order, independent of release time."""
+def span_units(units, stats):
+    """Use every timed child as-is. A blank separator cannot be a DIRECT on its own."""
+    result = []
+    previous_start = 0
+    for parent in units:
+        parts = parent.children or (parent,)
+        if parts[0].start_ms < previous_start:
+            raise ValueError("Release timestamps are out of chronological order across segments")
+        previous_start = parts[-1].start_ms
+        if not parent.children:
+            stats["fallback_segments"] += 1
+            result.append(parent)
+            continue
+        stats["segments_with_spans"] += 1
+        stats["timed_spans"] += len(parent.children)
+        spaces = ""
+        for i, child in enumerate(parent.children):
+            lang, speaker, text = child.spans[0]
+            if not text.strip():
+                spaces += text
+                # Keep a separator on the correct side of a speaker marker.
+                if result and (i + 1 == len(parent.children)
+                               or parent.children[i+1].spans[0][:2] != (lang, speaker)):
+                    last = result[-1]
+                    a, b, body = last.spans[-1]
+                    result[-1] = replace(last, spans=(*last.spans[:-1], (a, b, body + spaces)))
+                    spaces = ""
+                continue
+            if spaces:
+                child = replace(child, spans=((lang, speaker, spaces + text),))
+                spaces = ""
+            result.append(child)
+    stats["split_units"] = len(result) - len(units)
+    stats["mixed_units_kept"] = sum(len(u.spans) > 1 for u in result)
+    stats["overlapping_switches"] = sum(
+        old.end_ms > new.start_ms and old.spans[-1][:2] != new.spans[0][:2]
+        for old, new in zip(result, result[1:]))
+    return result
+
+
+def switch_onset_turns(units, language_only=False):
+    """One entry per marker. Zero means a switch that must not be delayed."""
     previous = None
     for unit in units:
-        # Child timestamps can locate a switch inside a mixed segment. They
-        # never make text available before the original segment is complete.
         for part in unit.children or (unit,):
-            for lang, speaker, text in part.spans:
+            for index, (lang, speaker, text) in enumerate(part.spans):
                 if not text.strip():
                     continue
                 current = (lang, speaker)
                 if previous is not None and current != previous:
-                    # Onsets exactly on a second boundary belong to the new turn.
-                    yield int(part.start_ms // 1000) + 1
+                    # An internal marker in an untimed mixed segment has no known onset.
+                    if language_only and (lang == previous[0] or index != 0):
+                        yield 0
+                    else:
+                        yield int(part.start_ms // 1000) + 1
                 previous = current
 
 
-def defer_switches(units, replies):
+def defer_switches(units, replies, *, language_only=False):
     """Move only a newly started final span, never a previously held prefix."""
-    onsets = iter(switch_onset_turns(units))
+    onsets = iter(switch_onset_turns(units, language_only))
     deferred = []
     pending = ""
     for turn, reply in enumerate(replies, 1):
@@ -85,8 +129,36 @@ def defer_switches(units, replies):
     return deferred
 
 
-def recast_record(record, root, args, *, schedule=None):
+def committed_languages(reference, replies):
+    """Walk checked markers in final reply order, including delayed speech."""
+    states = iter(lang for lang, _, text in reference if text.strip())
+    current = next(states, None)
+    languages = []
+    for msg in replies:
+        body = POLICY.parse_reply(msg["content"])
+        if not body:
+            languages.append(None)
+            continue
+        parts = body.split(SPK_CHANGE)
+        for _ in parts[1:]:
+            current = next(states, None)
+            if current is None:
+                raise ValueError("Committed marker missing a reference language")
+        # A leading marker starts a single speaker. An internal marker mixes turns.
+        mixed = len(parts) > 2 or (len(parts) == 2 and parts[0].strip())
+        languages.append(None if mixed else current)
+    if next(states, None) is not None:
+        raise ValueError("Unmatched language in the reference transcript")
+    return languages
+
+
+def recast_record(record, root, args, *, schedule=None, sidecar=None):
     record = normalize_source_record(record)
+    use_spans = schedule is None and not getattr(args, "legacy", False)
+    if use_spans and any(t.get("spans") == [] for t in record["timestamps"]):
+        # Empty arrays are equivalent to missing spans for this builder only.
+        record = dict(record, timestamps=[dict(t, spans=None) if t.get("spans") == [] else t
+                                          for t in record["timestamps"]])
     paths = record.get("audios")
     if not isinstance(paths, list) or len(paths) != 1 or not isinstance(paths[0], str) or not paths[0].strip():
         raise ValueError("expected exactly one source WAV in audios")
@@ -100,6 +172,8 @@ def recast_record(record, root, args, *, schedule=None):
         raise ValueError("empty or invalid audio")
     duration = frames * 1000 / rate
     units, stats = prepare_units(record, duration, chunk_ms=1000, short_ms=0, release_on="source-segment")
+    if use_spans:
+        units = span_units(units, stats)
     reference = reference_spans(record)
     expected = POLICY.parse_reply(POLICY.render_reply(reference)[0])
     last = max(u.end_ms for u in units)
@@ -129,12 +203,16 @@ def recast_record(record, root, args, *, schedule=None):
     # transcript checks, metadata and training protocol with the reference run.
     if schedule is None:
         row = render(units)
-        deferred = defer_switches(units, row["messages"][2:2 + 2*len(row["audios"]):2])
+        deferred = defer_switches(units, row["messages"][2:2 + 2*len(row["audios"]):2],
+                                  language_only=use_spans)
     else:
         row, deferred = schedule(units, render)
     n = len(row["audios"])
     replies = row["messages"][2:2 + 2*n:2]
     changes = checked_changes(expected, replies, POLICY)
+    if sidecar is not None:
+        sidecar.update(languages=sorted({lang for lang, _, _ in reference}),
+                       turn_languages=committed_languages(reference, replies))
     waits = sum(m["content"] == WAIT for m in replies)
     events = [{"turn": t, "kind": "speaker_change"} for t in changes]
     events.extend({"turn": t, "kind": "switch_deferred"} for t in deferred)
@@ -152,7 +230,10 @@ def recast_record(record, root, args, *, schedule=None):
                  switch_deferred_turns=len(deferred), punctuation_deferred_turns=0)
     covered = 0
     gaps = []
-    for stamp in sorted(record["timestamps"], key=lambda t: t["start_ms"]):
+    stamps = record["timestamps"]
+    if use_spans:
+        stamps = (s for t in stamps for s in (t.get("spans") or (t,)))
+    for stamp in sorted(stamps, key=lambda t: t["start_ms"]):
         gaps.append((covered, stamp["start_ms"]))
         covered = max(covered, stamp["end_ms"])
     gaps.append((covered, duration))
@@ -164,10 +245,14 @@ def process_line(raw, root, args):
         record = json.loads(raw)
         if not isinstance(record, dict):
             raise ValueError("expected a JSON object")
-        row, counts, gap = recast_record(record, root, args)
-        return json_line(row).encode("utf-8"), counts, gap, None
+        sidecar = None if getattr(args, "legacy", False) else {}
+        row, counts, gap = recast_record(record, root, args, sidecar=sidecar)
+        payload = json_line(row).encode("utf-8")
+        if sidecar is not None:
+            sidecar["train_sha256"] = hashlib.sha256(payload.rstrip(b"\r\n")).hexdigest()
+        return payload, counts, gap, sidecar, None
     except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError) as exc:
-        return None, None, None, str(exc)
+        return None, None, None, None, str(exc)
 
 
 def process_batch(lines, root, args, processor=process_line):
@@ -202,6 +287,8 @@ def main(argv=None):
     parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
     parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"), default="keep")
     parser.add_argument("--continuation-gap-ms", type=int)
+    parser.add_argument("--legacy", action="store_true",
+                        help="Use parent end times and defer both speaker and language changes, without turns.jsonl")
     parser.add_argument("--protocol", choices=("speaker", "explicit"), default="speaker",
                         help="explicit is a legacy alias for speaker")
     args = parser.parse_args(argv)
@@ -214,8 +301,9 @@ def main(argv=None):
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     train, rejected, summary = (out / s for s in ("train.1000ms.jsonl", "rejected.jsonl", "summary.json"))
+    turns = out / "turns.jsonl"
     tokens = [out / "token.txt", out / "train.1000ms.jsonl.tokens.txt"]
-    for target in (train, rejected, summary, *tokens):
+    for target in (train, rejected, summary, turns, *tokens):
         if target.exists():
             parser.error(f"output exists: {target}; choose a fresh --output-dir")
     stats = Counter()
@@ -224,14 +312,17 @@ def main(argv=None):
     root = args.audio_root or args.input.parent
     started = monotonic()
     print(f"Recasting with {args.workers} worker(s)", file=sys.stderr, flush=True)
-    with args.input.open("rb") as src, train.open("xb") as dst, rejected.open("x", encoding="utf-8") as errors:
-        for line, (payload, counts, gap, error) in enumerate(ordered_results(src, root, args), 1):
+    with args.input.open("rb") as src, train.open("xb") as dst, rejected.open("x", encoding="utf-8") as errors, \
+            (nullcontext() if args.legacy else turns.open("xb")) as index:
+        for line, (payload, counts, gap, sidecar, error) in enumerate(ordered_results(src, root, args), 1):
             if error is not None:
                 errors.write(json.dumps({"line": line, "error": error}) + "\n")
                 errors.flush()
                 bad += 1
             else:
                 dst.write(payload)
+                if index is not None:
+                    index.write(json_line(dict(timestamp_line=line, **sidecar)).encode("utf-8"))
                 kept += 1
                 stats.update(counts)
                 start, end = gap
@@ -239,6 +330,8 @@ def main(argv=None):
                     longest = dict(line=line, start_ms=start, end_ms=end, duration_ms=end-start)
             if line == 1 or line % 1000 == 0:
                 dst.flush()
+                if index is not None:
+                    index.flush()
                 speed = line / max(monotonic() - started, 0.001)
                 print(f"Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s", file=sys.stderr, flush=True)
     for target in tokens:
@@ -248,6 +341,9 @@ def main(argv=None):
                   kept=kept, rejected=bad, chunk_ms=[1000], by_chunk_ms={"1000": stats},
                   longest_unannotated_gap=longest, protocol="speaker", tail_policy=args.tail_policy,
                   speaker_change_rule="language_or_speaker", switch_delay_from_onset_turns=1)
+    if not args.legacy:
+        report.update(release_on="span-or-segment", switch_delay_rule="language_only",
+                      turn_index=turns.name)
     if args.continuation_gap_ms is not None:
         report["continuation_gap_ms"] = args.continuation_gap_ms
     with summary.open("x", encoding="utf-8") as f:

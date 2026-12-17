@@ -6,7 +6,7 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .chunk_refs import decode_chunk_ref
-from .history_intervention import validate_intervention
+from .history_intervention import validate_intervention, validate_v3_totals
 from .protocol import DIRECT, EOS, PROTOCOLS, SPK_CHANGE, WAIT, protocol_for_tokens
 from .training_prompt import PROMPT_FORMATS
 from .training_audio import SAMPLE_RATE, chunk_wav_bytes
@@ -176,9 +176,13 @@ def check_cache_manifest(path, token_path):
                   file=sys.stderr)
         return
     count = info["intervention_rows"]
-    if (not 0 < count <= info["rows"] or count != info["masked_turns"]
+    if (not 0 < count <= info["rows"] or (info["format"] == 3 and count != info["masked_turns"])
             or count != info.get("verified_intervention_rows")):
         raise ValueError("干预行数、屏蔽轮数和预检行数不一致，请重新构建缓存")
+    if info["format"] == 4:
+        validate_v3_totals(count, info["masked_turns"], info.get("by_mode"))
+    elif info["format"] != 3:
+        raise ValueError("不支持此干预缓存版本，请使用对应版本的训练脚本")
     if token_path.read_text(encoding="utf-8-sig").splitlines() != info["tokens"]:
         raise ValueError("缓存协议 token 或顺序已变化，请核对 tokens.txt")
     for package, field in (("ms-swift", "swift"), ("transformers", "transformers"), ("tokenizers", "tokenizers")):
@@ -186,7 +190,7 @@ def check_cache_manifest(path, token_path):
         if current != info[field]:
             raise ValueError(f"{package} 缓存环境 {info[field]}、当前训练环境 {current}，"
                              "请使用原环境或在当前环境重新构建缓存")
-    print(f"[检查] {count:,} 条单轮干预已通过译文和恢复轮监督检查", file=sys.stderr)
+    print(f"[检查] {count:,} 条干预、{info['masked_turns']:,} 轮已通过译文和恢复轮监督检查", file=sys.stderr)
 
 
 def main(argv=None):

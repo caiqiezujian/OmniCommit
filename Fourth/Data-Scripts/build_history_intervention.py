@@ -2,13 +2,14 @@
 """将成功译文按原始训练行号写入等行数的新 SFT 数据，供 Fourth 训练模板屏蔽译文正文。
 
 在仓库根目录执行 python3 Fourth/Data-Scripts/build_history_intervention.py TRAIN TRANSLATED OUTPUT --workers 32
-默认核对新版单轮对齐计划，自动查找 input.txt。仅复现旧多轮实验时传 --legacy-plan。
+自动核对三类干预计划或旧单轮对齐计划。Token 干预还需 --asr-tokenizer 指向 ASR 训练模型目录。
 输入必须是规划翻译时的完整训练集，不能用 sampled_train.jsonl 或重新洗牌后的文件。
 """
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -20,8 +21,10 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.chunk_refs import decode_chunk_ref
+from fourth_asr.history_intervention import V3_TURN_LIMITS
 from fourth_asr.protocol import DIRECT, SPK_CHANGE
 from fourth_asr.sft_checks import read_tokens, validate_row
+from fourth_asr.token_exchange import exchange_token, load_tokenizer
 
 
 # 与 translate_pipeline.py 使用同一份训练集。原始 JSONL、音频、翻译结果都不会被覆盖。
@@ -33,7 +36,7 @@ BATCH_BYTES = 2 * 1024 * 1024
 LANGUAGES = frozenset("zh en ko ja ru fr de it es pt ar th".split())
 
 
-def translation_rows(stream):
+def translation_rows(stream, *, legacy=False):
     """合并结果按 train_line 递增，超时和失败留下的间断无需补齐。"""
     last_line = last_id = 0
     for number, raw in enumerate(stream, 1):
@@ -43,6 +46,8 @@ def translation_rows(stream):
             item = json.loads(raw)
             if not isinstance(item, dict):
                 raise ValueError("需要 JSON 对象")
+            if legacy and item.get("version") == 3:
+                raise ValueError("三类干预需要核对完整计划，请移除 --legacy-plan")
             line = item.get("train_line")
             if type(line) is not int or line <= last_line:
                 raise ValueError("train_line 必须为严格递增的正整数，不能重复或乱序")
@@ -61,8 +66,9 @@ def translation_rows(stream):
 
 def checked_translations(stream, plan, manifest):
     """核对新计划的每一条成功记录。允许漏掉失败编号，禁止按旧行号拼接或篡改计划。"""
-    if manifest["inputs"]["version"] != 2:
-        raise ValueError("需要新版单轮对齐计划，请使用 translate_pipeline.py 重新筛选")
+    version = manifest["inputs"]["version"]
+    if version not in (2, 3):
+        raise ValueError("需要新版单轮对齐计划或三类干预计划")
     records = translation_rows(stream)
     current = next(records)
     checksum = hashlib.sha256()
@@ -76,7 +82,10 @@ def checked_translations(stream, plan, manifest):
             if type(sample) is not int or sample < count:
                 raise ValueError("新版译文必须带按顺序排列的 sample_id")
             if sample == count:
-                if not isinstance(current.get("alignment"), dict) or current["alignment"].get("version") != 2:
+                if version == 3 and (current.get("version") != 3 or "alignment" in current):
+                    raise ValueError(f"三类干预版本不匹配，sample_id={sample}")
+                if version == 2 and (not isinstance(current.get("alignment"), dict)
+                                     or current["alignment"].get("version") != 2 or "version" in current):
                     raise ValueError(f"缺少单轮对齐信息，sample_id={sample}")
                 if {k: v for k, v in current.items() if k != "translations"} != json.loads(raw):
                     raise ValueError(f"译文与新计划不符，sample_id={sample}，请核对翻译目录")
@@ -109,8 +118,15 @@ def verify_alignment(row, item):
         raise ValueError("恢复轮发生换人")
 
 
-def apply_translation(row, item, tokens):
-    """新计划仅改一轮，下一轮保留原文。旧版多轮计划需在入口显式开启。"""
+@lru_cache(maxsize=1)
+def worker_tokenizer(path):
+    if not path:
+        raise ValueError("Token 干预需用 --asr-tokenizer 指定训练用的本地 ASR 模型目录")
+    return load_tokenizer(path)
+
+
+def apply_translation(row, item, tokens, asr_tokenizer=None):
+    """Return False only when a clean one-token exchange is impossible."""
     if not isinstance(row, dict) or "history_intervention" in row:
         raise ValueError("请使用未干预过的原始训练行")
     src, dst = item["source_lang"], item["target_lang"]
@@ -120,9 +136,27 @@ def apply_translation(row, item, tokens):
         raise ValueError("翻译语种不合法")
     turns, changes = item["translation_turns"], item["speaker_change_turns"]
     texts, values, recovery = item["texts"], item["translations"], item["recovery_turn"]
+    v3 = item.get("version") == 3
     row["history_intervention"] = dict(source_lang=src, target_lang=dst,
                                        masked_turns=turns, recovery_turn=recovery)
-    # 与训练模板共用轮次校验，先验证原有 DIRECT、WAIT、换人标签和音频引用。
+    if v3:
+        if changes or src == dst:
+            raise ValueError("三类干预不允许换人轮或同语种翻译")
+        meta = row["history_intervention"]
+        meta.update(version=3, mode=item["mode"], train_line=item["train_line"],
+                    timestamp_line=item["timestamp_line"], token_offset=-1, token_id=-1, original_token_id=-1)
+        if item["mode"] == "token":
+            if not (isinstance(texts, list) and isinstance(values, list) and len(texts) == len(values) == 1
+                    and len(turns) == 1 and row["messages"][2 * turns[0]]["content"] == DIRECT + texts[0]):
+                raise ValueError("Token 干预必须精确匹配原始单轮正文")
+            exchange = exchange_token(worker_tokenizer(asr_tokenizer), texts[0], values[0], seed=item["train_line"])
+            if exchange is None:
+                del row["history_intervention"]
+                return False
+            replacement, fields = exchange
+            values = [replacement]
+            meta.update(fields)
+    # 与训练模板共用轮次校验，验证原有 DIRECT、WAIT、换人标签和音频引用。
     validate_row(row, tokens, allow_header_lookup=True)
     if "alignment" in item:
         verify_alignment(row, item)
@@ -150,31 +184,39 @@ def apply_translation(row, item, tokens):
         if not isinstance(value, str) or not value.strip() or any(c in value for c in "<>\n\r\x00"):
             raise ValueError(f"第 {t} 轮译文为空或含有保留标记")
         messages[2 * t]["content"] = DIRECT + (SPK_CHANGE if t in changes else "") + value
+    if v3:
+        validate_row(row, tokens, allow_header_lookup=True)
+    return True
 
 
-def rewrite_batch(edits, tokens):
+def rewrite_batch(edits, tokens, asr_tokenizer=None):
     result = []
     for index, raw, item in edits:
         try:
-            if "alignment" in item:
+            if "alignment" in item or item.get("version") == 3:
                 actual = hashlib.sha256(raw.removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n")).hexdigest()
                 if actual != item["train_sha256"]:
                     raise ValueError("与抽样时的原始训练行不一致，请检查是否换了文件或轮次")
             row = json.loads(raw)
-            apply_translation(row, item, tokens)
+            if not apply_translation(row, item, tokens, asr_tokenizer):
+                result.append((index, None, 0, None, "token"))
+                continue
             updated = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
             result.append((index, updated + b"\n", len(item["translation_turns"]),
-                           f"{item['source_lang']}->{item['target_lang']}"))
+                           f"{item['source_lang']}->{item['target_lang']}", item.get("mode")))
         except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
             raise ValueError(f"训练集第 {item['train_line']} 行: {exc}") from exc
     return result
 
 
-def batches(train, translations):
+def batches(train, translations, expected_digest=None):
     # 物理行号包括空行，和 translate_pipeline.py 的分块解析一致。
     item = next(translations)
+    checksum = hashlib.sha256() if expected_digest else None
     lines, edits, size = [], [], 0
     for number, raw in enumerate(train, 1):
+        if checksum:
+            checksum.update(raw)
         if b'"history_intervention"' in raw and "history_intervention" in json.loads(raw):
             raise ValueError(f"训练集第 {number} 行已含 history_intervention，请使用原始训练集")
         if item and item["train_line"] == number:
@@ -187,11 +229,13 @@ def batches(train, translations):
             lines, edits, size = [], [], 0
     if item:
         raise ValueError(f"train_line={item['train_line']} 超出训练集范围")
+    if checksum and checksum.hexdigest() != expected_digest:
+        raise ValueError("训练集与三类干预计划的完整文件校验不一致")
     if lines:
         yield lines, edits
 
 
-def ordered_batches(source, workers, tokens):
+def ordered_batches(source, workers, tokens, asr_tokenizer=None):
     # 只把命中的训练行发给子进程。限制预取块数，按输入顺序回收，避免整份数据常驻内存。
     executor = (ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
                 if workers > 1 else nullcontext(None))
@@ -199,9 +243,9 @@ def ordered_batches(source, workers, tokens):
         pending = deque()
         for lines, edits in source:
             if pool is None:
-                yield lines, rewrite_batch(edits, tokens)
+                yield lines, rewrite_batch(edits, tokens, asr_tokenizer)
                 continue
-            pending.append((lines, pool.submit(rewrite_batch, edits, tokens) if edits else None))
+            pending.append((lines, pool.submit(rewrite_batch, edits, tokens, asr_tokenizer) if edits else None))
             if len(pending) >= workers * 2:
                 rows, task = pending.popleft()
                 yield rows, task.result() if task else []
@@ -211,7 +255,7 @@ def ordered_batches(source, workers, tokens):
 
 
 def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKERS, tokens_file=None,
-                  plan=None, legacy_plan=False):
+                  plan=None, legacy_plan=False, asr_tokenizer=None):
     if type(workers) is not int or workers < 1:
         raise ValueError("workers 必须是正整数")
     train, translated, output = (Path(p).expanduser().absolute() for p in
@@ -224,6 +268,7 @@ def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKER
             raise ValueError("缺少新版对齐计划，请用 --plan 指定含 manifest.json 的目录下的 input.txt")
         plan = Path(plan)
         manifest = json.loads((plan.parent / "manifest.json").read_text(encoding="utf-8"))
+    version = 1 if legacy_plan else manifest["inputs"]["version"]
     token_path = Path(tokens_file).expanduser() if tokens_file else Path(str(train) + ".tokens.txt")
     tokens = read_tokens(token_path)
     token_data = token_path.read_bytes()
@@ -239,20 +284,27 @@ def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKER
     first = {"first_intervention_offset": None, "first_plain_offset": None}
     count = changed = masked = 0
     directions = Counter()
+    by_mode = dict.fromkeys(V3_TURN_LIMITS, 0)
+    skipped = 0
     with TemporaryDirectory(prefix=".history-", dir=output.parent) as temp:
         stage = Path(temp)
         with train.open("rb") as src, translated.open("rb") as data, (stage / output.name).open("wb") as writer:
-            records = translation_rows(data) if legacy_plan else checked_translations(data, plan, manifest)
+            records = translation_rows(data, legacy=True) if legacy_plan else checked_translations(data, plan, manifest)
             source_stat = os.fstat(src.fileno())
-            blocks = batches(src, records)
-            for lines, updates in ordered_batches(blocks, workers, tokens):
+            blocks = batches(src, records, manifest["train_sha256"] if version == 3 else None)
+            for lines, updates in ordered_batches(blocks, workers, tokens, asr_tokenizer):
                 indices = set()
-                for index, raw, width, direction in updates:
+                for index, raw, width, direction, mode in updates:
+                    if raw is None:
+                        skipped += 1
+                        continue
+                    if version == 3:
+                        by_mode[mode] += 1
                     indices.add(index)
                     lines[index] = raw
                     masked += width
                     directions[direction] += 1
-                changed += len(updates)
+                changed += len(indices)
                 for i, raw in enumerate(lines):
                     if not raw.isspace():
                         key = "first_intervention_offset" if i in indices else "first_plain_offset"
@@ -270,8 +322,15 @@ def build_dataset(train_jsonl, translated_jsonl, output_jsonl, *, workers=WORKER
                                     current_stat.st_size != manifest["inputs"]["fingerprints"][0][2]):
                 raise ValueError("训练集行数或大小与抽样时不一致，请传入原始完整训练集")
         stats = dict(output_jsonl=str(output), train_rows=count, intervention_rows=changed,
-                     alignment_version=1 if legacy_plan else 2, plan=None if legacy_plan else str(plan),
+                     alignment_version=version, plan=None if legacy_plan else str(plan),
                      unchanged_rows=count - changed, masked_turns=masked, directions=dict(directions), **first)
+        if version == 3:
+            stats.update(by_mode=by_mode, planned_by_mode=manifest["by_mode"],
+                         token_skipped_no_candidate=skipped,
+                         missing_translations=manifest["selected"] - changed - skipped,
+                         timestamp_rows=manifest["timestamp_rows"],
+                         asr_tokenizer=str(asr_tokenizer) if asr_tokenizer else None)
+            print(f"[回填] {by_mode}，缺译 {stats['missing_translations']}，无安全单 Token 可换 {skipped}", flush=True)
         (stage / report.name).write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (stage / token_out.name).write_bytes(token_data)
         # 所有校验通过后才发布，主文件最后出现。硬链接不会替换并发任务先写出的文件。
@@ -296,13 +355,14 @@ def main(argv=None):
     parser.add_argument("output", type=Path, nargs="?", default=OUTPUT_JSONL)
     parser.add_argument("--workers", type=int, default=WORKERS, help="校验并替换历史正文的 CPU 进程数，默认 %(default)s")
     parser.add_argument("--tokens-file", type=Path, help="默认读取 TRAIN_JSONL.tokens.txt")
+    parser.add_argument("--asr-tokenizer", type=Path, help="Token 干预使用的 ASR 训练模型目录，仅加载本地分词器")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", type=Path, help="新版抽样目录中的 input.txt，默认从译文上级目录查找")
     mode.add_argument("--legacy-plan", action="store_true", help="仅用于复现早期未对齐、多轮替换的旧计划")
     args = parser.parse_args(argv)
     try:
         build_dataset(args.train, args.translated, args.output, workers=args.workers, tokens_file=args.tokens_file,
-                      plan=args.plan, legacy_plan=args.legacy_plan)
+                      plan=args.plan, legacy_plan=args.legacy_plan, asr_tokenizer=args.asr_tokenizer)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 

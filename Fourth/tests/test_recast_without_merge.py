@@ -42,7 +42,7 @@ def test_original_end_times_and_actions_through_training_reader(tmp_path):
     source.write_bytes(original)
     out = tmp_path / "training"
     subprocess.run([sys.executable, str(FOURTH / "Data-Scripts/recast_1s.py"), str(source),
-                    "--output-dir", str(out), "--tail-policy", "keep"], check=True)
+                    "--output-dir", str(out), "--tail-policy", "keep", "--legacy"], check=True)
     train = out / "train.1000ms.jsonl"
     row = json.loads(train.read_bytes())
     assert source.read_bytes() == original
@@ -113,7 +113,7 @@ def test_speaker_changes_on_one_second_grid(tmp_path, audio, expected, deferred)
             start = i * 1000 + j * 300
             speaker = "ABC".index(who) + 1
             segments.append((start, start + 250, f"<zh><spk{speaker}>{who}"))
-    replies, actual = run_recast(tmp_path, segments, len(turns) * 1000)
+    replies, actual = run_recast(tmp_path, segments, len(turns) * 1000, "--legacy")
     assert replies == [WAIT if t == "-" else DIRECT + t.replace("+", SPK_CHANGE)
                        for t in expected.split()]
     assert actual == deferred
@@ -139,7 +139,7 @@ def test_mixed_parent_uses_child_onset_without_early_release(tmp_path):
         (0, 1700, "<zh><spk1>好。<en><spk2> Yes.", {"spans": spans}),
         (1800, 1900, "<en><spk2> Go"),
         (2000, 2500, "<en><spk2> ahead."),
-    ], 3000)
+    ], 3000, "--legacy")
     assert replies == [WAIT, DIRECT + "好。", DIRECT + SPK_CHANGE + " Yes. Go ahead."]
     assert deferred == [2]
 
@@ -222,7 +222,7 @@ def test_parallel_recast_matches_serial_artifacts_in_input_order(tmp_path):
     for workers, out in [(1, serial), (2, parallel)]:
         subprocess.run([sys.executable, str(FOURTH / "Data-Scripts/recast_1s.py"), str(source),
                         "--output-dir", str(out), "--workers", str(workers),
-                        "--tail-policy", "short-open"], check=True)
+                        "--tail-policy", "short-open", "--legacy"], check=True)
     names = {"train.1000ms.jsonl", "rejected.jsonl", "summary.json", "token.txt",
              "train.1000ms.jsonl.tokens.txt"}
     assert {p.name for p in parallel.iterdir()} == {p.name for p in serial.iterdir()} == names

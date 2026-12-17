@@ -51,7 +51,7 @@ class OmniCommitQwen3OmniTemplate(Qwen3OmniTemplate):
             turns = validate_intervention(meta, replies, len(inputs.audios))
             encoded = super()._encode(inputs)
             # The native template has expanded audio tokens but has not packed records.
-            mask_history_text(encoded, self.tokenizer, replies, turns, recovery_turn=meta["recovery_turn"])
+            mask_history_text(encoded, self.tokenizer, replies, turns, recovery_turn=meta["recovery_turn"], meta=meta)
         except ValueError as exc:
             raise ValueError(f"{history_location(meta, inputs.audios)}: {exc}") from exc
         return encoded

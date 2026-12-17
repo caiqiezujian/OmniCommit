@@ -15,6 +15,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr import sft_checks
+from fourth_asr.history_intervention import history_mask_span
 from fourth_asr.protocol import DIRECT, SPK_CHANGE
 
 
@@ -83,7 +84,7 @@ def check_encoded_protocol(row, encoded, token_ids):
         raise ValueError("Encoded audio features/masks do not match the input audio chunk count")
 
 
-def check_assistant_turns(messages, encoded, tokenizer, *, masked_turns=()):
+def check_assistant_turns(messages, encoded, tokenizer, *, masked_turns=(), intervention=None):
     """Check every ChatML assistant payload against its verbatim turn and loss mask."""
     marker = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
     stop = tokenizer.convert_tokens_to_ids("<|im_end|>")
@@ -97,25 +98,29 @@ def check_assistant_turns(messages, encoded, tokenizer, *, masked_turns=()):
     texts = [message["content"] for message in messages if message["role"] == "assistant"]
     if len(starts) != len(texts):
         raise ValueError(f"Expected {len(texts)} encoded assistant turns, found {len(starts)}")
+    if intervention is not None:
+        masked_turns = intervention["masked_turns"]
     if any(t < 1 or t > len(texts) for t in masked_turns):
         raise ValueError("History mask is outside available assistant turns")
     masked_tokens = 0
     for turn, (start, text) in enumerate(zip(starts, texts), 1):
         end = ids.index(stop, start)
         payload = ids[start:end]
-        supervised_end = end
+        left = right = end
         if turn in masked_turns:
             if not text.startswith(DIRECT):
                 raise ValueError(f"Cannot mask a non-DIRECT turn {turn}")
-            supervised_end = start + (2 if text.startswith(DIRECT + SPK_CHANGE) else 1)
-            if supervised_end >= end or any(t != -100 for t in labels[supervised_end:end]):
+            body = start + (2 if text.startswith(DIRECT + SPK_CHANGE) else 1)
+            left, right = history_mask_span(ids, body, end, intervention, turn)
+            if left >= right or any(t != -100 for t in labels[left:right]):
                 raise ValueError(f"Translated text remains supervised at assistant turn {turn}")
-            if weights is not None and any(float(w) != 0 for w in weights[supervised_end:end]):
+            if weights is not None and any(float(w) != 0 for w in weights[left:right]):
                 raise ValueError(f"Translated text has nonzero loss_scale at assistant turn {turn}")
-            masked_tokens += end - supervised_end
-        if (labels[start:supervised_end] != ids[start:supervised_end] or
-                (weights is not None and any(float(w) <= 0 for w in weights[start:supervised_end]))):
-            raise ValueError(f"Assistant turn {turn} has masked or changed target IDs")
+            masked_tokens += right - left
+        for a, b in ((start, left), (right, end)):
+            if (labels[a:b] != ids[a:b] or
+                    (weights is not None and any(not float(w) > 0 for w in weights[a:b]))):
+                raise ValueError(f"Assistant turn {turn} has masked or changed target IDs")
         decoded = tokenizer.decode(payload, skip_special_tokens=False, clean_up_tokenization_spaces=False)
         if ((turn in masked_turns or decoded != text)
                 and tokenizer.encode(text, add_special_tokens=False) != payload):
@@ -201,7 +206,7 @@ def main(argv=None):
                 metrics = audit_encoded(encoded, args.max_length)
                 check_encoded_protocol(row, encoded, token_ids)
                 masked_tokens += check_assistant_turns(row["messages"], encoded, tokenizer,
-                                                       masked_turns=turns)
+                                                       intervention=row.get("history_intervention"))
                 intervention_rows += bool(turns)
                 masked_count += len(turns)
                 if args.check_packing and len(examples) < 2:
