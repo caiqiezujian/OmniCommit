@@ -21,7 +21,24 @@ python Fourth/Data-Scripts/replace_sft_prompt.py datasets/fourth_merged_1s_v2/tr
 
 脚本只替换以 `Use digits for numbers.` 结尾的旧版完整 Fourth speaker 指令。终端汇总中的 `replaced` 是本次替换数，`already_current` 是原本就已更新的条数，`other_prompts` 是使用其他指令的条数。原地更新在同目录写临时文件，整份处理成功后一次替换，运行时需留出约一份 JSONL 的可用空间。训练继续使用原文件路径和原 token 清单，SFT 按 JSONL 中的指令编码。需要另存时可将 `--in-place` 改为 `--output 新文件.jsonl`，若源文件带有同名 `.tokens.txt`，会一并复制。
 
-### 从静音目录生成最多 3000 条全 WAIT 样本
+### 从两个静音目录全量构建一份 1 秒 SFT 文件
+
+把下面的两个目录改为已确认没有人声的音频目录。`--timestamps` 指向划分前的完整标注，这样预留的 10% 录音也会排除。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u Data-Scripts/build_silence_sft.py \
+  /data/silence_a /data/silence_b \
+  --timestamps /data/yb/Code/OmniCommit/Fourth/datasets/timestamps/All_data/Train_data/timestamped.jsonl \
+  --output /data/yb/Code/OmniCommit/Fourth/datasets/sft90_gspo10_1128/train.silence.1000ms.jsonl \
+  --workers 32
+~~~
+
+脚本递归扫描两个目录，按完整文件名匹配原始记录的 `audios`，包含扩展名、区分大小写、忽略目录。原始标注中已有的文件名一律排除。两个目录及其子目录有同名文件时，按输入目录顺序选第一份可解码的文件。不同录音如果同名也会合并，改名复制件不会按内容比对。遇到时间戳格式错误会报告行号并停止。
+
+双目录模式没有抽样上限，只写 `--output` 指定的 JSONL，已有文件不会被覆盖。每条录音一行，每秒一个 `<|WAIT|>`，不足一秒的尾块仍保留，结束轮再给一个 `<|WAIT|>`。脚本不做 VAD，跳过损坏、空文件和训练读取器无法解码的文件。拼接后沿用正常 SFT 的 token 清单，训练时仍需能读取原音频。
+
+### 旧版单目录抽样生成最多 3000 条全 WAIT 样本
 
 传入已确认全程无人说话的音频根目录，脚本会递归查找各层子目录中的 WAV 等音频文件。每条录音占一行，按可解码的真实帧数构建 Fourth 的虚拟音频引用，默认每 1000 ms 一轮。音频轮和最后的 `<end_of_audio>` 均监督 `<|WAIT|>`。例如 2.35 秒录音有 3 个音频轮和 1 个结束轮。尾块覆盖最后 0.35 秒，训练读取时按既有规则补齐输入。采样假设文件夹已按无人声筛选，生成时无需运行 VAD 或 ASR。
 

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import wave
 
@@ -18,7 +19,10 @@ from fourth_asr.sft_checks import main as check_sft, validate_row
 from fourth_asr.timestamped_source import Unit
 from fourth_asr.training_prompt import training_system_prompt
 
-generate = runpy.run_path(str(FOURTH / "Data-Scripts" / "build_silence_sft.py"))["generate"]
+SCRIPT = FOURTH / "Data-Scripts" / "build_silence_sft.py"
+builder = runpy.run_path(str(SCRIPT))
+generate = builder["generate"]
+generate_all = builder["generate_all"]
 
 
 def wav(path, frames, rate=16000, channels=1):
@@ -106,3 +110,69 @@ def test_no_usable_recordings_reports_error_and_publishes_no_dataset(tmp_path, w
     with pytest.raises(ValueError, match="No usable audio recordings"):
         generate(folder, output_dir, 3000, 42, 1000, "normalized")
     assert list(output_dir.iterdir()) == []
+
+
+def test_two_roots_use_all_unlabelled_basenames_and_only_write_jsonl(tmp_path):
+    a, b = tmp_path / "first", tmp_path / "second"
+    reserved = wav(a / "deep" / "nested" / "已标注.wav", 100)
+    wav(b / "other" / reserved.name, 200)
+    wav(b / "renamed_folder" / "old.WAV", 200)
+    first = wav(a / "r1" / "part.wav", 37600)
+    wav(b / "r2" / "part.wav", 32000)
+    os.link(first, b / "another-name.wav")
+    (a / "fallback.wav").write_bytes(b"broken")
+    second = wav(b / "r3" / "day" / "fallback.wav", 16000)
+    (a / "notes.txt").write_bytes(b"not audio")
+    third = wav(b / "without_extension", 3200)
+    stamps = tmp_path / "timestamped.jsonl"
+    raw = json.dumps({"audios": ["/other/已标注.wav", r"C:\audio\old.WAV"]}, ensure_ascii=False)
+    stamps.write_bytes(b"\xef\xbb\xbf" + (raw + "\n\n" + raw).encode())
+    out = tmp_path / "dataset" / "train.silence.jsonl"
+    subprocess.run([sys.executable, str(SCRIPT), str(a), str(b), "--timestamps", str(stamps),
+                    "--output", str(out), "--workers", "2"], check=True)
+    assert list(out.parent.iterdir()) == [out]
+    assert out.read_bytes().endswith(b"\n")
+    rows = [json.loads(s) for s in out.read_bytes().splitlines()]
+    assert len(rows) == 3
+    assert {Path(r["recast"]["source_audio"]): len(r["audios"]) for r in rows} == {
+        first: 3, second: 1, third: 1}
+    for row in rows:
+        assert row["recast"]["chunk_ms"] == 1000
+        assert validate_row(row, decode=True) == {WAIT}
+        assert all(m["content"] == WAIT for m in row["messages"][2::2])
+    other = generate_all([a, b], stamps, tmp_path / "again.jsonl", workers=1)
+    assert out.read_bytes() == other.read_bytes()
+    with pytest.raises(FileExistsError):
+        generate_all([a, b], stamps, out)
+
+    profile = get_protocol("speaker")
+    tokens = tmp_path / "token.txt"
+    tokens.write_text("\n".join(profile.tokens) + "\n", encoding="utf-8")
+    speech = build_sft_row([Unit(0, 6, (("zh", "spk1", "好。"),))], reserved, 100, 16000,
+                           1000, "normalized", protocol=profile)
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_bytes(json.dumps(speech).encode() + b"\n" + out.read_bytes())
+    assert check_sft([str(mixed), "--tokens-file", str(tokens), "--decode"]) == 0
+
+
+@pytest.mark.parametrize("bad", [b"{}{}", b'{"audios":[]}', b'{"audios":["omnicommitaudio:v1:abc"]}'])
+def test_bad_timestamp_line_does_not_publish_partial_output(tmp_path, bad):
+    a, b = tmp_path / "a", tmp_path / "b"
+    wav(a / "a.wav", 100)
+    wav(b / "b.wav", 100)
+    stamps, out = tmp_path / "timestamped.jsonl", tmp_path / "out.jsonl"
+    stamps.write_bytes(b'{"audios":["a.wav"]}\n\n' + bad)
+    with pytest.raises(ValueError, match="第 3 行"):
+        generate_all([a, b], stamps, out)
+    assert not out.exists()
+
+
+def test_all_excluded_stops_without_an_empty_file(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        wav(folder / "same.wav", 100)
+    stamps, out = tmp_path / "timestamped.jsonl", tmp_path / "out.jsonl"
+    stamps.write_bytes(b'{"audios":["same.wav"]}')
+    with pytest.raises(ValueError, match="全部文件"):
+        generate_all([a, b], stamps, out)
+    assert not out.exists()
