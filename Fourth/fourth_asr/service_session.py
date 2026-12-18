@@ -11,6 +11,7 @@ import numpy as np
 from .runtime.streaming import GenerationTruncated, SAMPLE_RATE, StreamOptions, StreamSession
 from .protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
 from .recovery import WaitRecovery, merge_wait_audio, novel_continuation
+from .training_prompt import FOCUSED_SPEAKER_DIGITS
 
 
 @dataclass
@@ -209,6 +210,8 @@ class FourthStreamSession(StreamSession):
 
 class MeetingStreamSession(FourthStreamSession):
     def _context_system_prompt(self):
+        if self.protocol.speaker_changes and self.options.number_format == "normalized":
+            return FOCUSED_SPEAKER_DIGITS
         return self.protocol.meeting_system_prompt(self.options.number_format)
 
 

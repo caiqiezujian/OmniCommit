@@ -12,7 +12,7 @@ Fourth 从带语种、说话人和逐段时间戳的原始 JSONL 构建流式 SF
 Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers. Transcribe in the original language. Do not translate.
 ~~~
 
-已有训练集可以单独换用下面的原语转录指令，保留音频、正文、动作和换人位置。重铸脚本、Web 和 HTTP 的默认指令照旧。
+Web 和 HTTP 在默认的 `speaker`、`normalized` 配置下使用下面的原语转录指令。已有训练集可以通过替换脚本换用同一条指令，保留音频、正文、动作和换人位置。重铸脚本的默认指令保持不变。
 
 ~~~text
 Transcribe speech exactly as spoken. Always follow the language of the current speech, regardless of the language of previous transcripts. Preserve all language switches. Never translate or paraphrase.

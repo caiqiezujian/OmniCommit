@@ -19,6 +19,7 @@ from fourth_asr.protocol import EOS, WAIT, get_protocol
 from fourth_asr.service_backend import read_export_protocol, validate_manifest
 from fourth_asr.service_session import FourthStreamOptions, FourthStreamSession
 from fourth_asr.service_web import create_app
+from fourth_asr.training_prompt import FOCUSED_SPEAKER_DIGITS
 
 
 class Recorder(ReplayBackend):
@@ -39,28 +40,49 @@ def start(ws, kind, **kwargs):
     assert ws.receive_json()["protocol"] == "fourth"
 
 
-def test_web_and_http_send_the_original_speaker_prompt():
+def test_web_and_http_send_the_migrated_sft_prompt():
     from fastapi.testclient import TestClient
     from fourth_asr.http_service import create_app as create_http_app
 
-    expected = {"role": "system", "content": (
-        "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
-        "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers."
-    )}
-    options = FourthStreamOptions(protocol="speaker", number_format="normalized")
+    class PromptRecorder(ReplayBackend):
+        def __init__(self):
+            super().__init__([WAIT, WAIT, WAIT])
+            self.prompts = []
+
+        def generate(self, messages, audios):
+            self.prompts.append([m for m in messages if m["role"] == "system"])
+            return super().generate(messages, audios)
+
+    expected = {"role": "system", "content": FOCUSED_SPEAKER_DIGITS}
+    options = FourthStreamOptions(enable_recovery=True, recovery_wait_turns=2, recovery_mode="merged_audio")
     pcm = bytes(32000)
-    web = Recorder([WAIT])
+    web = PromptRecorder()
     with TestClient(create_app(lambda: web, options)) as client, client.websocket_connect("/stream") as ws:
         start(ws, "microphone")
-        ws.send_bytes(pcm)
-        assert ws.receive_json()["action"] == "WAIT"
-        assert web.messages[0] == expected
+        for _ in range(2):
+            ws.send_bytes(pcm)
+            assert ws.receive_json()["action"] == "WAIT"
+        assert web.prompts == [[expected]] * 3  # Both live turns and the independent WAIT review.
 
-    http = Recorder([WAIT])
+    http = PromptRecorder()
     with TestClient(create_http_app(lambda: http, options)) as client:
-        response = client.post("/v1/meetings/test/chunks", content=pcm, headers={"Content-Type": "audio/pcm"})
+        response = client.post("/v1/meetings/test/chunks", content=pcm * 2, headers={"Content-Type": "audio/pcm"})
         assert response.status_code == 200
-        assert http.messages[0] == expected
+        assert http.prompts == [[expected]] * 3
+
+
+@pytest.mark.parametrize("protocol,number_format", [
+    ("speaker", "verbatim"), ("explicit", "normalized"), ("plain", "normalized"),
+])
+def test_meetings_keep_alternative_protocol_instructions(protocol, number_format):
+    from fourth_asr.http_service import HTTPStreamSession
+    from fourth_asr.service_session import WebStreamSession
+
+    options = FourthStreamOptions(protocol=protocol, number_format=number_format)
+    for session_type in (WebStreamSession, HTTPStreamSession):
+        backend = Recorder([WAIT])
+        session_type(backend, options).step(np.zeros(16000, dtype=np.float32))
+        assert backend.messages[0]["content"] == get_protocol(protocol).meeting_system_prompt(number_format)
 
 
 @pytest.mark.parametrize("kind", ["microphone", "system"])
