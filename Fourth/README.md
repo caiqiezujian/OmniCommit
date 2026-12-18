@@ -12,14 +12,23 @@ Fourth 从带语种、说话人和逐段时间戳的原始 JSONL 构建流式 SF
 Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers. Transcribe in the original language. Do not translate.
 ~~~
 
-已有训练集可以单独更新。以如下文件路径为例：
+已有训练集可以单独换用下面的原语转录指令，保留音频、正文、动作和换人位置。重铸脚本、Web 和 HTTP 的默认指令照旧。
 
-~~~bash
-cd /data/yb/Code/OmniCommit
-python Fourth/Data-Scripts/replace_sft_prompt.py datasets/fourth_merged_1s_v2/train.1000ms.jsonl --in-place
+~~~text
+Transcribe speech exactly as spoken. Always follow the language of the current speech, regardless of the language of previous transcripts. Preserve all language switches. Never translate or paraphrase.
+
+Use <|DIRECT|> for new text and <|WAIT|> when no text is ready. Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers.
 ~~~
 
-脚本只替换以 `Use digits for numbers.` 结尾的旧版完整 Fourth speaker 指令。终端汇总中的 `replaced` 是本次替换数，`already_current` 是原本就已更新的条数，`other_prompts` 是使用其他指令的条数。原地更新在同目录写临时文件，整份处理成功后一次替换，运行时需留出约一份 JSONL 的可用空间。训练继续使用原文件路径和原 token 清单，SFT 按 JSONL 中的指令编码。需要另存时可将 `--in-place` 改为 `--output 新文件.jsonl`，若源文件带有同名 `.tokens.txt`，会一并复制。
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u Data-Scripts/replace_sft_prompt.py datasets/sft90_gspo10_1128/residual_20000/train/train.1000ms.jsonl
+python3 SFT-Scripts/check_sft.py datasets/sft90_gspo10_1128/residual_20000/train/prompt_v3/train.1000ms.jsonl --rows 100
+~~~
+
+脚本逐行匹配两版旧的完整 speaker 指令，分别以 `Use digits for numbers.` 和 `Do not translate.` 结尾。终端汇总中的 `replaced` 表示本次替换数，`already_current` 表示已是新版，`other_prompts` 表示原样保留的其他指令。若 `other_prompts` 大于零，训练前请确认这些指令符合预期。
+
+默认写入输入文件旁的 `prompt_v3/`，文件名保持不变。脚本会复制配套的 token 清单，纯 speaker 数字规范化数据缺清单时会补齐。同目录有 `turns.jsonl` 时，先核对每行原始校验值，再同步写出新索引。如果手工拼接的最终训练集和该索引无关，加 `--no-turns` 跳过索引。可以用 `--output 新目录/train.jsonl` 自选输出位置，或用 `--in-place` 在校验通过后替换原文件。请预留一份训练集和索引的磁盘空间。**换指令后，用新文件重新构建 packing cache。**
 
 ### 从两个静音目录全量构建一份 1 秒 SFT 文件
 
