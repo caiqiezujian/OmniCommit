@@ -1,7 +1,7 @@
 """CER-led trajectory rewards for Fourth streaming ASR."""
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from math import ceil, isclose
 import unicodedata
@@ -15,7 +15,7 @@ from .sentence_boundaries import sentence_boundary_errors
 from .switch_quality import disjoint_script_metrics, switch_quality_metrics
 
 SWITCH_HEAD = 3
-REWARD_VERSION = "fourth_boundary_v2"
+REWARD_VERSION = "fourth_span_v3"
 
 
 @dataclass(frozen=True)
@@ -118,6 +118,22 @@ def _edits(ref, hyp, commit_times, onsets, offsets, duration):
     return operations[::-1]
 
 
+def _group_substitutions(operations):
+    """Keep a variable-length substitution out of the next correct span.
+
+    One English word replaced with two Han characters can align as SUB, INS,
+    MATCH. The insertion belongs to the replacement for local diagnostics,
+    not to the following matched word. The global edit distance is unchanged.
+    """
+    replaced = None
+    for op, i, j in operations:
+        if op == "ins" and replaced is not None:
+            i = replaced
+        else:
+            replaced = i if op == "sub" else None
+        yield op, i, j
+
+
 def _changed_spans(spans, reference_text):
     """Use language changes only; suppress repeated tags and speaker-only transitions."""
     if not spans:
@@ -155,6 +171,9 @@ def _anchors(task, ref):
     starts = {unit.start: n for n, unit in enumerate(ref)}
     ends = {unit.end: n for n, unit in enumerate(ref)}
     onsets, offsets = {}, {}
+    span_first = task.get("timing_mode") == "span-first"
+    grid = [chunk["end_seconds"] for chunk in task["chunks"]]
+    covered = 0.
     duration_ms = task["duration_seconds"] * 1000
     # A switch anchors the earliest possible speech of the new span. Without
     # word-level timing, it cannot tell us when a word in that span completed.
@@ -175,15 +194,68 @@ def _anchors(task, ref):
         if (any(t is not None and not 0 <= t <= duration_ms + .001 for t in (begin, end))
                 or (begin is not None and end is not None and begin >= end)):
             raise ValueError("alignment times outside audio")
+        if span_first:
+            if begin is None or end is None:
+                raise ValueError("span-first requires both alignment endpoints")
+            # A nested interjection cannot be released before the preceding
+            # transcript. Do not charge a delay while waiting for that prefix.
+            covered = max(covered, end)
         parts = _units(text[lo:hi])
         if not parts:
             continue
         first, last = starts.get(lo + parts[0].start), ends.get(lo + parts[-1].end)
+        if span_first:
+            # The whole anchor cannot possibly precede its first audio sample.
+            # Only its final unit has an actual completion time. Earlier words
+            # may stream as soon as speech begins, without interpolated times.
+            earliest = grid[min(bisect_right(grid, begin / 1000), len(grid) - 1)]
+            for i in range(bisect_left(unit_starts, lo), bisect_left(unit_starts, hi)):
+                onsets[i] = earliest
+            if last is not None:
+                offsets[last] = covered / 1000
+                onsets[last] = max(earliest, end / 1000)
+            continue
         if first is not None and begin is not None:
             onsets[first] = max(onsets.get(first, 0.), begin / 1000)
         if last is not None and end is not None:
             offsets[last] = end / 1000
     return onsets, offsets
+
+
+def _switch_recovery(task, changes, ref, hyp, operations, hypothesis):
+    """Diagnostic only: exact source retention, then recovery after a miss.
+
+    Compare whole timed pieces, never a guessed cut inside a mixed parent or
+    lexical word. Reuse local CER so punctuation and numbers are handled in
+    exactly the same way as the language score.
+    """
+    first_count = correct = opportunities = recovered = 0
+    alignment = task.get("alignment") or []
+    starts = [unit.start for unit in ref]
+    for lo, hi in changes:
+        results = []
+        for anchor in alignment:
+            a, b = anchor["char_start"], anchor["char_end"]
+            if b <= lo or not any(ch.isalpha() for ch in anchor["text"]):
+                continue
+            if a < lo or b > hi:
+                break
+            left, right = bisect_left(starts, a), bisect_left(starts, b)
+            if (left and ref[left - 1].end > a) or (right and ref[right - 1].end > b):
+                break
+            metrics = local_switch_cer(task["reference_text"], ref, hyp, [(a, b)],
+                                       operations, hypothesis=hypothesis)
+            results.append(metrics["switch_cer"] == 0.)
+            if results[0] or len(results) == 2:
+                break
+        if results:
+            first_count += 1
+            correct += results[0]
+        if len(results) == 2:
+            opportunities += 1
+            recovered += results[1]
+    return dict(switch_first_spans=first_count, switch_first_correct=correct,
+                switch_recovery_opportunities=opportunities, switch_next_recovered=recovered)
 
 
 def _parse_turns(task, turns):
@@ -220,6 +292,9 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
         raise ValueError("expected quality or quality_latency reward mode")
     if type(switch_grace_turns) is not int or not 0 <= switch_grace_turns <= 4:
         raise ValueError("switch_grace_turns must be an integer in 0..4")
+    span_first = task.get("timing_mode") == "span-first"
+    if span_first:
+        switch_grace_turns = min(1, switch_grace_turns)
     reason, pieces, char_ends, commit_times = _parse_turns(task, turns)
     if reason:
         return {"valid": False, "reason": reason, "reward": -3.0,
@@ -255,13 +330,17 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
     timed = mode == "quality_latency"
     operations = _edits(ref, hyp, emitted_at, onsets if timed else {}, offsets if timed else {},
                         task["duration_seconds"])
+    if span_first:
+        operations = list(_group_substitutions(operations))
     costs = [0] * len(ref)
     deleted = set()
-    matches = {}
+    matches, started_at = {}, {}
     subs = inserts = 0
     for op, i, j in operations:
         if op == "match":
             matches[i] = emitted_at[j]
+            if span_first:
+                started_at[i] = commit_times[bisect_left(char_ends, hyp[j].start + 1)]
         else:
             if i >= 0:
                 costs[i] += 1
@@ -289,12 +368,14 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
     switch_error = sum(local_errors) / max(1, len(local_errors))
     switch_content = switch_quality_metrics(ref, hyp, changes, operations)
     local_cer = local_switch_cer(text, ref, hyp, changes, operations, hypothesis=hypothesis)
+    recovery = _switch_recovery(task, changes, ref, hyp, operations, hypothesis) if span_first else {}
     speakers, attributed_units = speaker_metrics(task, ref, hyp, operations, speaker_offsets, return_details=True)
     timing = timing_metrics(ref, changes,
                             task.get("speaker_changes", []) if task.get("speaker_scorable") else [],
                             [c["end_seconds"] for c in task["chunks"]], onsets, offsets, matches,
                             grace_turns=switch_grace_turns, head_units=SWITCH_HEAD,
-                            attributed_units=attributed_units, alignment=task.get("alignment") or [])
+                            attributed_units=attributed_units, alignment=task.get("alignment") or [],
+                            span_first=span_first, started_at=started_at)
     scripts = disjoint_script_metrics(ref, hyp, operations)
     boundaries = sentence_boundary_errors(text, hypothesis, ref, hyp, operations,
                                          trusted=task.get("punctuation_trusted", True),
@@ -312,10 +393,16 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
     runs = scripts["script_mismatch_runs"]
     # A translated switch can trigger both detectors for the same words.
     language_penalty = .90 * max(switch_content["switch_content_error"], local_cer["switch_cer_cost"], runs / (1 + runs))
-    reward = quality - .40 * switch_error - .20 * short_dels / max(1, short_count)
     speaker_attribution_penalty = .40 * speakers["speaker_attribution_error"]
     speaker_penalty = .40 * speakers["speaker_error"] + speaker_attribution_penalty
-    reward -= language_penalty + punctuation_penalty + speaker_penalty
+    if span_first:
+        # A single lost opening can register as a deletion, a failed switch,
+        # a missing marker and wrong ownership. Keep the strongest local signal.
+        language_penalty = max(language_penalty, .40 * switch_error, .20 * short_dels / max(1, short_count))
+        local_penalty = max(language_penalty, speaker_penalty)
+    else:
+        local_penalty = language_penalty + speaker_penalty + .40 * switch_error + .20 * short_dels / max(1, short_count)
+    reward = quality - local_penalty - punctuation_penalty
     # A bounded latency deduction, gated by *both* overall and local quality.
     # No latency bonus for translating, dropping a switch, or losing a speaker.
     quality_gate = max(0., 1 - cer["cer"]) * (1 - max(
@@ -326,7 +413,9 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
         # Even a maximally stalled exact transcript must not lose to one
         # character error just because the erroneous candidate is fast.
         latency_penalty = min(.10, .5 / max(1, cer["reference_characters"])) * quality_gate * timing["timing_cost"]
-        reward -= latency_penalty + .10 * timing["early_units"] / max(1, len(onsets))
+        reward -= latency_penalty
+        if not span_first:
+            reward -= .10 * timing["early_units"] / max(1, len(onsets))
     if ref and not matches and cer["cer"] >= .5:
         # No exact lexical coverage plus large character error: unrelated
         # output must not gain from merely containing letters in common.
@@ -345,7 +434,8 @@ def score_trajectory(task, turns, mode="quality_latency", *, switch_grace_turns=
         "substitutions": subs, "deletions": len(deleted), "insertions": inserts,
         "error_rate": error_rate, "switch_segments": len(windows), "switch_error_rate": switch_error,
         "short_switch_segments": short_count, "short_switch_deletions": short_dels,
-        **cer, **local_cer, **speakers, **switch_content, **scripts, **boundaries, **timing,
+        **cer, **local_cer, **speakers, **switch_content, **scripts, **boundaries, **timing, **recovery,
+        "local_penalty": local_penalty,
         "language_penalty": language_penalty, "punctuation_penalty": punctuation_penalty,
         "punctuation_cost": punctuation_cost, "speaker_attribution_penalty": speaker_attribution_penalty,
         "speaker_penalty": speaker_penalty, "latency_penalty": latency_penalty, "quality_gate": quality_gate,

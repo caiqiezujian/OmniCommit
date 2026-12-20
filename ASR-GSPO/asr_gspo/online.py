@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from .audio import encode_chunk_ref
-from .protocol import EOS, WAIT, initial_messages, parse_reply, total_turns
+from .protocol import EOS, WAIT, initial_messages, parse_reply, total_turns, valid_initial_messages
 from .reward import score_trajectory
 
 
@@ -75,7 +75,7 @@ class ASRStreamHooks:
                 raise ValueError("Unknown end_policy")
             if self.max_turns is not None and total_turns(task) > self.max_turns:
                 raise ValueError(f"{task['id']} requires {total_turns(task)} turns")
-            if req.messages != initial_messages() or req.audios != refs[:1] or req.images or req.videos:
+            if not valid_initial_messages(req.messages, task) or req.audios != refs[:1] or req.images or req.videos:
                 raise ValueError("First observation must be the Fourth prompt with only the first chunk")
             # Keep references, switch/CTC annotations and future transcripts out
             # of the actor request. The trainer supplies its original asr_task
@@ -171,6 +171,8 @@ def score_batch(completions, asr_task, rollout_infos, *, mode, log_dir=None, swi
         scores.append(score["reward"])
         if log_dir:
             records.append({"task_id": task["id"], "mode": mode, "turns": turns,
+                            "gspo_line": task.get("gspo_line"), "timestamp_line": task.get("timestamp_line"),
+                            "timing_mode": task.get("timing_mode", "aligned"),
                             "invalid_reason": invalid_reason, **score})
     if records:
         path = Path(log_dir) / f"rollouts-rank{os.environ.get('RANK', '0')}-pid{os.getpid()}.jsonl"

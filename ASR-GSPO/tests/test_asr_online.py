@@ -50,6 +50,19 @@ class TestOnline(unittest.TestCase):
     def start(self):
         asyncio.run(self.scheduler.on_trajectory_start([self.req]))
 
+    def test_old_prepared_speaker_prompt_is_updated_before_rollout(self):
+        old = ("Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
+               "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers.")
+        self.req.messages[0]["content"] = old
+        self.start()
+        self.assertEqual(self.req.messages[0], initial_messages()[0])
+        self.assertIn("Never translate or paraphrase.", self.req.messages[0]["content"])
+
+        self.req = request(self.task)
+        self.req.messages[0]["content"] = old + " Translate into English."
+        with self.assertRaisesRegex(ValueError, "First observation"):
+            self.start()
+
     def submit(self, text, turn, reason="stop"):
         output = choice(text, reason)
         self.req.messages.append({"role": "assistant", "content": text})

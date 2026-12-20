@@ -7,8 +7,9 @@ import json
 import math
 from pathlib import Path
 
+from asr_gspo.metrics import SPAN_FIELDS, span_metrics
+from asr_gspo.protocol import EOS, initial_messages, parse_reply, total_turns, valid_initial_messages
 from asr_gspo.reward import REWARD_VERSION, _changed_spans, score_trajectory
-from asr_gspo.protocol import EOS, parse_reply, total_turns
 
 
 def read_jsonl(path):
@@ -21,12 +22,18 @@ def read_jsonl(path):
                     raise ValueError(f"{path} line {n}: {exc}") from exc
 
 
+def _check_prompt(row, task):
+    if not valid_initial_messages(row["messages"], task):
+        raise ValueError(f"{task['id']}: unexpected Fourth prompt or first observation")
+
+
 def model_turns(backend, row, task):
     import soundfile as sf
     from asr_gspo.audio import encode_chunk_ref, materialize_chunk_refs
     from fourth_asr.runtime.streaming import ContextBudgetError, GenerationTruncated
 
-    messages = [dict(row["messages"][0])]
+    _check_prompt(row, task)
+    messages = [initial_messages()[0]]
     audios, turns = [], []
     for ix in range(total_turns(task)):
         eof = ix == len(task["chunks"])
@@ -86,7 +93,9 @@ def eval_cases(args):
     # vLLM profiles these audiovisual limits once when creating the engine.
     max_rounds, max_input = 0, 0.
     for row in itertools.islice(read_jsonl(args.dataset), args.limit):
-        chunks = json.loads(row["asr_task"])["chunks"]
+        task = json.loads(row["asr_task"])
+        _check_prompt(row, task)  # Reject stale manifests before allocating the model.
+        chunks = task["chunks"]
         max_rounds = max(max_rounds, len(chunks))
         max_input = max(max_input, max(c["input_seconds"] for c in chunks))
     if not max_rounds:
@@ -113,8 +122,9 @@ def percentile(histogram, quantile):
 def summarize(group, waits, switch_waits):
     def ratio(a, b):
         return group[a] / group[b] if group[b] else None
-    return {"cases": group["cases"], "invalid": group["invalid"],
+    return {"cases": group["cases"], "invalid": group["invalid"], **span_metrics(group),
             "mean_reward": ratio("reward", "cases"),
+            "mean_valid_local_penalty": ratio("local_penalty", "valid"),
             "valid_cer": ratio("character_errors", "reference_characters"),
             "reference_characters": group["reference_characters"],
             "speaker_missed_changes": group["speaker_missed_changes"],
@@ -160,8 +170,12 @@ def summarize(group, waits, switch_waits):
 
 def evaluation_groups(task):
     """Keep dataset buckets and add exclusive switch cohorts for comparison."""
-    language = bool(_changed_spans(task.get("spans"), task["reference_text"]))
-    speaker = bool(task.get("speaker_scorable") and task.get("speaker_changes"))
+    # In span-first data the marker target can mean either kind of switch.
+    # Explicitly empty physical boundaries must not fall back to the marker list.
+    language = bool(task["language_changes"] if "language_changes" in task else
+                    _changed_spans(task.get("spans"), task["reference_text"]))
+    speaker = bool(task.get("physical_speaker_changes",
+                            task.get("speaker_scorable") and task.get("speaker_changes")))
     cohort = ("both" if language and speaker else "language_only" if language
               else "speaker_only" if speaker else "none")
     return tuple(dict.fromkeys(("all", task["bucket"], "boundary/" + cohort)))
@@ -173,6 +187,7 @@ def evaluate(args):
     groups = defaultdict(Counter)
     waits = defaultdict(Counter)
     switch_waits = defaultdict(Counter)
+    grace_turns = defaultdict(set)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # Keep completed trajectories if a long GPU run is interrupted.
     summary_file = args.output.with_suffix(args.output.suffix + ".summary.json")
@@ -188,8 +203,11 @@ def evaluate(args):
             output.flush()
             for key in evaluation_groups(task):
                 group = groups[key]
+                grace_turns[key].add(result["switch_grace_turns"])
                 group.update(cases=1, reward=result["reward"], invalid=int(not result["valid"]))
                 if result["valid"]:
+                    group.update(valid=1, local_penalty=result["local_penalty"])
+                    group.update({field: result.get(field, 0) for field in SPAN_FIELDS})
                     waits[key].update(result["extra_wait_ms_histogram"])
                     switch_waits[key].update(result["switch_extra_wait_ms_histogram"])
                     group.update({name: result[name] for name in (
@@ -212,8 +230,12 @@ def evaluate(args):
     if not groups:
         raise ValueError("No candidates evaluated")
     report = {key: summarize(group, waits[key], switch_waits[key]) for key, group in groups.items()}
-    for group in report.values():
-        group.update(reward_version=REWARD_VERSION, switch_grace_turns=getattr(args, "switch_grace_turns", 1))
+    for key, group in report.items():
+        # Span-first clamps the configured grace to one round. Mixed manifests
+        # can have different effective values, preserved in each trace score.
+        values = grace_turns[key]
+        group.update(reward_version=REWARD_VERSION,
+                     switch_grace_turns=next(iter(values)) if len(values) == 1 else None)
     summary_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return report

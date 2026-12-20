@@ -33,7 +33,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("output", help="New run directory, or existing run with --resume-from")
     p.add_argument("--reward-mode", choices=("quality", "quality_latency"), default="quality_latency")
     p.add_argument("--switch-grace-turns", type=int, default=1, choices=range(5),
-                   help="Scorer-only confirmation allowance at a true language/speaker boundary; never forces WAIT")
+                   help="Scoring allowance at a language change (legacy aligned also considers speaker changes)")
+    p.add_argument("--require-span-first", action="store_true", help="Require the timed 1-second GSPO split")
     p.add_argument("--gpu-ids", default=os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3"),
                    help="Four or eight distinct local GPU IDs; eight GPUs with G8/micro2 require global batch >=64")
     p.add_argument("--group-size", type=int, default=8)
@@ -67,7 +68,10 @@ def parser() -> argparse.ArgumentParser:
                    help="Log multi-turn collective/generation progress every N rounds (also first, idle, and final rounds)")
     p.add_argument("--resume-from", help="Native Megatron adapter checkpoint including optimizer/RNG; not HF merged weights")
     p.add_argument("--swift-source", help="Optional local audited ms-swift source checkout")
-    p.add_argument("--dry-run", action="store_true", help="Print only: no file writes, scoring, or GPU use")
+    preview = p.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="Print only: no file writes, scoring, or GPU use")
+    preview.add_argument("--check-only", action="store_true", help="Validate framework, weights and dataset without launching torchrun")
+    preview.add_argument("--check-data", action="store_true", help="Validate only the dataset and batch layout on CPU")
     return p
 
 
@@ -96,6 +100,8 @@ def validate_options(a: argparse.Namespace) -> None:
         raise ValueError("GSPO requires at least two candidates per group")
     if type(a.switch_grace_turns) is not int or not 0 <= a.switch_grace_turns <= 4:
         raise ValueError("switch-grace-turns must be in 0..4")
+    if a.require_span_first and a.switch_grace_turns > 1:
+        raise ValueError("span-first supports at most one language confirmation turn")
     generation_batch = a.global_batch_size * a.steps_per_generation
     if generation_batch % a.group_size:
         raise ValueError("global-batch-size * steps-per-generation must be divisible by group-size")
@@ -220,6 +226,7 @@ def hash_file(path: Path) -> str:
 
 def validate_framework(swift_source=None):
     """Verify the hooks actually used by this recipe before torchrun spawns workers."""
+    from asr_gspo.rollout_sync import validate_rollout_sync_source
     if swift_source:
         swift = Path(swift_source) / "swift"
     else:
@@ -240,12 +247,82 @@ def validate_framework(swift_source=None):
         code = file.read_text(encoding="utf-8") if file.is_file() else ""
         if any(fragment not in code for fragment in required):
             raise ValueError(f"Incompatible Swift source at {file}; FLEX GSPO uses {AUDITED_SWIFT_COMMIT}")
+        if relative.endswith("rollout_mixin.py"):
+            validate_rollout_sync_source(code)
+
+
+def validate_span_task(task):
+    """Reject stale, incomplete or mixed-format supervision before loading the model."""
+    if task.get("timing_mode") != "span-first" or task.get("end_policy") != "eof":
+        raise ValueError("expected span-first 1 s GSPO data with EOF. Run run_gspo.sh prepare")
+    duration = task["duration_seconds"]
+    if not math.isfinite(duration) or duration <= 0 or len(task["chunks"]) != math.ceil(duration):
+        raise ValueError("unexpected 1 s chunk count")
+    for i, chunk in enumerate(task["chunks"]):
+        end = min(i + 1, duration)
+        if (chunk["start_seconds"] != i or chunk["end_seconds"] != end
+                or not math.isclose(chunk["input_seconds"], max(0.5, end - i), abs_tol=1e-8)):
+            raise ValueError(f"invalid 1 s chunk or tail padding at turn {i+1}")
+    reference = task["reference_text"]
+    offset = 0
+    for span in task["alignment"]:
+        start, end = span["char_start"], span["char_end"]
+        if (start != offset or not start < end <= len(reference) or span["text"] != reference[start:end]
+                or not 0 <= span["start_ms"] < span["end_ms"] <= duration * 1000 + .001):
+            raise ValueError(f"invalid text/time alignment at character {offset}")
+        offset = end
+    if not offset or offset != len(reference):
+        raise ValueError("missing or incomplete reference alignment")
+    boundaries = sorted(set(task["language_changes"]) | set(task["physical_speaker_changes"]))
+    if task["speaker_changes"] != boundaries or any(not 0 < pos < offset for pos in boundaries):
+        raise ValueError("SPK_CHANGE targets disagree with language/speaker boundaries")
+
+
+def validate_dataset(a: argparse.Namespace) -> dict:
+    from asr_gspo.audio import encode_chunk_ref
+    from asr_gspo.protocol import total_turns, valid_initial_messages
+    digest, count = hashlib.sha256(), 0
+    timing_modes, timed_tasks = Counter(), 0
+    print("[preflight] Checking prepared rows without decoding waveforms", flush=True)
+    with Path(a.dataset).open("rb") as manifest:
+        for n, raw in enumerate(manifest, 1):
+            digest.update(raw)
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+                task = json.loads(row["asr_task"])
+                msgs = row["messages"]
+                if task.get("protocol") != "fourth_speaker_v1":
+                    raise ValueError("Re-prepare data with the Fourth GSPO preparer")
+                if not valid_initial_messages(msgs, task) or row.get("audios") != [encode_chunk_ref(task, 0)]:
+                    raise ValueError("expected Fourth prompt and first audio chunk only")
+                if a.require_span_first or task.get("timing_mode") == "span-first":
+                    validate_span_task(task)
+                chunks = task["chunks"]
+                if not chunks or total_turns(task) > a.max_turns:
+                    raise ValueError("task turn count exceeds --max-turns or input is empty")
+                if any(c["input_seconds"] > a.max_chunk_seconds + 1e-8 for c in chunks):
+                    raise ValueError("chunk exceeds --max-chunk-seconds")
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+                raise ValueError(f"{a.dataset} line {n}: {exc}") from exc
+            count += 1
+            timing_modes[task.get("timing_mode", "aligned")] += 1
+            timed_tasks += any(unit.get("end_ms") is not None for unit in task.get("alignment", []))
+    if count < a.global_batch_size * a.steps_per_generation // a.group_size:
+        raise ValueError("Dataset too small for one complete generation batch")
+    draws = a.global_batch_size * a.train_iters // a.group_size
+    print(f"[训练规模] 可用 {count:,} 条，计划 {a.train_iters:,} 步，约抽取 {draws:,} 条次，"
+          f"生成 {a.global_batch_size * a.train_iters:,} 条候选轨迹。", flush=True)
+    print(f"[preflight] timing_modes={dict(timing_modes)} tasks_with_end_timing={timed_tasks}/{count}", flush=True)
+    if not timed_tasks and a.reward_mode == "quality_latency":
+        print("[preflight] No completion timing: CER/language/speaker/punctuation rewards are active; "
+              "latency penalties and switch grace have no effect on these tasks.", flush=True)
+    return {"sha256": digest.hexdigest(), "tasks": count, "timing_modes": dict(timing_modes), "timed_tasks": timed_tasks}
 
 
 def validate_local_inputs(a: argparse.Namespace) -> dict:
     from finalize_export import verify_weights
-    from asr_gspo.audio import encode_chunk_ref
-    from asr_gspo.protocol import initial_messages, total_turns
     from fourth_asr.service_backend import detect_model_protocol, validate_manifest
     from transformers import AutoTokenizer
 
@@ -269,35 +346,7 @@ def validate_local_inputs(a: argparse.Namespace) -> dict:
             ) from exc
         raise
     verify_weights(model, token_manifest["token_ids"].values())
-    expected_messages = initial_messages()
-    digest, count = hashlib.sha256(), 0
-    timing_modes, timed_tasks = Counter(), 0
-    print("[preflight] Checking prepared rows without decoding waveforms", flush=True)
-    with Path(a.dataset).open("rb") as manifest:
-        for n, raw in enumerate(manifest, 1):
-            digest.update(raw)
-            if not raw.strip():
-                continue
-            try:
-                row = json.loads(raw)
-                task = json.loads(row["asr_task"])
-                msgs = row["messages"]
-                if task.get("protocol") != "fourth_speaker_v1":
-                    raise ValueError("Re-prepare data with the Fourth GSPO preparer")
-                if msgs != expected_messages or row.get("audios") != [encode_chunk_ref(task, 0)]:
-                    raise ValueError("expected Fourth prompt and first audio chunk only")
-                chunks = task["chunks"]
-                if not chunks or total_turns(task) > a.max_turns:
-                    raise ValueError("task turn count exceeds --max-turns or input is empty")
-                if any(c["input_seconds"] > a.max_chunk_seconds + 1e-8 for c in chunks):
-                    raise ValueError("chunk exceeds --max-chunk-seconds")
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise ValueError(f"{a.dataset} line {n}: {exc}") from exc
-            count += 1
-            timing_modes[task.get("timing_mode", "aligned")] += 1
-            timed_tasks += any(a.get("end_ms") is not None for a in task.get("alignment", []))
-    if count < a.global_batch_size * a.steps_per_generation // a.group_size:
-        raise ValueError("Dataset too small for one complete generation batch")
+    manifest = validate_dataset(a)
     if a.swift_source and not (Path(a.swift_source) / "swift" / "cli" / "_megatron" / "rlhf.py").is_file():
         raise ValueError("--swift-source is not an ms-swift checkout with Megatron RLHF")
     if a.resume_from and not Path(a.resume_from).is_dir():
@@ -330,11 +379,7 @@ def validate_local_inputs(a: argparse.Namespace) -> dict:
     output = Path(a.output)
     if output.exists() and any(output.iterdir()) and not a.resume_from:
         raise ValueError("Output directory is nonempty. Choose a new directory or use --resume-from; nothing overwritten.")
-    print(f"[preflight] timing_modes={dict(timing_modes)} tasks_with_end_timing={timed_tasks}/{count}", flush=True)
-    if not timed_tasks and a.reward_mode == "quality_latency":
-        print("[preflight] No completion timing: CER/language/speaker/punctuation rewards are active; "
-              "latency penalties and switch grace have no effect on these tasks.", flush=True)
-    return {"sha256": digest.hexdigest(), "tasks": count, "timing_modes": dict(timing_modes), "timed_tasks": timed_tasks}
+    return manifest
 
 
 def run_identity(a: argparse.Namespace, manifest: dict) -> dict:
@@ -350,14 +395,15 @@ def run_identity(a: argparse.Namespace, manifest: dict) -> dict:
     model_metadata = {name: hash_file(model / name) for name in metadata_files if (model / name).is_file()}
     weights = {p.name: {"bytes": p.stat().st_size, "mtime_ns": p.stat().st_mtime_ns}
                for p in sorted(model.glob("*.safetensors"))}
-    ignored = {"output", "dataset", "resume_from", "dry_run", "gpu_ids", "master_port",
+    ignored = {"output", "dataset", "resume_from", "dry_run", "check_only", "check_data", "gpu_ids", "master_port",
                "save_steps", "dataset_num_proc", "rollout_log_every"}
     # Include train_iters: changing the LR decay horizon mid-run is not exact resume.
     settings = {k: v for k, v in vars(a).items() if k not in ignored}
     source_files = [ROOT / "swift_plugin.py", ROOT / "train_gspo.py", ROOT / "finalize_export.py",
                     *sorted((ROOT / "asr_gspo").glob("*.py"))]
     fourth = ROOT.parent / "Fourth" / "fourth_asr"
-    source_files.extend(fourth / name for name in ("training_audio.py", "chunk_refs.py", "protocol.py"))
+    source_files.extend(fourth / name for name in ("training_audio.py", "chunk_refs.py", "protocol.py",
+                                                  "training_prompt.py"))
     identity = {"schema": 1, "framework_commit": AUDITED_SWIFT_COMMIT, "model_path": str(model),
             # Physical device IDs may change; world size/DP may not change during exact resume.
             "parallelism": parallel_layout(a),
@@ -401,6 +447,9 @@ def main(argv=None):
                 "reward_version": REWARD_VERSION,
                 "switch_grace_turns": a.switch_grace_turns,
                 "prompts_per_generation": a.global_batch_size * a.steps_per_generation // a.group_size}
+        if a.check_data:
+            print(json.dumps(validate_dataset(a), indent=2), flush=True)
+            return 0
         print(json.dumps(plan, indent=2), flush=True)
         if a.dry_run:
             return 0
@@ -409,6 +458,9 @@ def main(argv=None):
         plan["data_summary"] = manifest
         plan["run_identity"] = run_identity(a, manifest)
         verify_resume_identity(a, plan["run_identity"])
+        if a.check_only:
+            print("[预检通过] 模型、框架和数据校验完成，未启动训练。", flush=True)
+            return 0
         output = Path(a.output)
         output.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")

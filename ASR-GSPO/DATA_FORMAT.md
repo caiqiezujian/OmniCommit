@@ -1,5 +1,16 @@
 # Fourth GSPO：一条录音、一条任务、在线八条轨迹
 
+## 新版 GSPO 分区
+
+[启动步骤](README.md)使用 run_gspo.sh prepare，读取 split/gspo.jsonl。分区行号和原始行号保存在 asr_task 的 gspo_line、timestamp_line 中。每条录音保留完整参考和末块，按 1 秒生成虚拟引用，最后附带 EOF。messages 只有统一的系统指令和第一个音频占位符，audios 只有第一块引用。后续由在线调度器追加音频。
+
+- timing_mode 为 span-first。优先读取 timestamps 的非空 spans，否则使用父段。文本必须能还原原文。无效非空 spans、时间越界或错位会记录到拒绝清单。
+- alignment 的每个区间有 start_ms、end_ms、text 及左闭右开的 char_start、char_end。字符偏移基于清理过的、已移除语种与人物标签的 reference_text。
+- language_changes 与 physical_speaker_changes 分别表示语种与真实说话人的变化。speaker_changes 是输出标记的目标位置，取两者并集。只有语种变化可以获得确认宽限。
+- span_counts 记录带子段的父段数、无子段的父段数及细时间戳数。输出不含预制的候选答案，8 个候选均由训练中的模型生成。
+
+以下保留旧版 tail-only 和 aligned 实验的输入示例。
+
 ## 1. 原始输入
 
 使用用户现有的 `audios + messages + output + timestamps + tags` 文件即可。完整识别参考只取 messages 中的 assistant.content，不重新拼接 output.segments，不受旧 WAIT/DIRECT 策略约束。旧段落重分配空格不能改写完整参考正文。
@@ -77,7 +88,7 @@ bash 01_prepare.sh filtered.jsonl --output tasks.jsonl --chunk-ms 1000 --tail-po
 ~~~json
 {
   "messages":[
-    {"role":"system","content":"Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers."},
+    {"role":"system","content":"Transcribe speech exactly as spoken. Always follow the language of the current speech, regardless of the language of previous transcripts. Preserve all language switches. Never translate or paraphrase.\n\nUse <|DIRECT|> for new text and <|WAIT|> when no text is ready. Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers."},
     {"role":"user","content":"<audio>"}
   ],
   "audios":["omnicommitaudio:v1:机器生成的第一块引用"],

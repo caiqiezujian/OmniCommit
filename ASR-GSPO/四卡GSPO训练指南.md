@@ -2,7 +2,7 @@
 
 沿用原 FLEX-GSPO 容器和虚拟环境，不自动划分验证集。使用 Fourth 合并 SFT HF 模型。正文取原始 messages 中的完整 assistant.content；语种和说话人标签留在评分侧，旧 output 的 DIRECT/WAIT 不作为新轨迹答案。下面模型路径是需替换的示例，数据使用此前提供的原始带时间戳文件，无需先做语义合并。
 
-当前奖励版本 `fourth_boundary_v2`。本指南采用“检查末尾标点和最后 end，再以 keep + tail-only 准备任务”的策略。该批数据优化全文 CER、局部语种、换人及断句质量；最后时间戳仅用于预筛选，不伪造逐词或切换延迟奖励。旧 tasks 不当作本次 tail-only 数据，重新准备到新目录。新奖励实验从 Fourth SFT 开始，不续接旧奖励 run 的优化器。
+**新版 10% 原始时间戳分区请直接按 [README 启动步骤](README.md) 运行。** 当前评分版本 fourth_span_v3，新任务用 span-first。下文第 2～6 节保留了历史 tail-only 对照命令，这组命令不使用细时间戳。更换训练数据或奖励时从合并好的 SFT 模型开始新实验。
 
 ## 1. 环境
 

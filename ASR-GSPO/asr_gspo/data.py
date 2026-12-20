@@ -297,10 +297,10 @@ def _tail_projection(row, parts, info, chunk_ms, policy):
 def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy="keep", timing_mode="tail-only"):
     if not isinstance(row, dict):
         raise ValueError("Expected a JSON object")
-    if timing_mode not in ("tail-only", "aligned"):
-        raise ValueError("timing_mode must be tail-only or aligned")
-    if timing_mode == "tail-only" and tail_policy != "keep":
-        raise ValueError("tail-only timing requires --tail-policy keep; open-tail projection needs --timing-mode aligned")
+    if timing_mode not in ("tail-only", "aligned", "span-first"):
+        raise ValueError("timing_mode must be tail-only, aligned or span-first")
+    if timing_mode != "aligned" and tail_policy != "keep":
+        raise ValueError(f"{timing_mode} timing requires --tail-policy keep; open-tail projection needs --timing-mode aligned")
     if type(row.get("punctuation_trusted", True)) is not bool:
         raise ValueError("punctuation_trusted must be a JSON boolean")
     if row.get("kind") == "aligned_asr":
@@ -311,7 +311,13 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
     root = Path(audio_root)
     path = (root / paths[0]).resolve(strict=True)
     info = sf.info(str(path))
-    parts = transcript_parts(row)
+    duration_ms = 1000 * info.frames / info.samplerate
+    alignment = []
+    if timing_mode == "span-first":
+        from .span_first import prepare_spans
+        parts, alignment, span_counts = prepare_spans(row, duration_ms, chunk_ms)
+    else:
+        parts = transcript_parts(row)
     original_reference = "".join(p[2] for p in parts)
     # The final distilled DIRECT may omit a stop still present in the source.
     # Preserve source text; withhold only that uncertain terminal-stop reward.
@@ -326,7 +332,6 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
         else:
             spans.append(dict(text=body, lang=lang))
     reference = "".join(s["text"] for s in spans)
-    duration_ms = 1000 * info.frames / info.samplerate
     _check_audio_identity(row, path, root, duration_ms)
     if timing_mode == "aligned" and isinstance(row.get("alignment"), dict):
         _check_audio_identity(row["alignment"], path, root, duration_ms)
@@ -337,7 +342,8 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
     # not policy targets and their timestamps are not latency supervision. The
     # independent filter uses just the final endpoint when punctuation needs it.
     # Keep an opt-in path for experiments with validated word/semantic timing.
-    alignment = _alignment(row, original_reference, duration_ms) if timing_mode == "aligned" else []
+    if timing_mode == "aligned":
+        alignment = _alignment(row, original_reference, duration_ms)
     switches = _switches(row, original_reference, duration_ms) if timing_mode == "aligned" else []
     if removed is not None:
         def projected_offset(i):
@@ -355,13 +361,23 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
         # range. Do not invent a new acoustic end for its enclosing text span.
         alignment = [dict(a, end_ms=(None if a.get("end_ms") is not None and a["end_ms"] > effective_ms + .001 else a.get("end_ms")))
                      for a in alignment if a.get("start_ms") is None or a["start_ms"] < effective_ms]
-    attributed, speaker_changes, cursor, previous = [], [], 0, None
+    attributed, speaker_changes, language_changes, physical_changes = [], [], [], []
+    cursor, previous = 0, None
     for lang, speaker, body in parts:
         attributed.append(dict(text=body, lang=lang, speaker=speaker, char_start=cursor, char_end=cursor+len(body)))
         if body.strip():
-            if previous is not None and speaker != previous:
-                speaker_changes.append(cursor)
-            previous = speaker
+            if previous is not None:
+                old_lang, old_speaker = previous
+                speaker_changed = old_speaker is not None and speaker != old_speaker
+                if speaker_changed:
+                    physical_changes.append(cursor)
+                if lang != old_lang:
+                    language_changes.append(cursor)
+                # RecastProtocol uses one SPK_CHANGE for either transition.
+                # Earlier GSPO task modes only mark a physical speaker change.
+                if speaker_changed or (timing_mode == "span-first" and lang != old_lang):
+                    speaker_changes.append(cursor)
+            previous = lang, speaker
         cursor += len(body)
     bucket = row.get("bucket", "switch" if len(spans) > 1 else ("general" if reference else "stability"))
     if bucket not in ("general", "switch", "stability"):
@@ -381,6 +397,9 @@ def prepare_record(row, audio_root, chunk_ms=1000, max_turns=65, *, tail_policy=
                 speaker_scorable=bool(parts) and all(s is not None for _, s, body in parts if body.strip()),
                 punctuation_trusted=row.get("punctuation_trusted", True),
                 terminal_punctuation_trusted=terminal_trusted)
+    if timing_mode == "span-first":
+        task.update(language_changes=language_changes, physical_speaker_changes=physical_changes,
+                    span_counts=span_counts)
     if switches:
         task["switches"] = switches
     return dict(messages=initial_messages(), audios=[encode_chunk_ref(task, 0)],
