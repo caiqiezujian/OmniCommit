@@ -46,7 +46,8 @@ def create_app(backend_factory, options, *, max_sessions=1, auto_reference_facto
     http_mode = decode_policy == "http"
     default_seconds = options.chunk_seconds
     web_directory = Path(__file__).resolve().parents[1] / "web"
-    protocol_settings = {"action_protocol": options.protocol, "decode_policy": decode_policy}
+    protocol_settings = {"action_protocol": options.protocol, "decode_policy": decode_policy,
+                         "system_prompt": options.meeting_prompt}
     if http_mode:
         from .web_http_session import WebHTTPSession
         if options.context_policy != "window":

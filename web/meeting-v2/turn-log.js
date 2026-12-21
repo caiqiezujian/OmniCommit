@@ -465,13 +465,14 @@ class MeetingTurnLog {
     if (!g('logTrace')) return;
     const {ready, logError} = this.view;
     const pure = ready?.decode_policy === 'single_pass';
-    const trace = pure &&
-      (ready.session_id || ready.log_path || ready.system_prompt || logError);
+    const trace = ready?.system_prompt || (pure && (ready.session_id || ready.log_path || logError));
     g('waitFilter').textContent = pure ? '仅音频轮 WAIT' : '仅 WAIT';
     g('logStorage').textContent = pure
       ? '浏览器保存本地事件日志，回听音频仅在当前页面保留。服务端是否另存日志和音频以会话设置为准。'
       : '日志保存在当前浏览器。点开一条记录可查看完整字段。';
-    g('markedFilter').textContent = trace ? '仅诊断标记、换人与异常' : '仅换人、复核和拦截';
+    g('markedFilter').textContent = pure && trace ? '仅诊断标记、换人与异常' : '仅换人、复核和拦截';
+    g('logPrompt').hidden = !ready?.system_prompt;
+    g('logPromptText').textContent = ready?.system_prompt || '';
     g('logTrace').hidden = !trace;
     if (!trace) return;
     g('logSessionInfo').textContent = [
@@ -481,8 +482,6 @@ class MeetingTurnLog {
       ready.log_path && (ready.save_audio ? '保存音频' : '不保存音频'),
       logError && '日志异常 ' + logError,
     ].filter(Boolean).join(' · ');
-    g('logPrompt').hidden = !ready.system_prompt;
-    g('logPromptText').textContent = ready.system_prompt || '';
   }
 
   controls() {

@@ -28,6 +28,10 @@ class ASRStreamOptions(StreamOptions):
         if type(self.recovery_wait_turns) is not int or self.recovery_wait_turns < 1:
             raise ValueError("recovery_wait_turns must be a positive integer")
 
+    @property
+    def meeting_prompt(self):
+        return get_protocol(self.protocol).meeting_system_prompt(self.number_format)
+
 
 class ASRStreamSession(StreamSession):
     def __init__(self, backend, options=None, *, activity=None, silence_detector=None):
@@ -202,7 +206,7 @@ class ASRStreamSession(StreamSession):
 
 class MeetingStreamSession(ASRStreamSession):
     def _context_system_prompt(self):
-        return self.protocol.meeting_system_prompt(self.options.number_format)
+        return self.options.meeting_prompt
 
 
 class WebStreamSession(MeetingStreamSession):

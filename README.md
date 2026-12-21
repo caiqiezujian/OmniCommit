@@ -19,6 +19,16 @@ python3 -m pip install -r requirements-web.txt
 
 HTTP 默认在后台运行。需要在终端直接排查启动问题时，用 `bash start_http.sh --foreground`。两个服务在同一台机器上运行时，应分别配置端口，并预留各自加载模型所需的显存。使用本地 CA 时，客户端信任证书目录中的 `root-ca.crt` 后即可打开 HTTPS 页面。
 
+### 核对实际使用的系统提示词
+
+HTTP 和 Web 默认使用 `speaker`，与 Fourth 的 `FOCUSED_SPEAKER_DIGITS` 一致。三种协议都要求按当前语音的语言原样转录，保留语种切换，禁止翻译或改写。`explicit` 不要求换人标记，`plain` 直接输出正文，两者沿用各自的数字格式设置。
+
+更新代码后重启对应服务。Web 页面刷新后开启新会话，在「逐轮日志 → 系统提示词」查看本次指令。历史会话仍显示录制时的指令。两个服务的 `/health` 都返回 `system_prompt`，在 HTTP 默认端口可这样检查。
+
+```bash
+curl -fsS http://127.0.0.1:18892/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["system_prompt"])'
+```
+
 ### HTTP 推理速度对照
 
 新版 `http_config.sh` 配置了 `HTTP_ENFORCE_EAGER=false`，允许 vLLM 编译并使用 CUDA Graph。首次启动可能更慢，也可能需要更多显存。遇到编译失败或显存不足时，改为 `true` 再重启。旧配置缺少这一项时仍使用原来的 Eager 模式。直接指定模型路径会跳过配置文件，此时可传 `--no-enforce-eager` 试用加速。Web 的对应配置为 `WEB_ENFORCE_EAGER`。

@@ -36,32 +36,46 @@ def client_for(backend):
 
 def start(ws, kind, **kwargs):
     ws.send_json({"type": "start", "sample_rate": 16000, "source_kind": kind, **kwargs})
-    assert ws.receive_json()["protocol"] == "fourth"
+    ready = ws.receive_json()
+    assert ready["protocol"] == "fourth"
+    return ready
 
 
 @pytest.mark.parametrize("number_format", ["normalized", "verbatim"])
-def test_web_and_http_send_the_fixed_speaker_prompt(number_format):
+@pytest.mark.parametrize("protocol", ["speaker", "explicit", "plain"])
+def test_web_and_http_send_the_focused_prompt(protocol, number_format):
     from fastapi.testclient import TestClient
     from omnicommit_asr.http_service import create_app as create_http_app
 
-    expected = {"role": "system", "content": (
+    instruction = (
         "Transcribe speech exactly as spoken. Always follow the language of the current speech, "
         "regardless of the language of previous transcripts. Preserve all language switches. "
         "Never translate or paraphrase.\n\n"
-        "Use <|DIRECT|> for new text and <|WAIT|> when no text is ready. "
-        "Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers."
-    )}
-    options = ASRStreamOptions(protocol="speaker", number_format=number_format)
+    )
+    if protocol == "plain":
+        instruction += "Output new text directly and use <|WAIT|> when no text is ready. "
+    else:
+        instruction += "Use <|DIRECT|> for new text and <|WAIT|> when no text is ready. "
+    if protocol == "speaker":
+        instruction += "Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers."
+    else:
+        instruction += "Use digits for numbers." if number_format == "normalized" else "Preserve spoken numbers."
+    expected = {"role": "system", "content": instruction}
+    options = ASRStreamOptions(protocol=protocol, number_format=number_format)
     pcm = bytes(32000)
-    web = Recorder([WAIT])
-    with TestClient(create_app(lambda: web, options)) as client, client.websocket_connect("/stream") as ws:
-        start(ws, "microphone")
-        ws.send_bytes(pcm)
-        assert ws.receive_json()["action"] == "WAIT"
-        assert web.messages[0] == expected
+    for policy in ("single_pass", "http"):
+        web = Recorder([WAIT])
+        app = create_app(lambda: web, options, decode_policy=policy)
+        with TestClient(app) as client, client.websocket_connect("/stream") as ws:
+            assert client.get("/health").json()["system_prompt"] == instruction
+            assert start(ws, "microphone")["system_prompt"] == instruction
+            ws.send_bytes(pcm)
+            assert ws.receive_json()["action"] == "WAIT"
+            assert web.messages[0] == expected
 
     http = Recorder([WAIT, WAIT])
     with TestClient(create_http_app(lambda: http, options)) as client:
+        assert client.get("/health").json()["system_prompt"] == instruction
         for turn in (1, 2):
             response = client.post("/v1/meetings/test/chunks", content=pcm, headers={"Content-Type": "audio/pcm"})
             assert response.status_code == 200

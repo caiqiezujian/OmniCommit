@@ -134,6 +134,11 @@ test('JSONL retains the original diagnostic event, session and receipt time with
   assert.equal(diagnosticTurn.client_received_at, undefined);
   const previous = journal.currentId;
   const archived = output;
+  journal.start('microphone');
+  journal.append({type: 'ready', protocol: 'fourth', decode_policy: 'http', system_prompt: 'HTTP <|WAIT|>'});
+  assert.equal(field('logTrace').hidden, false);
+  assert.equal(field('logPrompt').hidden, false);
+  assert.equal(field('logPromptText').textContent, 'HTTP <|WAIT|>');
   for (const policy of ['http', undefined]) {
     journal.start('microphone');
     const event = {type: 'ready', protocol: 'fourth'};
@@ -142,6 +147,7 @@ test('JSONL retains the original diagnostic event, session and receipt time with
     journal.export(true);
     assert.deepEqual(output, [event]);
     assert.equal(field('logTrace').hidden, true);
+    assert.equal(field('logPromptText').textContent, '');
   }
   await journal.select(previous);
   journal.export(true);

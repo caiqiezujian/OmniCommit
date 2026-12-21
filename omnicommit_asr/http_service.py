@@ -1168,6 +1168,7 @@ def create_app(backend_factory, options, *, max_meetings=16, max_in_flight=8, re
                 "repeat_early_stop_count": getattr(backend, "repeat_early_stop_count", repeat_early_stop_count),
                 "max_context_tokens": getattr(backend, "max_context_tokens", None),
                 "action_protocol": options.protocol, "context_policy": options.context_policy,
+                "system_prompt": options.meeting_prompt,
                 "speaker_delay_enabled": speaker_delay_enabled, "speaker_delay_packets": int(speaker_delay_enabled),
                 "speaker_delay_max_packets": 2 if speaker_delay_enabled else 0,
                 "repetition_turns": repetition_turns,

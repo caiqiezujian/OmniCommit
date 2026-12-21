@@ -6,11 +6,17 @@ WAIT = "<|WAIT|>"
 DIRECT = "<|DIRECT|>"
 SPK_CHANGE = "<|SPK_CHANGE|>"
 EOS = "<end_of_audio>"
-SPEAKER_SYSTEM_PROMPT = (
+# Keep the speaker prompt byte-for-byte aligned with Fourth's FOCUSED_SPEAKER_DIGITS.
+# Other protocols share the language policy but must not request unsupported tokens.
+TRANSCRIPTION_INSTRUCTION = (
     "Transcribe speech exactly as spoken. Always follow the language of the current speech, "
     "regardless of the language of previous transcripts. Preserve all language switches. "
     "Never translate or paraphrase.\n\n"
-    f"Use {DIRECT} for new text and {WAIT} when no text is ready. "
+)
+DIRECT_INSTRUCTION = f"Use {DIRECT} for new text and {WAIT} when no text is ready."
+PLAIN_INSTRUCTION = f"Output new text directly and use {WAIT} when no text is ready."
+SPEAKER_SYSTEM_PROMPT = (
+    f"{TRANSCRIPTION_INSTRUCTION}{DIRECT_INSTRUCTION} "
     f"Insert {SPK_CHANGE} when the speaker or language changes. Use digits for numbers."
 )
 
@@ -43,8 +49,8 @@ class ASRProtocol:
             raise ValueError("number_format must be verbatim or normalized")
         if self.speaker_changes:
             return SPEAKER_SYSTEM_PROMPT
-        action = f" Begin new text with {self.prefix}." if self.prefix else ""
-        return f"Transcribe new speech in its original language.{action} Emit {WAIT} if nothing is ready. {numbers[number_format]}"
+        action = DIRECT_INSTRUCTION if self.prefix else PLAIN_INSTRUCTION
+        return f"{TRANSCRIPTION_INSTRUCTION}{action} {numbers[number_format]}"
 
     def parse_reply(self, reply):
         """Return exact new text, or an empty string for a standalone WAIT."""
