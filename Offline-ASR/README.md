@@ -28,6 +28,29 @@ bash run.sh train
 
 训练输出默认写入 `outputs/offline-sft/` 下由框架创建的版本目录，每 20 步保存一次 LoRA 权重。HF 处理器和 MCore 权重必须来自同一个基座。
 
+## 合并离线 LoRA
+
+在训练镜像内等目标检查点保存完成后执行。以下以实际存在的第 200 步为例，换成 160 即可导出第 160 步。合并无需训练数据、缓存或 MCore 权重。
+
+```bash
+cd /data/yb/Code/OmniCommit/Offline-ASR
+bash merge_lora.sh 200
+```
+
+脚本查找仓库下的 `output/offline-asr-sft-pack4096/` 和 `Offline-ASR/outputs/offline-sft/`，支持其中的训练版本子目录。若多个版本都有第 200 步，会列出候选并停止。把命令中的 `200` 替换为选定的 `checkpoint-200` 完整路径即可。也可以用 `OUTPUT_DIR` 限定训练目录。
+
+默认从检查点的 `args.json` 读取原始 HF 基座，缺失时使用 `/data/yb/models/Qwen3-Omni-30B-A3B-Instruct`。如果基座已搬迁，用 `HF_MODEL` 指定同一模型的新位置。`GPU_IDS` 默认沿用 `CUDA_VISIBLE_DEVICES`，未设置时使用 0、1 号卡。下面两条命令分别用于只检查输入和指定空闲显卡后台执行。
+
+```bash
+bash merge_lora.sh 200 --check-only
+GPU_IDS=0,1 nohup bash merge_lora.sh 200 > logs/merge_200.log 2>&1 &
+tail -f logs/merge_200.log
+```
+
+默认结果在仓库的 `output/offline-asr-merged/checkpoint-200/`。已存在的结果会保留，多个版本导出同一步时可用 `MERGE_DIR=/data/yb/Code/OmniCommit/output/offline-asr-merged-v2 bash merge_lora.sh 200` 换一个输出根目录。
+
+脚本用 Transformers 和 PEFT 将一份 LoRA 合并到 BF16 Thinker 中，保留原词表和音频处理配置，关闭语音合成。预检核对分片索引、LoRA A/B 配对和形状。合并时检查 PEFT 挂载的层和非有限值，写出后回读权重、分词器和处理器。只有验证通过才会生成最终目录，`merge_info.json` 记录来源。实际转录效果需另用音频验证。
+
 ## 数据约定
 
 支持 UTF-8 JSONL（每行一个对象）或 JSON 对象数组。每条只有一段录音和一对 user、assistant。相对音频路径按输入文件所在目录解析。以下是缩短的示例。
