@@ -30,7 +30,26 @@ bash run.sh train
 
 ## 合并离线 LoRA
 
-在训练镜像内等目标检查点保存完成后执行。以下以实际存在的第 200 步为例，换成 160 即可导出第 160 步。合并无需训练数据、缓存或 MCore 权重。
+等目标检查点保存完成后，在训练镜像中运行。和 Fourth 一样依次传入 **HF 基座、LoRA 目录、最终输出目录**，用 `--gpu-ids` 指定显卡。离线训练沿用原词表，无需传入特殊 Token 文件、训练数据、缓存或 MCore 权重。
+
+以下示例合并第 200 步，终端实时显示进度并写入日志。`v*` 必须只匹配一个版本，有多个版本时换成对应的目录名。第三个路径直接作为最终模型目录，不会再追加一层 `checkpoint-200`。
+
+```bash
+cd /data/yb/Code/OmniCommit/Offline-ASR
+mkdir -p logs
+set -o pipefail
+bash merge_lora.sh \
+  /data/yb/models/Qwen3-Omni-30B-A3B-Instruct \
+  /data/yb/Code/OmniCommit/output/offline-asr-sft-pack4096/v*/checkpoint-200 \
+  /data/yb/Code/OmniCommit/output/offline-asr-merged/checkpoint-200 \
+  --gpu-ids 0,1 2>&1 | tee logs/merge_200.log
+```
+
+启动时会打印实际路径、进程号、依赖版本和可见 GPU。预检和导出校验逐个读取分片。每个阶段打印开始和耗时，长步骤每 10 秒汇报一次状态，保存时还会显示分片文件数量及总大小。PEFT 的进度条按遍历的模型模块计数，可能多于 LoRA 层数。单个阶段每满 60 秒会打印带 `Timeout` 字样的调用栈，供定位耗时使用，任务继续运行。看到 `[合并完成]` 才表示最终模型已通过校验。
+
+### 按步数查找
+
+也可只传步数。换成 160 即可导出第 160 步。
 
 ```bash
 cd /data/yb/Code/OmniCommit/Offline-ASR
@@ -39,7 +58,7 @@ bash merge_lora.sh 200
 
 脚本查找仓库下的 `output/offline-asr-sft-pack4096/` 和 `Offline-ASR/outputs/offline-sft/`，支持其中的训练版本子目录。若多个版本都有第 200 步，会列出候选并停止。把命令中的 `200` 替换为选定的 `checkpoint-200` 完整路径即可。也可以用 `OUTPUT_DIR` 限定训练目录。
 
-默认从检查点的 `args.json` 读取原始 HF 基座，缺失时使用 `/data/yb/models/Qwen3-Omni-30B-A3B-Instruct`。如果基座已搬迁，用 `HF_MODEL` 指定同一模型的新位置。`GPU_IDS` 默认沿用 `CUDA_VISIBLE_DEVICES`，未设置时使用 0、1 号卡。下面两条命令分别用于只检查输入和指定空闲显卡后台执行。
+默认从检查点的 `args.json` 读取原始 HF 基座，缺失时使用 `/data/yb/models/Qwen3-Omni-30B-A3B-Instruct`。如果基座已搬迁，用 `HF_MODEL` 指定同一模型的新位置。选卡按 `--gpu-ids`、`GPU_IDS`、`CUDA_VISIBLE_DEVICES` 的顺序取值，未设置时使用 0、1 号卡。下面的命令用于只检查输入、后台执行和查看日志。
 
 ```bash
 bash merge_lora.sh 200 --check-only

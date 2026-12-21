@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 在离线 SFT 的训练环境中运行。例：GPU_IDS=0,1 bash merge_lora.sh 200
+# 和 Fourth 一样依次传 HF 基座、LoRA、最终输出目录，再加 --gpu-ids 0,1
+# 也可只传一个步数，例如 GPU_IDS=0,1 bash merge_lora.sh 200
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
