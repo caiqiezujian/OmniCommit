@@ -21,6 +21,7 @@ from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT, FourthProtocol
 from fourth_asr.recast import build_sft_row, end_frame
 from fourth_asr.semantic_preparation import prepare_units
 from fourth_asr.timestamped_source import reference_spans, synthesis_boundaries
+from fourth_asr.training_prompt import FOCUSED_SPEAKER_DIGITS
 
 
 class RecastProtocol(FourthProtocol):
@@ -240,13 +241,15 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None):
     return row, stats, max(gaps, key=lambda g: g[1] - g[0])
 
 
-def process_line(raw, root, args):
+def process_line(raw, root, args, *, convert=recast_record):
     try:
         record = json.loads(raw)
         if not isinstance(record, dict):
             raise ValueError("expected a JSON object")
         sidecar = None if getattr(args, "legacy", False) else {}
-        row, counts, gap = recast_record(record, root, args, sidecar=sidecar)
+        row, counts, gap = convert(record, root, args, sidecar=sidecar)
+        if getattr(args, "focused_prompt", False):
+            row["messages"][0]["content"] = FOCUSED_SPEAKER_DIGITS
         payload = json_line(row).encode("utf-8")
         if sidecar is not None:
             sidecar["train_sha256"] = hashlib.sha256(payload.rstrip(b"\r\n")).hexdigest()
@@ -285,6 +288,8 @@ def main(argv=None):
     parser.add_argument("--audio-root", type=Path)
     parser.add_argument("--workers", type=int, default=1, help="CPU processes for record conversion (default: 1)")
     parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
+    parser.add_argument("--focused-prompt", action="store_true",
+                        help="直接写入新版原语转录指令，同步计算 turns.jsonl 校验值")
     parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"), default="keep")
     parser.add_argument("--continuation-gap-ms", type=int)
     parser.add_argument("--legacy", action="store_true",
@@ -292,6 +297,51 @@ def main(argv=None):
     parser.add_argument("--protocol", choices=("speaker", "explicit"), default="speaker",
                         help="explicit is a legacy alias for speaker")
     args = parser.parse_args(argv)
+    if args.focused_prompt and args.number_format != "normalized":
+        parser.error("--focused-prompt requires normalized numbers")
+    return write_dataset(args, parser)
+
+
+def append_records(src, root, args, dst, index, errors, *, processor=process_line, source=None):
+    """Stream one input into an open training file and its matching turn index."""
+    stats = Counter()
+    kept = bad = 0
+    longest = None
+    started = monotonic()
+    label = f"[{source}] " if source else ""
+    for line, (payload, counts, gap, sidecar, error) in enumerate(ordered_results(src, root, args, processor), 1):
+        if error is not None:
+            rejected = {"line": line, "error": error}
+            if source:
+                rejected["source"] = source
+            errors.write(json.dumps(rejected, ensure_ascii=False) + "\n")
+            errors.flush()
+            bad += 1
+        else:
+            dst.write(payload)
+            if index is not None:
+                entry = {"timestamp_line": line, **sidecar}
+                if source:
+                    entry.update(source=source, source_line=line)
+                index.write(json_line(entry).encode("utf-8"))
+            kept += 1
+            stats.update(counts)
+            if gap is not None:
+                start, end = gap
+                if end > start and (longest is None or end-start > longest["duration_ms"]):
+                    longest = dict(line=line, start_ms=start, end_ms=end, duration_ms=end-start)
+        if line == 1 or line % 1000 == 0:
+            dst.flush()
+            if index is not None:
+                index.flush()
+            speed = line / max(monotonic() - started, 0.001)
+            print(f"{label}Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s",
+                  file=sys.stderr, flush=True)
+    return kept, bad, stats, longest
+
+
+def write_dataset(args, parser, *, processor=process_line, report_fields=None):
+    """Share the 1 s training/turns writer, rejection log and bounded process pool."""
     if args.workers < 1 or (sys.platform == "win32" and args.workers > 61):
         parser.error("--workers must be positive (maximum 61 on Windows)")
     if args.continuation_gap_ms is not None and args.continuation_gap_ms < 0:
@@ -306,34 +356,12 @@ def main(argv=None):
     for target in (train, rejected, summary, turns, *tokens):
         if target.exists():
             parser.error(f"output exists: {target}; choose a fresh --output-dir")
-    stats = Counter()
-    kept = bad = 0
-    longest = None
     root = args.audio_root or args.input.parent
     started = monotonic()
     print(f"Recasting with {args.workers} worker(s)", file=sys.stderr, flush=True)
     with args.input.open("rb") as src, train.open("xb") as dst, rejected.open("x", encoding="utf-8") as errors, \
             (nullcontext() if args.legacy else turns.open("xb")) as index:
-        for line, (payload, counts, gap, sidecar, error) in enumerate(ordered_results(src, root, args), 1):
-            if error is not None:
-                errors.write(json.dumps({"line": line, "error": error}) + "\n")
-                errors.flush()
-                bad += 1
-            else:
-                dst.write(payload)
-                if index is not None:
-                    index.write(json_line(dict(timestamp_line=line, **sidecar)).encode("utf-8"))
-                kept += 1
-                stats.update(counts)
-                start, end = gap
-                if end > start and (longest is None or end-start > longest["duration_ms"]):
-                    longest = dict(line=line, start_ms=start, end_ms=end, duration_ms=end-start)
-            if line == 1 or line % 1000 == 0:
-                dst.flush()
-                if index is not None:
-                    index.flush()
-                speed = line / max(monotonic() - started, 0.001)
-                print(f"Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s", file=sys.stderr, flush=True)
+        kept, bad, stats, longest = append_records(src, root, args, dst, index, errors, processor=processor)
     for target in tokens:
         with target.open("x", encoding="utf-8", newline="\n") as f:
             f.write("".join(t + "\n" for t in POLICY.tokens))
@@ -346,6 +374,10 @@ def main(argv=None):
                       turn_index=turns.name)
     if args.continuation_gap_ms is not None:
         report["continuation_gap_ms"] = args.continuation_gap_ms
+    if args.focused_prompt:
+        report["system_prompt"] = "FOCUSED_SPEAKER_DIGITS"
+    if report_fields:
+        report.update(report_fields)
     with summary.open("x", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
         f.write("\n")
