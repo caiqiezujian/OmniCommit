@@ -130,7 +130,16 @@ def has_source_pair(row):
     return len(paths - {""}) >= 2
 
 
-def filter_block(first_line, lines):
+def select_multilingual(row, counts):
+    codes = recording_languages(row)
+    if len(codes) < 2:
+        counts["mono" if codes else "unknown"] += 1
+        return False
+    counts["source_pair"] += int(has_source_pair(row))
+    return True
+
+
+def filter_block(first_line, lines, select):
     counts = Counter()
     selected = bytearray()
     for number, raw in enumerate(lines, first_line):
@@ -143,26 +152,24 @@ def filter_block(first_line, lines):
             row = json.loads(raw.decode("utf-8"))
             if not isinstance(row, dict):
                 raise ValueError("需要 JSON 对象")
-            codes = recording_languages(row)
+            keep = select(row, counts)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"输入第 {number} 行解析失败，{exc}") from exc
-        if len(codes) < 2:
-            counts["mono" if codes else "unknown"] += 1
+        if not keep:
             continue
-        counts["multi"] += 1
-        counts["source_pair"] += int(has_source_pair(row))
+        counts["selected"] += 1
         # 不重新序列化，保留 audios、timestamps、synthesis 等全部原始字段。
         selected.extend(raw.rstrip(b"\r\n") + b"\n")
     return len(lines), counts, selected
 
 
-def ordered_blocks(stream, workers):
+def ordered_blocks(stream, workers, select):
     # 按整行分块，限制在途任务数，大文件无需整体加载，写回顺序与原文件一致。
     pending = deque()
     first = 1
     with ProcessPoolExecutor(max_workers=workers) as pool:
         while lines := stream.readlines(1024 * 1024):
-            pending.append(pool.submit(filter_block, first, lines))
+            pending.append(pool.submit(filter_block, first, lines, select))
             first += len(lines)
             if len(pending) >= 2 * workers:
                 yield pending.popleft().result()
@@ -170,7 +177,8 @@ def ordered_blocks(stream, workers):
             yield job.result()
 
 
-def run(source, destination, workers=WORKERS):
+def filter_jsonl(source, destination, workers, select):
+    """两轮筛选共用同一套并行读取、原行写入和成功后发布逻辑。"""
     if source.resolve() == destination.resolve() or (destination.exists() and source.samefile(destination)):
         raise ValueError("输入和输出不能是同一个文件")
     counts = Counter()
@@ -181,14 +189,20 @@ def run(source, destination, workers=WORKERS):
     with TemporaryDirectory(dir=destination.parent) as tmp:
         staged = Path(tmp) / "selected.jsonl"
         with source.open("rb") as stream, staged.open("wb") as writer:
-            for size, stats, data in ordered_blocks(stream, workers):
+            for size, stats, data in ordered_blocks(stream, workers, select):
                 writer.write(data)
                 scanned += size
                 counts.update(stats)
                 if scanned >= next_report:
-                    print(f"[进度] 扫描 {scanned:,} 行，已筛出 {counts['multi']:,} 条", flush=True)
+                    print(f"[进度] 扫描 {scanned:,} 行，已筛出 {counts['selected']:,} 条", flush=True)
                     next_report += PRINT_EVERY
         staged.replace(destination)
+    return scanned, counts
+
+
+def run(source, destination, workers=WORKERS):
+    scanned, counts = filter_jsonl(source, destination, workers, select_multilingual)
+    counts["multi"] = counts.pop("selected", 0)
     print(f"[完成] 扫描 {scanned:,} 行，单语 {counts['mono']:,}，多语 {counts['multi']:,}，"
           f"未识别语种 {counts['unknown']:,}，空行 {counts['blank']:,}")
     print(f"[来源] 多语记录中有 {counts['source_pair']:,} 条在 synthesis.clips 中记录了"
