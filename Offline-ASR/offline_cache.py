@@ -75,9 +75,15 @@ def check_labels(encoded, tokenizer, text: str):
     if len(ids) != len(labels) or start < len(header) or ids[start - len(header):start] != header:
         raise ValueError("监督起点与 assistant 正文不匹配")
     stop = ids.index(tokenizer.convert_tokens_to_ids("<|im_end|>"), start)
-    if not start < stop or labels[start:stop + 1] != ids[start:stop + 1]:
+    if labels[start:stop + 1] != ids[start:stop + 1]:
         raise ValueError("assistant 正文或结束标记没有完整参与监督")
-    if tokenizer.encode(text, add_special_tokens=False) != ids[start:stop]:
+    if text == "":
+        weights = encoded.get("loss_scale")
+        if (start != stop or any(label != -100 for label in labels[start + 1:])
+                or (weights is not None and not weights[start] > 0)):
+            raise ValueError("静音样本必须只监督一个 <|im_end|>")
+        return
+    if start == stop or tokenizer.encode(text, add_special_tokens=False) != ids[start:stop]:
         raise ValueError("编码后的转录正文与原始 assistant 不符")
 
 
@@ -116,11 +122,19 @@ def verify_pack(data, template):
 
 def positives(path: str):
     for _, row in iter_records(Path(path)):
-        yield row
+        yield {**row, "silence": row["messages"][1]["content"] == ""}
+
+
+def probe_indices(count: int, first_silent, first_spoken):
+    """优先用一条转录和一条静音做打包预检。只有一类时仍检查前两条。"""
+    if first_silent >= 0 and first_spoken >= 0:
+        return sorted([first_silent, first_spoken])
+    return list(range(min(2, count)))
 
 
 def build(source: Path, model: Path, cache: Path, workers: int):
     import multiprocess
+    import pyarrow.compute as pc
     from datasets import Dataset, load_from_disk
 
     if workers < 1:
@@ -131,7 +145,7 @@ def build(source: Path, model: Path, cache: Path, workers: int):
         meta = read_manifest(cache, model)
         if meta["source"] != info:
             raise ValueError("训练文件已变化，请为新数据指定另一个 CACHE_DIR")
-        print(f"[复用] {meta['rows']:,} 条，{cache}")
+        print(f"[复用] {meta['rows']:,} 条，含静音 {meta['silence_rows']:,} 条，{cache}")
         return
     encoding = signature(model)
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -139,14 +153,20 @@ def build(source: Path, model: Path, cache: Path, workers: int):
     multiprocess.set_start_method("spawn", force=True)
     with tempfile.TemporaryDirectory(dir=cache.parent, prefix=".offline-") as workspace:
         data = Dataset.from_generator(positives, gen_kwargs={"path": str(source)}, cache_dir=workspace)
-        print(f"[缓存] {len(data):,} 条完整录音，CPU 进程 {min(workers, len(data))}，{source}")
+        flags = data.data.column("silence")
+        silent = pc.sum(flags).as_py()
+        indices = probe_indices(len(data), pc.index(flags, True).as_py(), pc.index(flags, False).as_py())
+        del flags
+        data = data.remove_columns("silence")
+        print(f"[缓存] 共 {len(data):,} 条，非空转录 {len(data) - silent:,} 条，静音 {silent:,} 条，"
+              f"CPU 进程 {min(workers, len(data))}，{source}")
         # 在几十万条音频开始处理前发现模板或多模态打包接口不兼容。
         probe = []
-        for i in range(min(2, len(data))):
+        for i in indices:
             row = data[i]
             probe.append({**row, **measure(row, i, str(model))})
         verify_pack(probe, load_template(str(model)))
-        print("[预检] 音频长度、正文监督及打包边界通过")
+        print(f"[预检] 样本序号 {[i + 1 for i in indices]}，音频长度、监督目标及打包边界通过")
         # 避免 datasets 对已经预热的处理器和虚拟模型做序列化指纹计算。
         fingerprint = hashlib.sha256(json.dumps([info, encoding], sort_keys=True).encode()).hexdigest()[:32]
         if workers > 1:
@@ -157,7 +177,7 @@ def build(source: Path, model: Path, cache: Path, workers: int):
         if source_info(source) != info:
             raise ValueError("计算期间输入文件发生变化，已停止写入")
         lengths = data["length"]
-        meta = dict(source=info, encoding=encoding, rows=len(data), max_length=max(lengths),
+        meta = dict(source=info, encoding=encoding, rows=len(data), silence_rows=silent, max_length=max(lengths),
                     total_tokens=sum(lengths))
         staged = Path(workspace) / "ready"
         data.save_to_disk(str(staged))
@@ -165,7 +185,7 @@ def build(source: Path, model: Path, cache: Path, workers: int):
         saved = load_from_disk(str(staged))
         if len(saved) != meta["rows"] or set(saved.column_names) != {"audios", "messages", "length"}:
             raise ValueError("缓存回读的行数或字段不符")
-        verify_pack(saved, load_template(str(model)))
+        verify_pack([saved[i] for i in indices], load_template(str(model)))
         del saved
         (staged / MANIFEST).write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         staged.rename(cache)

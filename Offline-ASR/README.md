@@ -15,7 +15,9 @@ TRAIN_FILE=/data/yb/Code/OmniCommit/Offline-ASR/datasets/train.jsonl bash run.sh
 
 ```bash
 cd /data/yb/Code/OmniCommit/Offline-ASR
-bash run.sh cache
+mkdir -p logs
+set -o pipefail
+bash run.sh cache 2>&1 | tee logs/prepare_cache.log
 bash run.sh train
 ```
 
@@ -36,9 +38,11 @@ bash run.sh train
 
 只保留音频路径、原指令和正例正文。保留数字、标点、空格和实际换行。只监督 assistant 正文及模板的结束标记。`rejected_response` 和其他附加字段不进入缓存。没有额外的 system 提示、流式动作标签、音频切分或跨样本音频拼接。
 
+静音或无人声录音使用 `{"role":"assistant","content":""}`。保留完整音频，只监督紧随 assistant 头部的 `<|im_end|>`，教模型直接结束。不会训练输出空格、换行或 `<|WAIT|>`。缺少 `content`、`null`、纯空白字符串仍会报错，以免把缺失标注当作静音。缓存清单 `offline_asr.json` 的 `rows` 包含全部录音，`silence_rows` 记录其中明确标注为静音的条数。
+
 缓存和训练共用 [整段音频模板](offline_omni_template.py)。沿用原生 Qwen3-Omni 的对话格式，针对处理器默认可能截到 30 秒的问题，按实际采样点数扩展上限，并核对特征帧数。不会把短录音补到最长录音的长度再计算缓存。
 
-缓存阶段先用前两条验证打包边界，再逐条读音频、提取特征、计算长度并核对正文监督范围。写入的 Hugging Face Dataset 只有 `audios`、`messages`、`length` 三列。发布前再回读验证。音频缺失、编码错误或监督位置错误会报出样本序号并停止。
+缓存阶段优先各选一条非空转录和一条静音样本验证打包边界，再逐条读音频、提取特征、计算长度并核对监督范围。写入的 Hugging Face Dataset 只有 `audios`、`messages`、`length` 三列。发布前再回读验证。音频缺失、编码错误或监督位置错误会报出样本序号并停止。
 
 ## 训练计划
 

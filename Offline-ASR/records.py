@@ -82,8 +82,11 @@ def _sft_row(row: dict, base: Path) -> dict:
         if not isinstance(msg, dict) or msg.get("role") != role:
             raise ValueError(f"应为 {role} 消息")
         text = msg.get("content")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"{role} 正文不能为空")
+        if not isinstance(text, str):
+            raise ValueError(f"{role}.content 必须为字符串，静音标注请显式填写空字符串")
+        # 仅 assistant 的显式空串表示静音。不能把缺失标注或空格误当成正确答案。
+        if not text.strip() and not (role == "assistant" and text == ""):
+            raise ValueError(f"{role} 正文无效，静音标注必须是空字符串，不能只含空白字符")
         if text.count("<audio>") != int(role == "user") or any(
             tag in text for tag in ("<video>", "<image>", "<end_of_audio>")
         ):

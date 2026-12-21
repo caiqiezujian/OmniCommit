@@ -53,6 +53,24 @@ class RecordTests(unittest.TestCase):
                 actual = self.read(" \n" + json.dumps([row, row], indent=2))
                 self.assertEqual(actual, expected + [(2, expected[0][1])])
 
+    def test_explicit_empty_assistant_is_a_silence_target(self):
+        row = example()
+        row["messages"][1]["content"] = ""
+        row["rejected_response"] = "不应该输出的幻觉"
+        for raw in (json.dumps([example(), row]), json.dumps(example()) + "\n" + json.dumps(row)):
+            items = self.read(raw)
+            self.assertEqual(len(items), 2)
+            self.assertEqual(items[1][0], 2)
+            self.assertEqual(items[1][1]["messages"][1], {"role": "assistant", "content": ""})
+            self.assertNotIn("rejected_response", items[1][1])
+
+    def test_missing_or_null_answer_cannot_become_silence(self):
+        for value in ({}, {"content": None}, {"content": False}, {"content": []}):
+            row = example()
+            row["messages"][1] = {"role": "assistant", **value}
+            with self.assertRaisesRegex(ValueError, "assistant.content"):
+                self.read(json.dumps(row))
+
     def test_bad_examples_report_line(self):
         valid = json.dumps(example())
         for bad in (
@@ -62,7 +80,7 @@ class RecordTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "第 2 行"):
                 self.read(valid + "\n" + json.dumps({**example(), **bad} if bad else {}))
-        for i, content in ((0, "missing"), (0, "<audio><audio>"), (1, " "), (1, "<audio>"), (1, "<|WAIT|>")):
+        for i, content in ((0, ""), (0, "missing"), (0, "<audio><audio>"), (1, " "), (1, "<audio>"), (1, "<|WAIT|>")):
             row = example()
             row["messages"][i]["content"] = content
             with self.subTest(content=content), self.assertRaisesRegex(ValueError, "第 2 行"):

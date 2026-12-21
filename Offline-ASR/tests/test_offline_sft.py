@@ -23,8 +23,23 @@ class Tokenizer:
 
 
 class OfflineTests(unittest.TestCase):
+    def make_template(self, native):
+        registry = SimpleNamespace(TEMPLATE_MAPPING={"qwen3_omni": SimpleNamespace()},
+                                   register_template=lambda meta: None)
+        with patch.dict(sys.modules, {
+            "swift.llm.template.register": registry,
+            "swift.llm.template.template.qwen": SimpleNamespace(Qwen3OmniTemplate=native),
+        }):
+            module = runpy.run_path(str(offline_cache.PLUGIN))
+        self.assertEqual(module["meta"].template_type, offline_cache.TEMPLATE)
+        template = module["meta"].template_cls()
+        template.processor = SimpleNamespace(feature_extractor=SimpleNamespace(hop_length=160, n_samples=480000))
+        return template
+
     def test_whole_audio_after_30_seconds_and_short_audio_afterwards(self):
         class Native:
+            is_training = False
+
             def replace_tag(self, media_type, index, inputs):
                 return ["<|audio_start|><|audio_pad|><|audio_end|>"]
 
@@ -35,21 +50,48 @@ class OfflineTests(unittest.TestCase):
                 return {"feature_attention_mask": SimpleNamespace(sum=lambda: frames),
                         "input_features": SimpleNamespace(shape=(1, 128, frames))}
 
-        registry = SimpleNamespace(TEMPLATE_MAPPING={"qwen3_omni": SimpleNamespace()},
-                                   register_template=lambda meta: None)
-        with patch.dict(sys.modules, {
-            "swift.llm.template.register": registry,
-            "swift.llm.template.template.qwen": SimpleNamespace(Qwen3OmniTemplate=Native),
-        }):
-            module = runpy.run_path(str(offline_cache.PLUGIN))
-        self.assertEqual(module["meta"].template_type, offline_cache.TEMPLATE)
-        template = module["meta"].template_cls()
-        template.processor = SimpleNamespace(feature_extractor=SimpleNamespace(hop_length=160, n_samples=480000))
+        template = self.make_template(Native)
         for samples in (418080, 552800, 552897, 16000):
             encoded = template._encode(SimpleNamespace(audios=[range(samples)]))
             self.assertEqual(encoded["input_features"].shape[-1], samples // 160)
         with self.assertRaisesRegex(ValueError, "未完整编码"):
             template._encode(SimpleNamespace(audios=[range(0)]))
+
+    def test_silence_supervises_one_end_token_only(self):
+        class Native:
+            is_training = True
+            tokenizer = Tokenizer()
+
+            def _encode(self, inputs):
+                prefix = self.tokenizer.encode("录音和提示<|im_start|>assistant\n")
+                body = self.tokenizer.encode(inputs.messages[-1]["content"]) + [999999, 10]
+                return dict(input_ids=prefix + body, labels=[-100] * len(prefix) + body,
+                            loss_scale=[0.] * len(prefix) + [1.] * len(body),
+                            feature_attention_mask=SimpleNamespace(sum=lambda: 100),
+                            input_features=SimpleNamespace(shape=(1, 128, 100)))
+
+        template = self.make_template(Native)
+        for text in ("你好。\n下一句", "", "36度。"):
+            inputs = SimpleNamespace(audios=[range(16000)], messages=[{"role": "assistant", "content": text}])
+            encoded = template._encode(inputs)
+            offline_cache.check_labels(encoded, template.tokenizer, text)
+            supervised = [label for label in encoded["labels"] if label != -100]
+            if text:
+                self.assertEqual(supervised, template.tokenizer.encode(text) + [999999, 10])
+            else:
+                self.assertEqual(supervised, [999999])
+                self.assertEqual(sum(encoded["loss_scale"]), 1.)
+                self.assertEqual(encoded["input_ids"][-2:], [999999, 10])
+                for labels in ([-100, -100], [999999, 10], [10, -100]):
+                    bad = dict(encoded, labels=encoded["labels"][:-2] + labels)
+                    with self.assertRaises(ValueError):
+                        offline_cache.check_labels(bad, template.tokenizer, text)
+
+    def test_preflight_includes_late_silence_and_handles_single_class(self):
+        self.assertEqual(offline_cache.probe_indices(371556, 351555, 0), [0, 351555])
+        self.assertEqual(offline_cache.probe_indices(3, 0, 2), [0, 2])
+        self.assertEqual(offline_cache.probe_indices(1, 0, -1), [0])
+        self.assertEqual(offline_cache.probe_indices(4, -1, 0), [0, 1])
 
     def test_only_transcript_and_eos_are_supervised(self):
         tok = Tokenizer()

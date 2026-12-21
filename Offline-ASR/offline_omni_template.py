@@ -19,6 +19,17 @@ class FullRecordingTemplate(Qwen3OmniTemplate):
 
     def _encode(self, inputs):
         encoded = super()._encode(inputs)
+        if self.is_training and inputs.messages[-1]["content"] == "":
+            # ChatML 的回复后缀为 <|im_end|>\n。静音只监督结束符，保留原始序列和位置。
+            labels = encoded["labels"]
+            eos = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            first = next((i for i, token in enumerate(labels) if token != -100), None)
+            if first is None or labels[first] != eos or encoded["input_ids"][first] != eos:
+                raise ValueError("静音样本的第一个监督目标必须是 <|im_end|>")
+            labels[first + 1:] = [-100] * (len(labels) - first - 1)
+            weights = encoded.get("loss_scale")
+            if weights is not None:
+                weights[first + 1:] = [0.] * (len(weights) - first - 1)
         samples = len(inputs.audios[0])
         hop = self.processor.feature_extractor.hop_length
         frames = int(encoded["feature_attention_mask"].sum())
