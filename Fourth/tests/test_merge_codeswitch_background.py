@@ -171,6 +171,108 @@ def test_short_background_resampling_and_restart(tmp_path):
     assert audio.stat().st_mtime_ns == stamp
 
 
+@pytest.fixture
+def mix_job(tmp_path):
+    bg1, bg2 = tmp_path / "bg1", tmp_path / "bg2"
+    bg1.mkdir()
+    bg2.mkdir()
+    for hz in (500, 900):
+        sf.write(bg1 / f"{hz}.wav", tone(hz, 100), RATE)
+    sf.write(bg2 / "700.wav", tone(700, 100), RATE)
+    original, subset = tmp_path / "base.jsonl", tmp_path / "subset.jsonl"
+    write_rows(original, [recording(tmp_path / word, word, 300) for word in "甲乙丙"])
+    write_rows(subset, [])
+    return bg1, bg2, original, subset, tmp_path / "mix", tmp_path / "skip"
+
+
+def check_issues(original, failed):
+    issues = read_rows(original.with_suffix(".background.issues.jsonl"))
+    assert len(issues) == len(failed)
+    assert {Path(item["background"]) for item in issues} == set(failed)
+    assert all(item["reason"].strip() for item in issues)
+
+
+def test_replace_invalid_backgrounds_and_reuse_valid_mix(mix_job):
+    bg1, bg2, original, *_ = mix_job
+    silent, corrupt, good = bg1 / "500.wav", bg1 / "900.wav", bg2 / "700.wav"
+    published = run(*mix_job, workers=1)
+    index = list(assignments(sorted([silent, corrupt, good]), 3)).index([good])
+    cached = Path(read_rows(published)[index]["audios"][0])
+    stamp = cached.stat().st_mtime_ns
+    published.unlink()
+    sf.write(silent, np.zeros(150 * MS), RATE)
+    corrupt.write_bytes(b"bad wav")
+
+    results = read_rows(run(*mix_job, workers=2))
+    assert results[index]["audios"] == [str(cached)] and cached.stat().st_mtime_ns == stamp
+    check_issues(original, [silent, corrupt])
+    assert len(results) == 3
+    for row, source in zip(results, read_rows(original)):
+        assert row == dict(source, audios=row["audios"])
+        pcm, _ = sf.read(row["audios"][0])
+        # Only the 700 Hz background remains usable, including on the two retried rows.
+        assert np.abs(np.fft.rfft(pcm[350*MS:450*MS])).argmax() == 70
+
+
+def test_no_usable_background_stops_and_logs_all_paths(mix_job):
+    bg1, bg2, original, *_ = mix_job
+    files = [*bg1.glob("*.wav"), *bg2.glob("*.wav")]
+    sf.write(files[0], np.zeros(100 * MS), RATE)
+    for path in files[1:]:
+        path.write_bytes(b"bad wav")
+    with pytest.raises(ValueError, match="没有可用的背景音"):
+        run(*mix_job, workers=1)
+    assert not original.with_suffix(".background.jsonl").exists()
+    check_issues(original, files)
+
+
+def test_broken_speech_is_fatal_even_with_spare_backgrounds(mix_job):
+    original = mix_job[2]
+    speech = Path(read_rows(original)[0]["audios"][0])
+    speech.write_bytes(b"bad wav")
+    with pytest.raises(ValueError) as exc:
+        run(*mix_job, workers=1)
+    assert str(speech) in str(exc.value)
+    assert not original.with_suffix(".background.jsonl").exists()
+
+
+def test_one_recording_with_multiple_beds_and_empty_file(mix_job):
+    bg1, _, original, *_ = mix_job
+    write_rows(original, read_rows(original)[:1])
+    empty = bg1 / "500.wav"
+    sf.write(empty, np.empty(0), RATE)
+    result, = read_rows(run(*mix_job, workers=1))
+    check_issues(original, [empty])
+    pcm, _ = sf.read(result["audios"][0])
+    spectrum = np.abs(np.fft.rfft(pcm[350*MS:450*MS]))
+    for hz in (700, 900):
+        assert spectrum[hz//10-3:hz//10+4].max() > 0.1 * spectrum.max()
+
+
+def test_invalid_beds_reused_by_many_jobs_logged_once(mix_job):
+    bg1, _, original, *_ = mix_job
+    write_rows(original, read_rows(original) * 8)
+    invalid = list(bg1.glob("*.wav"))
+    for bed in invalid:
+        sf.write(bed, np.zeros(100 * MS), RATE)
+    results = read_rows(run(*mix_job, workers=2))
+    assert len(results) == 24
+    check_issues(original, invalid)
+    for result in results:
+        pcm, _ = sf.read(result["audios"][0])
+        assert np.std(pcm[350*MS:450*MS]) > 0
+
+
+def test_issue_log_cannot_truncate_input(mix_job):
+    bg1, bg2, original, _, target, exclude = mix_job
+    subset = original.with_suffix(".background.issues.jsonl")
+    write_rows(subset, read_rows(original))
+    before = subset.read_bytes()
+    with pytest.raises(ValueError, match="问题日志路径"):
+        run(bg1, bg2, original, subset, target, exclude, workers=1)
+    assert subset.read_bytes() == before
+
+
 def test_each_random_cycle_uses_every_file_once():
     beds = list("abcdefgh")
     groups = list(assignments(beds, 25))

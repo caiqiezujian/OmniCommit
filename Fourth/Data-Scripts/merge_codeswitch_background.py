@@ -6,6 +6,8 @@ python3 -u Fourth/Data-Scripts/merge_codeswitch_background.py \
 
 输出在全量清单旁边的 timestamped.background.jsonl。需要 numpy、soundfile。
 背景音采样率与原音频不同时还需要 scipy。无需重新筛选或提供原来的中间清单。
+无效背景音自动换用其他 WAV，路径和原因实时写入 timestamped.background.issues.jsonl。
+中断后保留原背景音目录、参数和已完成的 WAV，直接重跑原命令即可。
 """
 from __future__ import annotations
 
@@ -244,17 +246,24 @@ def noise_track(path, frames, rate, rng):
     """从长背景随机取一段，短背景循环时只在首尾做平滑过渡。"""
     with sf.SoundFile(str(path)) as src:
         if not len(src):
-            raise ValueError(f"背景音为空 {path}")
+            raise ValueError("背景音为空")
         sr = src.samplerate
         need = math.ceil(frames * sr / rate)
+
+        def read_mono():
+            data = src.read(need, dtype="float32", always_2d=True)
+            if not len(data):
+                raise ValueError("背景音提前结束，无法继续读取")
+            return data.mean(axis=1)
+
         start = rng.randint(0, max(len(src) - need, 0))
         src.seek(start)
-        track = src.read(need, dtype="float32", always_2d=True).mean(axis=1)
+        track = read_mono()
         if not np.any(track) and len(src) > need:
             # 随机切片可能落在长静音区。顺序找一段有声的背景，不能虚报已使用。
             src.seek(0)
             while src.tell() < len(src):
-                track = src.read(need, dtype="float32", always_2d=True).mean(axis=1)
+                track = read_mono()
                 if np.any(track):
                     break
     if sr != rate:
@@ -272,7 +281,7 @@ def noise_track(path, frames, rate, rng):
     track = track[:frames]
     level = rms(track)
     if not math.isfinite(level) or level <= 0:
-        raise ValueError(f"背景音无有效信号 {path}")
+        raise ValueError("背景音无有效信号")
     return track / level
 
 
@@ -281,28 +290,54 @@ def version(path):
     return str(path), info.st_size, info.st_mtime_ns
 
 
+class BadBeds(NamedTuple):
+    number: int
+    path: str
+    beds: list
+    errors: dict
+
+
 def mix_one(number, path, beds, target):
     try:
-        # 数十万条录音可能运行很久。每个文件单独发布，中断后只复用相同输入和增益的成品。
+        # 仅将背景文件的错误交给主进程换音。语音读取、依赖或写盘失败仍须报错。
+        errors = {}
+        versions = []
+        for bed in beds:
+            try:
+                versions.append(version(bed))
+            except OSError as exc:
+                errors[bed] = str(exc)
+        if errors:
+            return BadBeds(number, path, beds, errors)
+        # 保留旧版的配方、散列和文件名，使用实际参与混音的背景计算断点。
         recipe = ("mix-v1", SEED, SNR_DB, MAX_BG_DBFS, MAX_BG_PEAK, version(path),
-                  [version(bed) for bed in beds])
+                  versions)
         key = hashlib.sha256(repr(recipe).encode()).hexdigest()[:20]
         dest = target / f"{(number-1)//1000:05d}" / f"{number:09d}_{key}.wav"
         if dest.is_file():
             original, cached = sf.info(path), sf.info(str(dest))
             if (original.frames, original.samplerate, original.channels) == (
                     cached.frames, cached.samplerate, cached.channels):
-                return number, str(dest), True
+                return number, str(dest), True, beds
         audio, rate = sf.read(path, dtype="float32", always_2d=True)
         if not len(audio) or not np.isfinite(audio).all():
             raise ValueError("原音频为空或含非有限数值")
         rng = random.Random(SEED + number)
         noise = np.zeros(len(audio), np.float32)
         for bed in beds:
-            noise += noise_track(bed, len(audio), rate, rng)
+            try:
+                track = noise_track(bed, len(audio), rate, rng)
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors[bed] = str(exc)
+                continue
+            noise += track
+        if errors:
+            return BadBeds(number, path, beds, errors)
         level = rms(noise)
-        if not level:
-            raise ValueError("背景声叠加后完全抵消")
+        if not level and len(beds) > 1:
+            # 多段背景恰好反相抵消时，降低最后一段的权重后重新计算。
+            noise -= 0.5 * track
+            level = rms(noise)
         # 50 ms 帧的第 90 百分位避免长停顿显著拉低参考音量。全程只用一个增益。
         size = min(len(audio), max(1, round(rate * 0.05)))
         blocks = audio[:len(audio) // size * size].reshape(-1, size, audio.shape[1])
@@ -322,9 +357,83 @@ def mix_one(number, path, beds, target):
             tmp_path.replace(dest)
         finally:
             tmp_path.unlink(missing_ok=True)
-        return number, str(dest), False
+        return number, str(dest), False, beds
     except (RuntimeError, OSError, ValueError, ImportError) as exc:
         raise ValueError(f"原清单第 {number} 行混音失败 {path}，{exc}") from exc
+
+
+def replace_beds(number, beds, files, invalid):
+    """不改变原始洗牌序列。仅在本行遇到坏文件时随机选取其他背景，候选最多遍历一圈。"""
+    if not invalid or not any(b in invalid for b in beds):
+        return beds
+    kept = [b for b in beds if b not in invalid]
+    used = set(kept)
+    start = random.Random(SEED + number).randrange(len(files))
+    for offset in range(len(files)):
+        bed = files[(start + offset) % len(files)]
+        if bed not in invalid and bed not in used:
+            kept.append(bed)
+            used.add(bed)
+            if len(kept) == len(beds):
+                break
+    return kept
+
+
+def mix_recordings(eligible, files, target, pool, workers, issues):
+    """主进程统一登记不可用 WAV，失败的录音优先重新入队，其他工作进程照常运行。"""
+    invalid = set()
+    usage = Counter()
+    mixed = {}
+    reused = 0
+    retries = deque()
+    planned = zip(eligible, assignments(files, len(eligible)))
+
+    def jobs():
+        while True:
+            if retries:
+                number, path, beds = retries.popleft()
+            else:
+                item = next(planned, None)
+                if item is None:
+                    return
+                (number, path), beds = item
+            yield number, path, replace_beds(number, beds, files, invalid), target
+
+    with issues.open("w", encoding="utf-8", buffering=1) as log:
+        # 最后一批任务返回时 jobs 可能已耗尽，此时继续处理队尾的重试。
+        while True:
+            for result in ordered(pool, mix_one, jobs(), workers):
+                if isinstance(result, BadBeds):
+                    for bed, reason in result.errors.items():
+                        if bed in invalid:
+                            continue
+                        invalid.add(bed)
+                        record = dict(line=result.number, source=result.path, background=str(bed), reason=reason)
+                        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        if len(invalid) <= 5 or len(invalid) % 100 == 0:
+                            print(f"[背景异常] 原清单第 {result.number} 行，{bed}，{reason}。"
+                                  f"累计排除 {len(invalid):,} 个，详情见 {issues}", flush=True)
+                    if len(invalid) == len(files):
+                        raise ValueError(f"没有可用的背景音，未发布结果，详情见 {issues}")
+                    retries.append((result.number, result.path, result.beds))
+                    continue
+                number, path, reused_file, beds = result
+                usage.update(beds)
+                mixed[number] = path
+                reused += reused_file
+                if len(mixed) % 1000 == 0:
+                    print(f"[混音] {len(mixed):,}/{len(eligible):,} 条，断点复用 {reused:,} 条，"
+                          f"无效背景音 {len(invalid):,} 个", flush=True)
+            if not retries:
+                break
+    if not eligible:
+        print("[注意] 没有可增强的多语录音，仅合并清单，背景音未使用。")
+    elif len(mixed) != len(eligible) or any(b not in usage and b not in invalid for b in files):
+        raise ValueError("背景音分配或录音增强不完整，未发布结果")
+    else:
+        print(f"[覆盖] 共 {len(files):,} 个背景音，实际使用 {len(usage):,} 个，"
+              f"无效 {len(invalid):,} 个，每个使用 {min(usage.values())}～{max(usage.values())} 次", flush=True)
+    return mixed, reused
 
 
 def publish(original, shortened, output, matches, mixed, total, versions):
@@ -365,10 +474,13 @@ def publish(original, shortened, output, matches, mixed, total, versions):
 def run(bg1, bg2, original, shortened, audio_dir, exclude_dir=EXCLUDE_DIR, workers=WORKERS):
     original, shortened = Path(original).absolute(), Path(shortened).absolute()
     output = original.with_suffix(".background.jsonl")
+    issues = output.with_suffix(".issues.jsonl")
     if output.exists():
         raise FileExistsError(f"结果已存在，未覆盖 {output}")
     if original.samefile(shortened):
         raise ValueError("全量清单和 shorten 清单不能相同")
+    if issues.is_symlink() or (issues.exists() and (issues.samefile(original) or issues.samefile(shortened))):
+        raise ValueError(f"问题日志路径与输入冲突或指向其他文件，未覆盖 {issues}")
     versions = version(original), version(shortened)
     target = Path(audio_dir).resolve() / output.stem
     roots = [Path(bg1).resolve(), Path(bg2).resolve()]
@@ -398,27 +510,7 @@ def run(bg1, bg2, original, shortened, audio_dir, exclude_dir=EXCLUDE_DIR, worke
         print(f"[合并] 原位匹配 {len(matches):,} 条，多语 {len(originals):,} 条，"
               f"排除 {len(originals)-len(eligible):,} 条，待混音 {len(eligible):,} 条", flush=True)
         del originals, updates
-        mixed = {}
-        reused = 0
-        usage = Counter()
-
-        def jobs():
-            for (number, path), beds in zip(eligible, assignments(files, len(eligible))):
-                usage.update(beds)
-                yield number, path, beds, target
-
-        for number, path, reused_file in ordered(pool, mix_one, jobs(), workers):
-            mixed[number] = path
-            reused += reused_file
-            if len(mixed) % 1000 == 0:
-                print(f"[混音] {len(mixed):,}/{len(eligible):,} 条，断点复用 {reused:,} 条", flush=True)
-        if not eligible:
-            print("[注意] 没有可增强的多语录音，仅合并清单，背景音未使用。")
-        elif len(usage) != len(files) or len(mixed) != len(eligible):
-            raise ValueError("背景音分配或录音增强不完整，未发布结果")
-        else:
-            print(f"[覆盖] 使用 {len(usage):,}/{len(files):,} 个背景音，"
-                  f"每个使用 {min(usage.values())}～{max(usage.values())} 次", flush=True)
+        mixed, reused = mix_recordings(eligible, files, target, pool, workers, issues)
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
