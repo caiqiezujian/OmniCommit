@@ -62,6 +62,30 @@ def publish_new(files):
         raise
 
 
+def verify_inputs(inputs):
+    for path, initial in inputs.items():
+        current = path.stat()
+        if (not os.path.samestat(initial, current) or initial.st_size != current.st_size
+                or initial.st_mtime_ns != current.st_mtime_ns):
+            raise ValueError(f"处理期间输入文件发生变化，请在写入结束后重新运行 {path}")
+
+
+def publish_in_place(source, pending, index=None, pending_index=None):
+    """Publish the data last and roll back the index on a failed rename."""
+    shutil.copymode(source, pending)
+    if index is not None:
+        backup = pending.parent / "original-turns"
+        shutil.copymode(index, pending_index)
+        os.link(index, backup)
+        os.replace(pending_index, index)
+    try:
+        os.replace(pending, source)
+    except BaseException:
+        if index is not None:
+            os.replace(backup, index)
+        raise
+
+
 def migrate(source, output=None, *, sync_turns=True):
     source = source.resolve(strict=True)
     destination = source if output is None else output.resolve()
@@ -110,25 +134,10 @@ def migrate(source, output=None, *, sync_turns=True):
                 raise ValueError("turns.jsonl 比训练集多行")
         if not counts["rows"]:
             raise ValueError("输入 JSONL 没有数据行")
-        for path, initial in inputs.items():
-            current = path.stat()
-            if (not os.path.samestat(initial, current) or initial.st_size != current.st_size
-                    or initial.st_mtime_ns != current.st_mtime_ns):
-                raise ValueError(f"处理期间输入文件发生变化，请在写入结束后重新运行 {path}")
+        verify_inputs(inputs)
         if output is None:
             if counts["replaced"]:
-                shutil.copymode(source, pending)
-                if use_index:
-                    backup = Path(staging) / "original-turns"
-                    shutil.copymode(index, pending_index)
-                    os.link(index, backup)
-                    os.replace(pending_index, index)
-                try:
-                    os.replace(pending, source)
-                except BaseException:
-                    if use_index:
-                        os.replace(backup, index)
-                    raise
+                publish_in_place(source, pending, index if use_index else None, pending_index)
         else:
             files = [(pending_index, target_index)] if use_index else []
             source_tokens = Path(str(source) + ".tokens.txt")
