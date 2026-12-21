@@ -117,8 +117,8 @@ def timed_parts(row):
         yield (*bounds, *edges)
 
 
-def switch_gaps(row):
-    """只计算相邻语音区间的换语种间隔。重叠插话不能让仍在说话的区间提前结束。"""
+def switch_intervals(row):
+    """筛选和裁剪共用原始毫秒边界。重叠插话不能让仍在说话的区间提前结束。"""
     parts = list(timed_parts(row))
     if not parts or None in parts:
         # 无法定位的区间可能落在任意间隙内。
@@ -135,7 +135,7 @@ def switch_gaps(row):
         if first is None:
             incomplete = True
         if start >= covered_until and previous and first and previous != first:
-            gaps.append(start - covered_until)
+            gaps.append((covered_until, start))
         for _, end, _, last, uncertain in simultaneous:
             incomplete |= uncertain
             if end > covered_until:
@@ -144,6 +144,11 @@ def switch_gaps(row):
                 previous = None
                 incomplete = True
     return gaps, incomplete
+
+
+def switch_gaps(row):
+    intervals, incomplete = switch_intervals(row)
+    return [end - start for start, end in intervals], incomplete
 
 
 def select_gap(row, counts, *, gap_ms):
