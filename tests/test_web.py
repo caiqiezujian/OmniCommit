@@ -45,9 +45,11 @@ def test_web_and_http_send_the_fixed_speaker_prompt(number_format):
     from omnicommit_asr.http_service import create_app as create_http_app
 
     expected = {"role": "system", "content": (
-        "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, "
-        "and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers."
-        " Transcribe in the original language. Do not translate."
+        "Transcribe speech exactly as spoken. Always follow the language of the current speech, "
+        "regardless of the language of previous transcripts. Preserve all language switches. "
+        "Never translate or paraphrase.\n\n"
+        "Use <|DIRECT|> for new text and <|WAIT|> when no text is ready. "
+        "Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers."
     )}
     options = ASRStreamOptions(protocol="speaker", number_format=number_format)
     pcm = bytes(32000)

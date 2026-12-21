@@ -6,7 +6,13 @@ WAIT = "<|WAIT|>"
 DIRECT = "<|DIRECT|>"
 SPK_CHANGE = "<|SPK_CHANGE|>"
 EOS = "<end_of_audio>"
-SPEAKER_SYSTEM_PROMPT = "Transcribe new speech. Use <|DIRECT|> for text, <|WAIT|> to wait, and insert <|SPK_CHANGE|> when the speaker changes. Use digits for numbers. Transcribe in the original language. Do not translate."
+SPEAKER_SYSTEM_PROMPT = (
+    "Transcribe speech exactly as spoken. Always follow the language of the current speech, "
+    "regardless of the language of previous transcripts. Preserve all language switches. "
+    "Never translate or paraphrase.\n\n"
+    f"Use {DIRECT} for new text and {WAIT} when no text is ready. "
+    f"Insert {SPK_CHANGE} when the speaker or language changes. Use digits for numbers."
+)
 
 
 def _check_text(text):
