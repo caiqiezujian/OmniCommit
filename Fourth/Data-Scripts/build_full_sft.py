@@ -86,7 +86,7 @@ def check_input(path, fields):
         raise ValueError(f"{path} 输入格式不符，请核对文件及顺序")
 
 
-def build(args):
+def build(args, *, main_rows=iter, main_processor=recast_1s.process_line):
     base, terms, residual = (p.resolve(strict=True) for p in (args.timestamps, args.terms, args.residual))
     check_input(base, {"audios", "messages", "output"})
     check_input(terms, {"audio", "术语", "句子"})
@@ -124,7 +124,7 @@ def build(args):
                 raise ValueError(f"{kind} 未生成有效数据或残差未全部写入，详见 {errors.name}")
 
         with base.open("rb") as stream:
-            append("main", base, stream, recast_1s.process_line)
+            append("main", base, main_rows(stream), main_processor)
         with terms.open("rb") as stream:
             append("terms", terms, stream, recast_terms_1s.process)
         append("residual", residual, iter(headers), process_residual)

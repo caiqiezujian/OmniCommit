@@ -153,7 +153,8 @@ def committed_languages(reference, replies):
     return languages
 
 
-def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first=False):
+def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first=False,
+                  edit_transcript=None):
     record = normalize_source_record(record)
     # Term scheduling also needs the actual span ends before tail and punctuation edits.
     use_spans = (schedule is None or span_first) and not getattr(args, "legacy", False)
@@ -177,6 +178,10 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     if use_spans:
         units = span_units(units, stats)
     reference = reference_spans(record)
+    # Project reviewed text onto validated timing units before the usual tail,
+    # continuation and WAIT rules. The final transcript check still runs.
+    if edit_transcript is not None:
+        units, reference = edit_transcript(units, reference, stats)
     expected = POLICY.parse_reply(POLICY.render_reply(reference)[0])
     last = max(u.end_ms for u in units)
     short_tail = frames - end_frame(last, frames, rate) < rate

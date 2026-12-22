@@ -1,0 +1,91 @@
+# 换语种句号审查与全量 1 秒 SFT
+
+从已经合并、混音的全量主集开始。保留单语和多语原声，追加全部单人术语和旧去人声 WAV。无需重新 shorten、混音、去人声或切分 GSPO。脚本只读原始标注和音频。
+
+## 运行顺序
+
+在服务器的 `Fourth` 目录运行。数据处理需要 Python 和 `requirements-data.txt` 中的 soundfile。推理用已有的 Qwen vLLM 环境，Cache 用原来的 ms-swift 3.x 训练环境。两边需能访问同一份工作目录。
+
+| 用途 | 默认位置 |
+|---|---|
+| 混音后的完整主集 | `/data/yb/Code/OmniCommit/Fourth/datasets/1221/timestamped.background.jsonl` |
+| 单人术语 | `/data/data_process/yb/multilingual_asr/data/TTS-terms-2/timestamped.jsonl` |
+| 去人声 WAV | `/data/yb/Code/OmniCommit/Fourth/datasets/sft90_gspo10_1128/residual_20000/audio` |
+| 标点判断模型 | `/data/yb/models/Qwen3.8-27B` |
+| Cache 的 Hugging Face 基座 | `/data/shc/pretrained_models/Qwen3-Omni-30B-A3B-Instruct` |
+| 审查文件 | `datasets/1221/punctuation_review/` |
+| 新训练集 | `datasets/1221/sft_full_v3/` |
+
+可在 [run.py](run.py) 顶部改路径，或执行 `python3 sft_punctuation/run.py --help` 查看参数。CPU 并发默认 32，串行写入保持原顺序。
+
+### 1. 筛选主集
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u sft_punctuation/run.py plan
+head -n 2 datasets/1221/punctuation_review/candidates.jsonl
+```
+
+并行读取 JSONL，不读取 WAV。候选使用和重铸相同的规范化参考转录，保留说话人、语种、顺序和完整上下文。连续相同语种和说话人的小片段先拼起来。只要有换语种前的普通句号就审查，不要求间隔大于 2 秒，也不要求成功找到两条原始音频。遇到语种别名按原多语筛选器归一。未知语种不推断。扫描异常记在 `scan_errors.jsonl`，原始行仍会交给正常重铸流程检查。
+
+### 2. 八卡离线审查
+
+```bash
+python3 -u sft_punctuation/run.py infer
+cat datasets/1221/punctuation_review/inference.json
+```
+
+四组卡分别为 `0,1`、`2,3`、`4,5`、`6,7`，每组一个 TP=2 实例。每批最多 2048 条，组内最多并行调度 512 条，批次由可用的卡组领取。卡少时可运行 `python3 -u sft_punctuation/run.py infer --gpu-groups 0,1 2,3`。卡号使用容器内实际可见编号。
+
+每条录音一次请求，将候选句号替换为 `[B1]`、`[B2]` 等。模型只返回判断，输出内容不能直接写进训练正文。编号不齐、重复、非法标签、截断等只重试一次，失败或文本超出上下文则保留该录音原标点。引擎异常会终止任务，修复后原命令重跑，复用已完整写入的批次。模型文件、Prompt、TP 或输入计划发生改变时使用新的 `--work-dir`。
+
+### 3. 汇总判断、分配标点
+
+```bash
+python3 -u sft_punctuation/run.py decide
+python3 -m json.tool datasets/1221/punctuation_review/summary.json
+head -n 5 datasets/1221/punctuation_review/examples.jsonl
+```
+
+- `COMPLETE`、`UNCERTAIN` 保留原句号。失败的整行计入 `UNCERTAIN`，另存 `failed.jsonl`。
+- 对全体 `INCOMPLETE` 位置按固定种子 42 无放回抽取 5% 删除，数量四舍五入到整数，其余改为前一语种的停顿标点。中文用 `，`，日语用 `、`，阿语等用 `،`，英语、韩语、俄语等用 `,`。
+- 例如 `<zh><spk1>需要的是。<ko><spk2>맞아요.<de><spk3>Guten Tag.`，审查中文和韩语的句号。若前者不完整、后者完整，一种结果为 `<zh><spk1>需要的是，<ko><spk2>맞아요.<de><spk3>Guten Tag.`。德语末尾在下一步沿用原来的尾部规则。
+- `decisions.jsonl` 保存每条候选的源行号、原行摘要、说话段内偏移、判断和实际替换。汇总按位置统计，`examples.jsonl` 可对照标记和判断，`failed.jsonl` 供检查失败原因。
+- 调整比例时只需重跑 `python3 -u sft_punctuation/run.py decide --delete-percent 10 --seed 42`，然后用新的输出目录执行 `build`。无需再次运行 Qwen。重新分配会更新工作目录里的决策文件，保留已完成的推理批次。
+
+### 4. 全量重铸
+
+```bash
+python3 -u sft_punctuation/run.py build
+python3 -m json.tool datasets/1221/sft_full_v3/summary.json
+head -n 5 datasets/1221/sft_full_v3/rejected.jsonl
+python3 -u SFT-Scripts/check_sft.py datasets/1221/sft_full_v3/train.jsonl --rows 100
+```
+
+原始主集按行与决策匹配。校验主集、候选原行及标点位置，先由原来的解析器检查参考文本、时间戳和 spans，再同时修改内存中的参考文本和对应时间片。若发生文件错配则不发布最终训练文件。未入选行仍按旧规则构建。
+
+主集延用有 spans 优先、换语种满足条件时等一轮、仅换人不主动等、同语种 300 ms 接续规则和 `short-open` 末尾规则。尾隙严格小于 1 秒时按标注截尾，并按旧规则处理最后一个普通句号。单人术语单独重铸，残差 WAV 全 WAIT。三类都用同一版原语转录指令。
+
+`train.jsonl`、`turns.jsonl` 与 token 文件同时生成。审查阶段统计在 `punctuation_summary.json`，实际写入量看 `summary.json` 的 `sources.main.stats.switch_periods_to_comma` 与 `switch_periods_removed`。原重铸器拒绝的无效数据会在 `rejected.jsonl` 中列出来源和行号，因此两个阶段的统计可能不同。已有 SFT 输出受保护，若需重新构建，指定新的 `--output-dir`。
+
+如需连续执行以上四步，可直接运行 `python3 -u sft_punctuation/run.py all`。执行到训练 JSONL 为止。已分步跑完后无需再运行 all。
+
+### 5. 训练前 Cache
+
+在原来的 ms-swift 3.x 训练环境执行。请先确认 ASR 基座与后续训练匹配。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u sft_punctuation/run.py cache
+cat datasets/1221/sft_full_v3/train.cache/fourth_cache.json
+```
+
+调用原 `SFT-Scripts/prepare_packing_cache.py`，默认 32 个进程、长度统计上限 4096、打乱种子 42。超过长度的行仍在缓存中，检查 `over_limit`。若训练集目录有变动，`cache` 要与 `build` 使用同一个 `--output-dir`。训练脚本的数据集参数改用 `/data/yb/Code/OmniCommit/Fourth/datasets/1221/sft_full_v3/train.cache`。脚本不自动启动训练。
+
+## 本地回归
+
+```bash
+python3 -m pytest -q sft_punctuation/test_pipeline.py
+```
+
+用临时 WAV 和模拟 vLLM 输出检查流程、断点、失败回退和新旧标点规则。实际语义判断质量需要在服务器查看样例。
