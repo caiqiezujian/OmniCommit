@@ -57,7 +57,7 @@ def test_seven_timestamped_lines_recast_and_decode(tmp_path):
     original = source.read_bytes()
     out = tmp_path / "result"
     subprocess.run([sys.executable, str(FOURTH / "Data-Scripts/recast_1s.py"), str(source),
-                    "--output-dir", str(out)], check=True)
+                    "--output-dir", str(out), "--tail-policy", "keep"], check=True)
     assert source.read_bytes() == original
     assert (out / "rejected.jsonl").read_text(encoding="utf-8") == ""
     train = out / "train.1000ms.jsonl"

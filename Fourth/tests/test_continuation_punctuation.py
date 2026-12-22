@@ -78,7 +78,7 @@ def test_only_edit_interior_of_known_source_clip():
     assert revise_continuation_periods(units, 300, protected=unknown)[0] is units
 
 
-def test_opt_in_recasts_once_preserving_audio_actions_and_validating_source(tmp_path):
+def test_default_recasts_once_preserving_audio_actions_and_validating_source(tmp_path):
     audio = tmp_path / "meeting.wav"
     with wave.open(str(audio), "wb") as stream:
         stream.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -107,13 +107,14 @@ def test_opt_in_recasts_once_preserving_audio_actions_and_validating_source(tmp_
 
     def build(name, *extra):
         out = tmp_path / name
-        assert main([str(src), "--output-dir", str(out), "--tail-policy", "short-open", *extra]) == 0
+        assert main([str(src), "--output-dir", str(out), *extra]) == 0
         summary = json.loads((out / "summary.json").read_bytes())
         assert (summary["kept"], summary["rejected"]) == (1, 1)
         return json.loads((out / "train.1000ms.jsonl").read_bytes()), summary
 
-    old, _ = build("baseline")
-    row, summary = build("edited", "--continuation-gap-ms", "300")
+    old, _ = build("baseline", "--no-continuation-punctuation")
+    row, summary = build("edited")
+    assert (summary["tail_policy"], summary["continuation_gap_ms"]) == ("short-open", 300)
     assert src.read_bytes() == original
     assert old["audios"] == row["audios"]
     assert old["recast"]["events"] == row["recast"]["events"]

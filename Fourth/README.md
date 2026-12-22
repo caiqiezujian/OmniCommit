@@ -95,11 +95,11 @@ python SFT-Scripts/check_sft.py \
 
 起声早于当前轮的片段已经自然等待过，原段结束时即可提交。段内有经过校验的子时间戳时用它定位切换，否则用原段起点。构建器只改标签提交时间，继续引用原 WAV，不切文件。每条记录的 `recast.events` 用 `switch_deferred` 标出实际推迟的轮次，`speaker_change` 标出最终提交标记的轮次。总推迟轮数见 `summary.json` 的 `by_chunk_ms.1000.switch_deferred_turns`。
 
-默认 `--tail-policy keep` 保留原文末尾标点和完整音频。若这批也是之前的截取数据，沿用 `--tail-policy short-open`。训练文件、token 清单及 SFT 启动方式与下方配方一致。`summary.json` 中此入口的 `release_on` 为 `source-segment`。
+`recast_1s.py`、`recast_terms_1s.py` 和 `build_full_sft.py` 默认启用 `--tail-policy short-open` 和 `--continuation-gap-ms 300`。尾隙严格小于 1 秒时，训练引用截止到标注结束，去除普通末尾句号，不追加结束轮。需要保留原有标点和完整音频时可显式指定 `--tail-policy keep --no-continuation-punctuation`。`recast_1s.py --legacy` 保留旧默认值。三份数据合并训练见[全量构建说明](Data-Scripts/full_sft.md)。
 
 大批量重铸可以追加 `--workers 4`。每个 CPU 进程独立处理不同记录，主进程按源行顺序写训练文件和拒绝记录。默认使用 1 个进程，进度日志中的 `rows/s` 是从启动起的平均处理速度。
 
-若中英文蒸馏稿还在录音中间误加了句号，可以在上述 `recast_1s.py` 命令追加 `--continuation-gap-ms 300`，并选择新的输出目录。这个选项在重铸时直接用 Python 检查同一人、同一语种的相邻原段。两段的标注间隔须在 0 到指定毫秒数之间，且文字须命中明确的接续句式。例如“从目录上。｜也能反映”会去句号，“如果明天下雨。｜我们就改线上”会改为逗号，“我知道。｜这件事我来处理”会保留句号。`｜` 代表原有段界。
+句中规则检查同一人、同一语种的中英文相邻片段。两段的标注间隔须在 0 到指定毫秒数之间，且文字须命中明确的接续句式。例如“从目录上。｜也能反映”会去句号，“如果明天下雨。｜我们就改线上”会改为逗号，“我知道。｜这件事我来处理”会保留句号。`｜` 代表原有段界。
 
 换人、换语种和重叠发言处保留原标点。拼接录音只处理 `synthesis.clips` 能确认属于同一素材的相邻两段。英文去句号后若两词会粘连，补一个空格。录音末尾仍由 `--tail-policy` 单独控制。
 

@@ -64,6 +64,10 @@ def test_full_sft_appends_residuals_without_replacing_originals(tmp_path):
     summary = json.loads((out / "summary.json").read_bytes())
     assert summary["kept"] == len(raw) == len(turns) == 4
     assert summary["rejected"] == 0
+    assert (summary["tail_policy"], summary["continuation_gap_ms"]) == ("short-open", 300)
+    for key in ("main", "terms"):
+        stats = summary["sources"][key]["stats"]
+        assert stats["open_ended_rows"] == stats["terminal_periods_removed"] == 1
     assert [summary["sources"][key]["kept"] for key in ("main", "terms", "residual")] == [1, 1, 2]
     assert [t["source"] for t in turns] == ["main", "terms", "residual", "residual"]
     assert [t["timestamp_line"] for t in turns] == [1, 1, None, None]
@@ -77,8 +81,11 @@ def test_full_sft_appends_residuals_without_replacing_originals(tmp_path):
         original, tmp_path / "term.wav", audio / "a.wav", audio / "b.wav"]
     replies = [[m["content"] for m in row["messages"][2::2]] for row in rows]
     assert replies[0] == [DIRECT + "几点？", DIRECT + SPK_CHANGE + "九点。", WAIT,
-                          DIRECT + SPK_CHANGE + "오전 아홉 시요.", WAIT]
-    assert replies[1] == [DIRECT + "请核对", DIRECT + " Ascend P2 的标签。", WAIT]
+                          DIRECT + SPK_CHANGE + "오전 아홉 시요"]
+    assert replies[1] == [DIRECT + "请核对", DIRECT + " Ascend P2 的标签"]
+    assert [row["recast"]["events"][-1]["kind"] for row in rows] == [
+        "annotation_end", "annotation_end", "audio_end", "audio_end"]
+    assert [row["recast"]["supervised_frames"] for row in rows[:2]] == [3990 * 16, 1900 * 16]
     # 包括不足一秒的尾块和最终 end_of_audio 的 WAIT。
     assert replies[2:] == [[WAIT] * 2, [WAIT] * 4]
 

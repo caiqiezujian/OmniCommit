@@ -83,14 +83,17 @@ def term_record(source, root, args, *, sidecar):
 
     # 只保护已在正文中出现的术语。若标注将 Ascend 和 P2 分在不同秒，
     # 两段在 P2 对应的真实时间戳结束后一起提交，不能提前猜出后半个型号。
-    matches = list(re.finditer(re.escape(compact(term)), compact(sentence)))
-    inside = {p for match in matches for p in range(match.start() + 1, match.end())}
-    counts = Counter(term_occurrences=len(matches), rows_without_literal_term=int(not matches))
+    counts = Counter()
 
     def schedule(units, render):
+        # 前文可能已删除接续句号。以修订后的实际出字位置保护术语，避免错位一字。
+        body = compact("".join(unit.text for unit in units))
+        matches = list(re.finditer(re.escape(compact(term)), body))
+        inside = {p for match in matches for p in range(match.start() + 1, match.end())}
+        counts.update(term_occurrences=len(matches), rows_without_literal_term=int(not matches))
         combined = []
         offset = 0
-        for unit in recast_1s.span_units(units, counts):
+        for unit in units:
             if offset in inside:
                 previous = combined[-1]
                 combined[-1] = replace(previous, end_ms=max(previous.end_ms, unit.end_ms),
@@ -101,7 +104,8 @@ def term_record(source, root, args, *, sidecar):
             offset += len(compact(unit.text))
         return render(combined), []
 
-    row, stats, gap = recast_1s.recast_record(record, root, args, schedule=schedule, sidecar=sidecar)
+    row, stats, gap = recast_1s.recast_record(record, root, args, schedule=schedule, sidecar=sidecar,
+                                            span_first=True)
     row["recast"]["merged_units"] = counts["term_joins"]
     stats.update(counts)
     return row, stats, gap
@@ -118,9 +122,8 @@ def main(argv=None):
     parser.add_argument("--audio-root", type=Path, help="相对音频路径的根目录，默认取输入文件所在目录")
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--language", default="zh", help="单人录音的主语种，默认 zh")
-    parser.set_defaults(number_format="normalized", tail_policy="keep", continuation_gap_ms=None,
-                        legacy=False, focused_prompt=True)
-    args = parser.parse_args(argv)
+    parser.set_defaults(number_format="normalized", legacy=False, focused_prompt=True)
+    args = recast_1s.parse_recast_args(parser, argv)
     if not re.fullmatch(LANGUAGE, args.language):
         parser.error("--language 需要语种代码，例如 zh、en 或 ko")
     return recast_1s.write_dataset(args, parser, processor=process, report_fields={

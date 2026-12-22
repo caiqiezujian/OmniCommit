@@ -99,7 +99,8 @@ def build(args):
         headers = list(pool.map(residual_header, paths))
     out.mkdir(parents=True, exist_ok=False)
     print(f"[开始] 主集全量 + 单人术语全量 + 旧去人声 {len(paths):,} 条，{args.workers} 进程", flush=True)
-    report = dict(chunk_ms=1000, system_prompt="FOCUSED_SPEAKER_DIGITS", kept=0, rejected=0, sources={})
+    report = dict(chunk_ms=1000, system_prompt="FOCUSED_SPEAKER_DIGITS", kept=0, rejected=0, sources={},
+                  tail_policy=args.tail_policy, continuation_gap_ms=args.continuation_gap_ms)
     train, turns = out / "train.jsonl", out / "turns.jsonl"
     pending = out / "train.jsonl.partial"
     with pending.open("xb") as dst, turns.open("xb") as index, \
@@ -114,6 +115,11 @@ def build(args):
             report["kept"] += kept
             report["rejected"] += bad
             print(f"[{kind}] 写入 {kept:,} 条，异常 {bad:,} 条", flush=True)
+            if kind != "residual":
+                print(f"[{kind}] 截至最后标注 {stats['open_ended_rows']:,} 条，"
+                      f"去末尾句号 {stats['terminal_periods_removed']:,} 处，"
+                      f"去句中句号 {stats['internal_periods_removed']:,} 处，"
+                      f"句号改逗号 {stats['internal_periods_to_comma']:,} 处", flush=True)
             if not kept or (kind == "residual" and kept != len(paths)):
                 raise ValueError(f"{kind} 未生成有效数据或残差未全部写入，详见 {errors.name}")
 
@@ -139,9 +145,8 @@ def main(argv=None):
     parser.add_argument("residual", type=Path, help="旧 residual_20000 目录、manifest.jsonl 或残差 WAV 目录")
     parser.add_argument("--output-dir", type=Path, required=True, help="新建的输出目录")
     parser.add_argument("--workers", type=int, default=32)
-    parser.set_defaults(number_format="normalized", tail_policy="keep", continuation_gap_ms=None,
-                        legacy=False, focused_prompt=True, language="zh")
-    args = parser.parse_args(argv)
+    parser.set_defaults(number_format="normalized", legacy=False, focused_prompt=True, language="zh")
+    args = recast_1s.parse_recast_args(parser, argv)
     if args.workers < 1 or (sys.platform == "win32" and args.workers > 61):
         parser.error("--workers 必须为正数，Windows 上最多 61")
     try:

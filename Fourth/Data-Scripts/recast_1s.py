@@ -153,9 +153,10 @@ def committed_languages(reference, replies):
     return languages
 
 
-def recast_record(record, root, args, *, schedule=None, sidecar=None):
+def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first=False):
     record = normalize_source_record(record)
-    use_spans = schedule is None and not getattr(args, "legacy", False)
+    # Term scheduling also needs the actual span ends before tail and punctuation edits.
+    use_spans = (schedule is None or span_first) and not getattr(args, "legacy", False)
     if use_spans and any(t.get("spans") == [] for t in record["timestamps"]):
         # Empty arrays are equivalent to missing spans for this builder only.
         record = dict(record, timestamps=[dict(t, spans=None) if t.get("spans") == [] else t
@@ -281,6 +282,30 @@ def ordered_results(source, root, args, processor=process_line):
             yield from results
 
 
+def parse_recast_args(parser, argv=None):
+    """Keep production defaults identical for full, main-only and single-speaker term builds."""
+    parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"),
+                        help="默认 short-open，尾隙小于 1 秒时按标注截尾并移除普通句末句号")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--continuation-gap-ms", type=int, metavar="MS",
+                       help="中英文相邻片段符合接续规则时处理内部句号，默认最大间隔 300 ms")
+    group.add_argument("--no-continuation-punctuation", action="store_true",
+                       help="保留所有内部句号")
+    args = parser.parse_args(argv)
+    legacy = getattr(args, "legacy", False)
+    if args.tail_policy is None:
+        args.tail_policy = "keep" if legacy else "short-open"
+    if args.continuation_gap_ms is not None:
+        if args.continuation_gap_ms < 0:
+            parser.error("--continuation-gap-ms must be nonnegative")
+    elif not legacy and not args.no_continuation_punctuation:
+        args.continuation_gap_ms = 300
+    print(f"[标点] 录音末尾 {args.tail_policy}，句中接续最大间隔 "
+          + ("关闭" if args.continuation_gap_ms is None else f"{args.continuation_gap_ms} ms"),
+          file=sys.stderr, flush=True)
+    return args
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -290,13 +315,11 @@ def main(argv=None):
     parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
     parser.add_argument("--focused-prompt", action="store_true",
                         help="直接写入新版原语转录指令，同步计算 turns.jsonl 校验值")
-    parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"), default="keep")
-    parser.add_argument("--continuation-gap-ms", type=int)
     parser.add_argument("--legacy", action="store_true",
-                        help="Use parent end times and defer both speaker and language changes, without turns.jsonl")
+                        help="Use parent end times, defer both switch types and preserve punctuation by default")
     parser.add_argument("--protocol", choices=("speaker", "explicit"), default="speaker",
                         help="explicit is a legacy alias for speaker")
-    args = parser.parse_args(argv)
+    args = parse_recast_args(parser, argv)
     if args.focused_prompt and args.number_format != "normalized":
         parser.error("--focused-prompt requires normalized numbers")
     return write_dataset(args, parser)
@@ -344,8 +367,6 @@ def write_dataset(args, parser, *, processor=process_line, report_fields=None):
     """Share the 1 s training/turns writer, rejection log and bounded process pool."""
     if args.workers < 1 or (sys.platform == "win32" and args.workers > 61):
         parser.error("--workers must be positive (maximum 61 on Windows)")
-    if args.continuation_gap_ms is not None and args.continuation_gap_ms < 0:
-        parser.error("--continuation-gap-ms must be nonnegative")
     if not args.input.is_file():
         parser.error(f"missing input: {args.input}")
     out = args.output_dir

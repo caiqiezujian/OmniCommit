@@ -180,7 +180,7 @@ def test_tagged_language_and_speaker_boundaries_after_wait(tmp_path):
     source.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
 
     for entry, extra, third_reply in [
-        ("recast_1s", ["--continuation-gap-ms", "300"],
+        ("recast_1s", ["--tail-policy", "keep", "--continuation-gap-ms", "300"],
          DIRECT + SPK_CHANGE + "Yes. OK." + SPK_CHANGE + "收到。" + SPK_CHANGE + "好。" + SPK_CHANGE + "Bye."),
         ("build_sft", ["--release-on", "merged-unit"],
          DIRECT + "Yes. OK.收到。" + SPK_CHANGE + "好。" + SPK_CHANGE + "Bye."),

@@ -100,7 +100,7 @@ def test_sft_recast_uses_only_retained_rows(tmp_path):
         assert "history_intervention" not in row
         assert [m["content"] for m in row["messages"][2:12:2]] == [
             DIRECT + "几点？", DIRECT + SPK_CHANGE + "九点。", WAIT,
-            DIRECT + SPK_CHANGE + "오전 아홉 시요.", DIRECT + SPK_CHANGE + "네."]
+            DIRECT + SPK_CHANGE + "오전 아홉 시요.", DIRECT + SPK_CHANGE + "네"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Linux server shell entrypoint")

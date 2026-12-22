@@ -8,6 +8,13 @@
 | 单人术语时间戳 | 用 audio 找录音，以“句子”保留原文和空格，按 timestamps 出字。英文型号不会触发换人。跨标注段的型号等最后一段结束后完整输出。 |
 | 以前生成的残差 WAV | 用实际音频长度生成全 WAIT 样本，含尾块和结束轮。旧的原声地址、行号和 needs_review 均不参与筛选。 |
 
+主集和术语集默认启用两条标点规则。残差 WAV 仍然保留全长。
+
+- `--tail-policy short-open` 按实际 WAV 长度计算最后标注之后的时长。小于 1 秒时，训练引用到最后标注为止，去掉普通句末句号，不再追加 `<end_of_audio>` 和对应的 WAIT。问号、感叹号、省略号和可识别的英文缩写保留。正好 1 秒或更长时保留完整结尾。
+- `--continuation-gap-ms 300` 检查同一人、同一语种的中英文相邻片段。标注间隔在 0～300 ms 且符合接续句式时才去掉中间句号或改成逗号。例如“如果明天下雨。我们就改线上。”的中间句号改成逗号，“我知道。这件事我来处理。”的中间句号保留。
+
+旧版训练文件需要从两个时间戳 JSONL 和原有残差 WAV 重新构建，选择新目录并重新计算缓存。改 Prompt 不会改变标注时间、标点和结束轮。为复现实验，可在 Python 构建命令中指定 `--tail-policy keep --no-continuation-punctuation`。
+
 ## 1. 构建
 
 第二个参数是术语 JSONL 的示例路径，请按实际位置替换。相对音频路径按各自 JSONL 的父目录解析。
@@ -38,7 +45,7 @@ head -n 5 datasets/1221/sft_full/rejected.jsonl
 python3 SFT-Scripts/check_sft.py datasets/1221/sft_full/train.jsonl --rows 100 --decode
 ~~~
 
-核对 `sources` 下三类的 `kept` 之和等于总 `kept`。`turns.jsonl` 同步记录每条的来源和校验值。`train.jsonl` 引用现有音频，训练结束前请保留全部 WAV 的位置。
+核对 `sources` 下三类的 `kept` 之和等于总 `kept`。主集和术语集各自的 `stats` 中，`open_ended_rows` 统计按标注截尾的行数，`terminal_periods_removed` 统计实际去掉的末尾句号，`internal_periods_removed` 和 `internal_periods_to_comma` 分别统计去掉和改成逗号的句中句号。`turns.jsonl` 同步记录每条的来源和校验值。`train.jsonl` 引用现有音频，训练结束前请保留全部 WAV 的位置。
 
 ## 3. 重建缓存并打乱录音顺序
 
