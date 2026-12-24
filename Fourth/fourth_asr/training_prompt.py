@@ -12,6 +12,24 @@ FOCUSED_SPEAKER_DIGITS = (
     f"Use {DIRECT} for new text and {WAIT} when no text is ready. "
     f"Insert {SPK_CHANGE} when the speaker or language changes. Use digits for numbers."
 )
+ENTITY_SPEAKER_DIGITS = (
+    FOCUSED_SPEAKER_DIGITS
+    + " A user turn may start with an Entity Reference list. It is a hint only: use a listed word only "
+      "when it is spoken and sounds like it, never copy a listed word that is not spoken."
+)
+ENTITY_PREFIX = "Entity Reference: "
+
+
+def audio_user_prefix(content, instruction):
+    """Return the exact text before one live audio placeholder, including its newline."""
+    if content == "<audio>":
+        return ""
+    if (instruction == ENTITY_SPEAKER_DIGITS and content.startswith(ENTITY_PREFIX)
+            and content.endswith("\n<audio>")):
+        hint = content[len(ENTITY_PREFIX):-len("\n<audio>")]
+        if hint.strip() and not any(c in hint for c in "<>\r\n\x00"):
+            return content[:-len("<audio>")]
+    raise ValueError("Expected one live audio placeholder, optionally after a single Entity Reference list")
 
 
 def training_system_prompt(protocol, number_format):
@@ -25,3 +43,4 @@ PROMPT_FORMATS = {training_system_prompt(p, mode): (p, mode) for p in PROTOCOLS.
                   for mode in ("normalized", "verbatim")}
 PROMPT_FORMATS[LEGACY_SPEAKER_DIGITS] = (PROTOCOLS["speaker"], "normalized")
 PROMPT_FORMATS[FOCUSED_SPEAKER_DIGITS] = (PROTOCOLS["speaker"], "normalized")
+PROMPT_FORMATS[ENTITY_SPEAKER_DIGITS] = (PROTOCOLS["speaker"], "normalized")

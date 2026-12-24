@@ -19,6 +19,7 @@ from fourth_asr.history_intervention import (
     validate_v3_totals,
 )
 from fourth_asr.training_audio import SAMPLE_RATE
+from fourth_asr.training_prompt import audio_user_prefix
 
 AUDIO_START = "<|audio_start|>"
 AUDIO_END = "<|audio_end|>"
@@ -57,13 +58,16 @@ class LengthCounter:
             raise ValueError("Expected Fourth virtual audio references")
         for msg in row["messages"]:
             content = msg["content"]
-            if msg["role"] == "user" and content == "<audio>":
+            if msg["role"] == "user" and "<audio>" in content:
+                prefix = audio_user_prefix(content, row["messages"][0]["content"])
+                if len(chunks) >= len(audios):
+                    raise ValueError("More audio placeholders than audio references")
                 ref = decode_chunk_ref(audios[len(chunks)])
                 samples = round(ref["input_seconds"] * SAMPLE_RATE)
                 if samples < max(160, round((ref["end"] - ref["start"]) * SAMPLE_RATE)):
                     raise ValueError("Invalid padded Fourth chunk duration")
                 chunks.append(samples)
-                content = AUDIO_START + AUDIO_END
+                content = prefix + AUDIO_START + AUDIO_END
             elif any(tag in content for tag in ("<audio>", AUDIO_START, AUDIO_END, AUDIO_PAD)):
                 raise ValueError("Unexpected audio marker in Fourth messages")
             messages.append(dict(msg, content=content))
@@ -226,6 +230,12 @@ def run(args):
     counter = load_counter(str(model), tokens)
     samples = {}
     points = []
+    # 稀疏词表也要进入一次原生编解码对照，不能只抽到普通 <audio> 轮。
+    entity_report = Path(str(source) + ".entities.json")
+    if entity_report.is_file():
+        entities = json.loads(entity_report.read_text(encoding="utf-8"))
+        if entities.get("output_jsonl") == str(source) and entities.get("first_hint_offset") is not None:
+            points.append(entities["first_hint_offset"])
     report_path = source.parent / "intervention_stats.json"
     stats = None
     if report_path.is_file():

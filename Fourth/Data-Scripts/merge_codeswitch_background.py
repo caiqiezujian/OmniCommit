@@ -285,6 +285,21 @@ def noise_track(path, frames, rate, rng):
     return track / level
 
 
+def add_background(audio, rate, noise, level):
+    """按统一配方原地混音，所有声道保持相同的相对增益。"""
+    # 50 ms 帧的第 90 百分位避免长停顿显著拉低参考音量。全程只用一个增益。
+    size = min(len(audio), max(1, round(rate * 0.05)))
+    blocks = audio[:len(audio) // size * size].reshape(-1, size, audio.shape[1])
+    levels = np.sqrt(np.mean(blocks * blocks, axis=(1, 2), dtype=np.float64))
+    reference = max(float(np.percentile(levels, 90)), rms(audio), 0.002)
+    target_rms = min(reference * 10 ** (-SNR_DB / 20), 10 ** (MAX_BG_DBFS / 20))
+    noise *= min(target_rms / level, MAX_BG_PEAK / float(np.max(np.abs(noise))))
+    audio += noise[:, None]
+    peak = float(np.max(np.abs(audio)))
+    if peak > 0.999:
+        audio *= 0.999 / peak
+
+
 def version(path):
     info = os.stat(path)
     return str(path), info.st_size, info.st_mtime_ns
@@ -338,17 +353,7 @@ def mix_one(number, path, beds, target):
             # 多段背景恰好反相抵消时，降低最后一段的权重后重新计算。
             noise -= 0.5 * track
             level = rms(noise)
-        # 50 ms 帧的第 90 百分位避免长停顿显著拉低参考音量。全程只用一个增益。
-        size = min(len(audio), max(1, round(rate * 0.05)))
-        blocks = audio[:len(audio) // size * size].reshape(-1, size, audio.shape[1])
-        levels = np.sqrt(np.mean(blocks * blocks, axis=(1, 2), dtype=np.float64))
-        reference = max(float(np.percentile(levels, 90)), rms(audio), 0.002)
-        target_rms = min(reference * 10 ** (-SNR_DB / 20), 10 ** (MAX_BG_DBFS / 20))
-        noise *= min(target_rms / level, MAX_BG_PEAK / float(np.max(np.abs(noise))))
-        audio += noise[:, None]
-        peak = float(np.max(np.abs(audio)))
-        if peak > 0.999:
-            audio *= 0.999 / peak
+        add_background(audio, rate, noise, level)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as tmp:
             tmp_path = Path(tmp.name)

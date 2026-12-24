@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .chunk_refs import decode_chunk_ref
 from .history_intervention import validate_intervention, validate_v3_totals
 from .protocol import DIRECT, EOS, PROTOCOLS, SPK_CHANGE, WAIT, protocol_for_tokens
-from .training_prompt import PROMPT_FORMATS
+from .training_prompt import PROMPT_FORMATS, audio_user_prefix
 from .training_audio import SAMPLE_RATE, chunk_wav_bytes
 
 
@@ -125,8 +125,7 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
             if segment["path"] != source_path or abs(segment["start"] - previous_end) > 1e-9:
                 raise ValueError("Audio references must cover one recording contiguously from zero")
             previous_end = segment["end"]
-            if _content(messages[1 + 2*i], "user") != "<audio>":
-                raise ValueError("Expected one live audio placeholder")
+            audio_user_prefix(_content(messages[1 + 2*i], "user"), instruction)
             reply = _content(messages[2 + 2*i], "assistant")
             text = profile.parse_reply(reply)
             if silence_only and reply != WAIT:
