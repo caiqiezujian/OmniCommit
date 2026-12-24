@@ -15,6 +15,8 @@ from fourth_asr.chunk_refs import PREFIX, decode_chunk_ref, encode_chunk_ref
 from fourth_asr.protocol import DIRECT, EOS, SPK_CHANGE, WAIT, get_protocol
 from fourth_asr.sft_checks import validate_row
 from fourth_asr.training_audio import chunk_wav_bytes
+from fourth_asr.training_prompt import ENTITY_SPEAKER_DIGITS
+import mix_chunk_lengths as mixer
 from mix_chunk_lengths import mix_dataset, mix_row
 
 
@@ -110,6 +112,7 @@ def test_random15_is_exact_reproducible_and_preserves_each_reference(tmp_path):
                 data = decode_chunk_ref(ref)
                 start, end = int(data["start"]), int(data["end"])
                 assert data == dict(start=start, end=end, input_seconds=end-start, path=str(tmp_path / f"{i}.wav"))
+                # 此样本每 6 秒含一轮受保护的换人，最长连续区间只有 5 秒。
                 assert 1 <= end - start <= 5
                 group_sizes.add(end - start)
                 n_long += end - start > 1
@@ -217,3 +220,107 @@ def test_legacy_protocol_and_source_file_guards(tmp_path, name):
     data = decode_chunk_ref(mixed["audios"][0])
     assert all(data[k] == v for k, v in guards.items())
     validate_row(mixed, set(profile.tokens), decode=True)
+
+
+def with_hints(row, hints):
+    row["messages"][0]["content"] = ENTITY_SPEAKER_DIGITS
+    for t, terms in hints.items():
+        row["messages"][2*t-1]["content"] = f"Entity Reference: {terms}\n<audio>"
+    return row
+
+
+def test_merge_lists_and_preserve_answers(tmp_path):
+    wav = tmp_path / "terms.wav"
+    sf.write(wav, np.zeros(16000 * 5, dtype=np.int16), 16000)
+    row = with_hints(training_row(wav, [WAIT, DIRECT + " 黑后", WAIT, DIRECT + " Pinot Noir ", WAIT]),
+                     {2: "黑后, Pinot Noir, 慕山", 3: "慕山, 네이처지", 4: "黑后, Pinot Noir"})
+    mixed = mix_row(row, [5], get_protocol("speaker"))
+    assert mixed["messages"][1]["content"] == "Entity Reference: 黑后, Pinot Noir, 慕山, 네이처지\n<audio>"
+    assert mixed["messages"][2]["content"] == DIRECT + " 黑后 Pinot Noir "
+    assert mixed["messages"][-2:] == row["messages"][-2:]
+    assert len(mixed["audios"]) == 1
+    validate_row(mixed, decode=True)
+    assert mix_row(row, [2, 1, 1, 1], get_protocol("speaker"))["messages"][1] == row["messages"][3]
+
+
+@pytest.mark.parametrize("replies", [[WAIT] * 8, [DIRECT + " hi", WAIT] * 4])
+def test_eight_seconds_only_without_hints(tmp_path, replies):
+    row = training_row(tmp_path / "a.wav", replies, silence=all(r == WAIT for r in replies))
+    profile = get_protocol("speaker")
+    mixed = mix_row(row, [8], profile)
+    validate_row(mixed)
+    assert decode_chunk_ref(mixed["audios"][0])["input_seconds"] == 8
+    assert mixed["messages"][2]["content"] == (WAIT if replies[0] == WAIT else DIRECT + " hi" * 4)
+    with_hints(row, {8: "a, b"})
+    for widths in ([8], [6, 1, 1], [1, 7]):
+        with pytest.raises(ValueError, match="5 秒"):
+            mix_row(row, widths, profile)
+    mixed = mix_row(row, [3, 5], profile)
+    validate_row(mixed)
+    assert mixed["messages"][3] == row["messages"][15]
+
+
+def test_stratified_sample_and_parallel_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(mixer, "BLOCK", 7001)  # 多个块切在行中间
+    rows = []
+    for i in range(120):
+        row = training_row(tmp_path / f"{i}.wav", [WAIT] * 10 if i < 40 else [DIRECT + " a"] * 10)
+        rows.append(with_hints(row, {8: "a, b"} if i >= 80 else {}))
+    source = tmp_path / "train.jsonl"
+    raw = write_train(source, rows)
+    out = tmp_path / "out.jsonl"
+    stats = mix_dataset(source, out, seed=91, workers=2)
+    assert stats["selected_by_kind"] == {"all_wait": 6, "plain": 6, "entity": 6}
+    assert sum(stats["merged_groups_by_kind"]["entity"].values()) == 6
+    assert max(stats["merged_groups_by_kind"]["entity"]) <= 5
+    assert max(stats["merged_groups_by_seconds"]) == 8
+    again = tmp_path / "again.jsonl"
+    assert mix_dataset(source, again, seed=91, workers=1) == stats
+    assert out.read_bytes() == again.read_bytes()
+    lines = out.read_bytes().splitlines(keepends=True)
+    assert len(lines) == len(raw)
+    for i, line in enumerate(lines):
+        row = json.loads(line)
+        validate_row(row)
+        if i >= 80 and line != raw[i]:
+            refs = [decode_chunk_ref(r) for r in row["audios"]]
+            assert max(r["input_seconds"] for r in refs) <= 5
+            hinted, = [r for r, m in zip(refs, row["messages"][1::2]) if m == rows[i]["messages"][15]]
+            assert hinted["input_seconds"] >= 2 and hinted["start"] <= 7 < hinted["end"]
+
+
+def test_rare_classes_and_protected_hint(tmp_path):
+    source, out = tmp_path / "train.jsonl", tmp_path / "mixed.jsonl"
+    speech = training_row(tmp_path / "a.wav", [DIRECT + "好", WAIT])
+    silent = training_row(tmp_path / "b.wav", [WAIT, WAIT], silence=True)
+    marked = with_hints(training_row(tmp_path / "c.wav", [DIRECT + "你", DIRECT + "好",
+                        DIRECT + SPK_CHANGE + "Hi", WAIT]), {3: "Hi, 热词"})
+    write_train(source, [speech] * 18 + [silent, marked])
+    stats = mix_dataset(source, out, seed=1)
+    assert stats["selected_by_kind"] == dict(all_wait=1, plain=1, entity=1)
+    mixed = json.loads(out.read_bytes().splitlines()[-1])
+    assert mixed["messages"][3:] == marked["messages"][5:]
+    validate_row(mixed)
+
+
+def test_history_mask_keeps_correct_turns(tmp_path):
+    row = training_row(tmp_path / "old.wav", [WAIT, WAIT, DIRECT + "translated", WAIT, DIRECT + "原文"])
+    row["history_intervention"] = dict(source_lang="zh", target_lang="en", masked_turns=[3], recovery_turn=5)
+    profile = get_protocol("speaker")
+    mixed = mix_row(row, [2, 1, 1, 1], profile)
+    assert mixed["history_intervention"] == dict(row["history_intervention"], masked_turns=[2], recovery_turn=4)
+    validate_row(mixed)
+    with pytest.raises(ValueError, match="保护轮"):
+        mix_row(row, [2, 2, 1], profile)
+
+
+def test_invalid_hint_does_not_publish(tmp_path):
+    source, out = tmp_path / "train.jsonl", tmp_path / "out.jsonl"
+    row = training_row(tmp_path / "a.wav", [WAIT, WAIT])
+    broken = with_hints(training_row(tmp_path / "b.wav", [WAIT, WAIT]), {2: "x\n<audio>"})
+    write_train(source, [row, broken])
+    out.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="第 2 行"):
+        mix_dataset(source, out, percent=100)
+    assert out.read_bytes() == b"existing"
+    assert not Path(str(out) + ".tokens.txt").exists()
