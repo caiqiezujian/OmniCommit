@@ -70,6 +70,26 @@ python3 -u SFT-Scripts/check_sft.py datasets/1221/sft_full_v3/train.jsonl --rows
 
 如需连续执行以上四步，可直接运行 `python3 -u sft_punctuation/run.py all`。执行到训练 JSONL 为止。已分步跑完后无需再运行 all。
 
+### 可选步骤　用第二批单人 TTS 更新已构建的训练集
+
+在 `Fourth/` 下运行。三个输入按顺序是上一步的训练集、第一批术语时间戳、第二批术语时间戳。`--output` 指定新的文件完整路径。第二批的文件名以实际存放位置为准。
+
+```bash
+python3 -u Data-Scripts/merge_tts_terms.py \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1221/sft_full_v3/train.jsonl \
+  /data/data_process/yb/multilingual_asr/data/TTS-terms-2/timestamped.jsonl \
+  /data/data_process/yb/multilingual_asr/data/entity_yb_tts/timestamped.jsonl \
+  --output /data/yb/Code/OmniCommit/Fourth/datasets/1221/sft_full_v4/train.jsonl \
+  --workers 32
+```
+
+- 第一批按 `术语` 和 `audio` 定位旧训练行。第二批用 `term` 匹配，去掉首尾空白，区分大小写、符号和内部空格。第一批独有的训练行照原样保留。若两批各有 2 条和 3 条 `SPDT`，合并后保留第二批的 3 条。第二批独有的录音也全部加入。
+- 只重铸第二批，`text` 是全文，`split_text` 是分行文本。沿用单人 1 秒重铸、跨秒术语保护、300 ms 接续和 `short-open` 规则。第二批 WAV 必须可读。无需重新运行标点模型或全量构建。
+- 有配套的 `turns.jsonl` 时逐行核对并同步输出，只替换来源为 `terms` 的行。单独提供训练文件时按完整音频路径定位，需确保第一批与其他来源没有共用同一路径。两批录音的文件名可以相同。
+- 输出附带 token 文件和 `train.jsonl.merge.json` 统计。输入文件保持不变，若第二批有坏行会报告行号并停止，已有文件不会被覆盖。
+
+使用新训练集时，下一步直接执行 `python3 -u sft_punctuation/run.py cache --output-dir /data/yb/Code/OmniCommit/Fourth/datasets/1221/sft_full_v4 --workers 32`。训练加载新目录的 `train.cache`。
+
 ### 5. 训练前 Cache
 
 在原来的 ms-swift 3.x 训练环境执行。请先确认 ASR 基座与后续训练匹配。
