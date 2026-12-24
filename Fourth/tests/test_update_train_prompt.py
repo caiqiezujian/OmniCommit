@@ -11,7 +11,7 @@ import pytest
 
 FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH))
-from fourth_asr.training_prompt import FOCUSED_SPEAKER_DIGITS, LEGACY_SPEAKER_DIGITS, SPEAKER_DIGITS
+from fourth_asr.training_prompt import ENTITY_SPEAKER_DIGITS, LEGACY_SPEAKER_DIGITS, SPEAKER_DIGITS
 
 
 def run(source):
@@ -39,7 +39,7 @@ def example(prompt):
 
 def test_all_prompts_in_place_preserve_layout_and_idempotence(tmp_path):
     source = tmp_path / "train.jsonl"
-    prompts = [LEGACY_SPEAKER_DIGITS, FOCUSED_SPEAKER_DIGITS, SPEAKER_DIGITS, '定制 "ASR"\n示例\\内容']
+    prompts = [LEGACY_SPEAKER_DIGITS, ENTITY_SPEAKER_DIGITS, SPEAKER_DIGITS, '定制 "ASR"\n示例\\内容']
     rows = [example(p) for p in prompts]
     lines = [b"  " + encode(row) + b" " for row in rows]
     source.write_bytes(BOM_UTF8 + b"\r\n".join(lines))
@@ -51,7 +51,7 @@ def test_all_prompts_in_place_preserve_layout_and_idempotence(tmp_path):
     output_lines = updated[len(BOM_UTF8):].split(b"\r\n")
     assert output_lines[1] == lines[1]
     for row in rows:
-        row["messages"][0]["content"] = FOCUSED_SPEAKER_DIGITS
+        row["messages"][0]["content"] = ENTITY_SPEAKER_DIGITS
     assert list(map(json.loads, output_lines)) == rows
 
     # Use an old timestamp so a rewrite is detectable even on coarse filesystems.
@@ -70,14 +70,14 @@ def turn(line, number):
 
 def test_paired_turn_hashes_match_written_bytes(tmp_path):
     source, index = tmp_path / "train.jsonl", tmp_path / "turns.jsonl"
-    rows = [encode(example(p)) for p in ("手写提示", FOCUSED_SPEAKER_DIGITS, SPEAKER_DIGITS)]
+    rows = [encode(example(p)) for p in ("手写提示", ENTITY_SPEAKER_DIGITS, SPEAKER_DIGITS)]
     source.write_bytes(b"\n".join(rows) + b"\n")
     index.write_bytes(b"".join(encode(turn(raw, i)) + b"\n" for i, raw in enumerate(rows, 1)))
     result = run(source)
     assert result.returncode == 0, result.stderr
     updated = source.read_bytes().splitlines()
     assert len(updated) == len(rows)
-    assert all(json.loads(raw)["messages"][0]["content"] == FOCUSED_SPEAKER_DIGITS for raw in updated)
+    assert all(json.loads(raw)["messages"][0]["content"] == ENTITY_SPEAKER_DIGITS for raw in updated)
     assert list(map(json.loads, index.read_bytes().splitlines())) == [
         turn(raw, i) for i, raw in enumerate(updated, 1)]
 
@@ -99,7 +99,7 @@ def test_parallel_scan_boundaries_and_exact_bytes(tmp_path):
     source = tmp_path / "train.jsonl"
     block = 8 * 1024 * 1024
     old = encode('自定义\n"试试"')
-    new = encode(FOCUSED_SPEAKER_DIGITS)
+    new = encode(ENTITY_SPEAKER_DIGITS)
 
     def record(prompt, padding):
         # 独立验证 content 在 role 之前、嵌套同名字段、非标准数字写法及转义的键名。
@@ -124,5 +124,5 @@ def test_stale_turns_protected_and_unrelated_index_can_be_ignored(tmp_path):
     assert train.read_bytes() == original and index.read_bytes() == meta
     subprocess.run([sys.executable, str(FOURTH / "Data-Scripts" / "update_train_prompt.py"),
                     str(train), "--no-turns"], check=True, timeout=30)
-    assert json.loads(train.read_bytes())["messages"][0]["content"] == FOCUSED_SPEAKER_DIGITS
+    assert json.loads(train.read_bytes())["messages"][0]["content"] == ENTITY_SPEAKER_DIGITS
     assert index.read_bytes() == meta

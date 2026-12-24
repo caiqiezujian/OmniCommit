@@ -19,7 +19,7 @@ from fourth_asr.history_intervention import (
     validate_v3_totals,
 )
 from fourth_asr.training_audio import SAMPLE_RATE
-from fourth_asr.training_prompt import audio_user_prefix
+from fourth_asr.training_prompt import ENTITY_PREFIX, audio_user_prefix
 
 AUDIO_START = "<|audio_start|>"
 AUDIO_END = "<|audio_end|>"
@@ -152,6 +152,34 @@ def check_history_packing(counter, rows):
     return checked
 
 
+def has_entities(row):
+    return any(m["role"] == "user" and m["content"].startswith(ENTITY_PREFIX) for m in row["messages"])
+
+
+def check_entity_inputs(counter, row, encoded):
+    """确认热词确实到达训练模板对应的音频前，并且不会当作待预测的答案。"""
+    ids, labels = list(encoded["input_ids"]), list(encoded["labels"])
+    weights = encoded.get("loss_scale")
+    begin = counter.tokenizer.convert_tokens_to_ids("<|im_start|>")
+    starts = [i for i, token in enumerate(ids) if token == counter.start]
+    users = [m["content"] for m in row["messages"] if m["role"] == "user" and "<audio>" in m["content"]]
+    if len(starts) != len(users) or len(ids) != len(labels):
+        raise ValueError("热词检查时音频轮数或标签长度不一致")
+    for turn, (pos, content) in enumerate(zip(starts, users), 1):
+        if not content.startswith(ENTITY_PREFIX):
+            continue
+        left = next((j for j in range(pos - 1, -1, -1) if ids[j] == begin), None)
+        if left is None:
+            raise ValueError(f"热词第 {turn} 轮缺少用户消息起点")
+        text = counter.tokenizer.decode(ids[left+1:pos], skip_special_tokens=False,
+                                        clean_up_tokenization_spaces=False)
+        if not text.endswith(content[:-len("<audio>")]):
+            raise ValueError(f"热词第 {turn} 轮丢失或被改写")
+        if any(t != -100 for t in labels[left:pos]) or (
+                weights is not None and any(float(w) != 0 for w in weights[left:pos])):
+            raise ValueError(f"热词第 {turn} 轮错误地参与了答案监督")
+
+
 def _check_history_pair(counter, first, other):
     from audit_encoded_lengths import check_assistant_turns
 
@@ -161,6 +189,8 @@ def _check_history_pair(counter, first, other):
         if len(encoded["input_ids"]) != row["length"]:
             raise ValueError("Stored length differs from native encoding after history intervention")
         meta = row["history_intervention"]
+        if has_entities(row):
+            check_entity_inputs(counter, row, encoded)
         masked = check_assistant_turns(row["messages"], encoded, counter.tokenizer, intervention=meta)
         if meta:
             print(f"[干预检查] 第 {meta['masked_turns']} 轮仅屏蔽译文正文 {masked} token，"
@@ -231,8 +261,17 @@ def run(args):
     samples = {}
     points = []
     # 稀疏词表也要进入一次原生编解码对照，不能只抽到普通 <audio> 轮。
+    preflight = Path(str(source) + ".preflight.json")
     entity_report = Path(str(source) + ".entities.json")
-    if entity_report.is_file():
+    audit = None
+    if preflight.is_file():
+        info = json.loads(preflight.read_text(encoding="utf-8"))
+        if (info.get("source_size"), info.get("source_mtime_ns")) == (size, source_stat.st_mtime_ns):
+            audit = info
+            points.extend(info["first_offsets"][k] for k in ("entity", "plain") if k in info["first_offsets"])
+        else:
+            print("[提示] 预检后数据已变化，建议重新运行 check_train_prompt.py", flush=True)
+    elif entity_report.is_file():
         entities = json.loads(entity_report.read_text(encoding="utf-8"))
         if entities.get("output_jsonl") == str(source) and entities.get("first_hint_offset") is not None:
             points.append(entities["first_hint_offset"])
@@ -287,6 +326,13 @@ def run(args):
         if len(train) != 1 or list(train[0]) != probe_rows:
             raise RuntimeError(f"ms-swift {swift_version} did not read the packing cache as expected")
         checked = check_history_packing(counter, list(train[0]))
+        entity = next((r for r in train[0] if has_entities(r)), None)
+        if audit and audit["entity_rows"] and entity is None:
+            raise ValueError("未读到预检记录的热词样本，请重新运行 check_train_prompt.py")
+        if entity is not None:
+            other = next((r for r in train[0] if not has_entities(r)), entity)
+            _check_history_pair(counter, entity, other)
+            print("[热词检查] 训练模板保留了热词，热词未计入答案损失，打包后监督一致", flush=True)
         del train
         print(f"[check] ms-swift {swift_version} cached dataset reader passed", flush=True)
         print(f"[缓存] CPU 进程数 {workers}，全量检查干预标签和恢复轮，"
@@ -345,6 +391,8 @@ def run(args):
         del data
         saved = load_from_disk(str(staged))
         count = len(saved)
+        if audit and count != audit["rows"]:
+            raise RuntimeError("缓存行数与预检结果不一致")
         if not count or saved[0]["length"] < 1:
             raise RuntimeError("Could not reopen the exported dataset")
         if changed and len(saved) - saved.data.column("history_intervention").null_count != changed:
@@ -358,6 +406,8 @@ def run(args):
             "format": 4 if versioned else 3 if tagged else 2 if changed else 1,
             **({"by_mode": by_mode} if versioned else {}),
             "source": str(source), "rows": count, "hf_model": str(model),
+            "source_size": size, "source_mtime_ns": source_stat.st_mtime_ns,
+            "entity_probe_verified": entity is not None,
             "intervention_rows": changed, "masked_turns": masked, "length_limit": limit, "over_limit": over,
             "verified_intervention_rows": changed, "verify_intervention_audio": native_all,
             "tokenizers": version("tokenizers") if changed else None,

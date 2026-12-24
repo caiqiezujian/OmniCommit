@@ -17,10 +17,14 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from replace_sft_prompt import FOCUSED_SPEAKER_DIGITS, publish_in_place, row_hash, verify_inputs
+from replace_sft_prompt import publish_in_place, row_hash, verify_inputs
+from fourth_asr.protocol import PROTOCOLS
+from fourth_asr.sft_checks import read_tokens, validate_row
+from fourth_asr.training_prompt import ENTITY_SPEAKER_DIGITS, ENTITY_PREFIX
 
 
-PROMPT = json.dumps(FOCUSED_SPEAKER_DIGITS, ensure_ascii=False).encode("utf-8")
+PROMPT = json.dumps(ENTITY_SPEAKER_DIGITS, ensure_ascii=False).encode("utf-8")
+TOKENS = PROTOCOLS["speaker"].tokens
 BLOCK = 8 * 1024 * 1024
 DECODER = json.JSONDecoder()
 
@@ -43,16 +47,15 @@ def field_start(text, start, name):
         pos = skip_space(text, end) + 1
 
 
-def prompt_span(raw):
+def prompt_span(raw, row):
     """只定位 JSON 字符串本身，保留数字原写法、缩进、转义和换行。"""
-    text = raw.decode("utf-8")
-    row = json.loads(text)
     messages = row.get("messages") if isinstance(row, dict) else None
     first = messages[0] if isinstance(messages, list) and messages else None
     if not isinstance(first, dict) or first.get("role") != "system" or not isinstance(first.get("content"), str):
         raise ValueError("需要 messages[0] 为含字符串 content 的 system 消息")
-    if first["content"] == FOCUSED_SPEAKER_DIGITS:
+    if first["content"] == ENTITY_SPEAKER_DIGITS:
         return None
+    text = raw.decode("utf-8")
     start = field_start(text, 0, "messages")
     pos = field_start(text, start + 1, "content")
     value, end = DECODER.raw_decode(text, pos)
@@ -62,10 +65,12 @@ def prompt_span(raw):
     return begin, begin + len(text[pos:end].encode("utf-8"))
 
 
-def scan_block(source, start, stop, indexed):
+def scan_block(source, start, stop, indexed, check):
     # 每行归属行首所在的块。子进程只返回字节位置和可选校验值，不传送整行音频引用。
     edits, hashes = [], []
     lines = rows = 0
+    hints = turns = delta = 0
+    first = {}
     with source.open("rb", buffering=256 * 1024) as stream:
         if start:
             stream.seek(start - 1)
@@ -79,35 +84,45 @@ def scan_block(source, start, stop, indexed):
             prefix = len(BOM_UTF8) if offset == 0 and raw.startswith(BOM_UTF8) else 0
             try:
                 if raw[prefix:].isspace() or len(raw) == prefix:
-                    if indexed:
-                        raise ValueError("空行无法对齐 turns.jsonl")
+                    if indexed or check:
+                        raise ValueError("空行无法对齐训练数据")
                     offset += len(raw)
                     continue
-                span = prompt_span(raw[prefix:])
-            except (ValueError, RecursionError, IndexError) as exc:
-                return lines, rows, edits, hashes, str(exc)
+                body = raw[prefix:]
+                row = json.loads(body)
+                span = prompt_span(body, row)
+                if check:
+                    row["messages"][0]["content"] = ENTITY_SPEAKER_DIGITS
+                    validate_row(row, TOKENS, decode=check == "decode", check_headers=check == "headers")
+                    n = sum(m["content"].startswith(ENTITY_PREFIX) for m in row["messages"][1::2])
+                    first.setdefault("entity" if n else "plain", offset + delta)
+                    hints += bool(n)
+                    turns += n
+            except Exception as exc:
+                return lines, rows, edits, hashes, str(exc), None
             rows += 1
             updated = None
             if span is not None:
                 a, b = prefix + span[0], prefix + span[1]
                 edits.append((offset + a, offset + b))
+                delta += len(PROMPT) - (b - a)
                 if indexed:
                     updated = row_hash(raw[:a] + PROMPT + raw[b:])
             if indexed:
                 hashes.append((row_hash(raw), updated))
             offset += len(raw)
-    return lines, rows, edits, hashes, None
+    return lines, rows, edits, hashes, None, (hints, turns, delta, first)
 
 
-def blocks(source, size, workers, indexed):
+def blocks(source, size, workers, indexed, check):
     starts = iter(range(0, size, BLOCK))
     if workers == 1 or size <= BLOCK:
         for start in starts:
-            yield scan_block(source, start, start + BLOCK, indexed)
+            yield scan_block(source, start, start + BLOCK, indexed, check)
         return
     with ProcessPoolExecutor(max_workers=workers) as pool:
         def submit(start):
-            return pool.submit(scan_block, source, start, start + BLOCK, indexed)
+            return pool.submit(scan_block, source, start, start + BLOCK, indexed, check)
 
         pending = deque(submit(start) for start in islice(starts, workers * 2))
         while pending:
@@ -154,26 +169,46 @@ def sync_hashes(src, dst, hashes, first_line):
             dst.write(raw)
 
 
-def update(source, workers=32, sync_turns=True):
+def update(source, workers=32, sync_turns=True, *, check=None):
     source = source.resolve(strict=True)
     index = source.with_name("turns.jsonl")
+    specific = Path(str(source) + ".turns.jsonl")
+    if source.name != "train.jsonl" and specific.is_file():
+        index = specific
     if source == index:
         raise ValueError("请指定训练 JSONL 文件")
     indexed = sync_turns and index.is_file()
     inputs = {p: p.stat() for p in ([source, index] if indexed else [source])}
+    token_path = Path(str(source) + ".tokens.txt")
+    token_bytes = ("\n".join(TOKENS) + "\n").encode()
+    if check:
+        existing = token_path if token_path.exists() else source.with_name("token.txt")
+        if existing.exists():
+            inputs[existing] = existing.stat()
+            if read_tokens(existing) != set(TOKENS):
+                raise ValueError(f"协议文件与 speaker 训练数据不符，{existing}")
+            token_bytes = existing.read_bytes()
     size = inputs[source].st_size
     began = last = monotonic()
     lines = rows = changed = 0
+    hints = turns = delta = 0
+    offsets = {}
     print(f"[开始] {source}，{size / 2**30:.2f} GiB，最多 {workers} 进程，同步索引 {indexed}", flush=True)
     with TemporaryDirectory(prefix=".train-prompt-", dir=source.parent) as temp:
         pending, paired = Path(temp) / "train", Path(temp) / "turns"
         with source.open("rb", buffering=BLOCK) as src, pending.open("wb", buffering=BLOCK) as dst, \
                 (index.open("rb") if indexed else nullcontext()) as meta, \
                 (paired.open("wb") if indexed else nullcontext()) as updated:
-            for part, result in enumerate(blocks(source, size, workers, indexed), 1):
-                count, valid, edits, hashes, error = result
+            for part, result in enumerate(blocks(source, size, workers, indexed, check), 1):
+                count, valid, edits, hashes, error, stats = result
                 if error is not None:
                     raise ValueError(f"第 {lines + count} 行，{error}")
+                hinted, references, difference, first = stats
+                for kind, pos in first.items():
+                    offsets.setdefault(kind, pos + delta)
+                hints += hinted
+                turns += references
+                delta += difference
                 if indexed:
                     sync_hashes(meta, updated, hashes, lines + 1)
                 for a, b in edits:
@@ -195,24 +230,42 @@ def update(source, workers=32, sync_turns=True):
             if indexed and meta.readline():
                 raise ValueError("turns.jsonl 比训练集多行，若为独立拼接的训练集，可加 --no-turns")
         verify_inputs(inputs)
+        if check and not token_path.exists():
+            with token_path.open("xb") as f:
+                f.write(token_bytes)
         if changed:
             publish_in_place(source, pending, index if indexed else None, paired)
+        if check:
+            status = source.stat()
+            report = dict(source=str(source), source_size=status.st_size, source_mtime_ns=status.st_mtime_ns,
+                          rows=rows, updated=changed, entity_rows=hints, entity_turns=turns,
+                          first_offsets=offsets, audio_check=check, prompt=ENTITY_SPEAKER_DIGITS)
+            audit = Path(temp) / "report"
+            audit.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            audit.replace(str(source) + ".preflight.json")
+            print(f"[预检通过] 热词 {hints:,} 条 / {turns:,} 轮，普通 {rows-hints:,} 条，音频检查 {check}")
+            if changed or (source.parent / "train.cache").exists():
+                print("[提示] 新数据请重新构建 Cache，已有 train.cache 不会被删除或覆盖。")
     print(f"[完成] 共 {rows:,} 条，原地更新 {changed:,} 条，已是最新 {rows-changed:,} 条，"
           f"耗时 {monotonic()-began:.1f} 秒", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(preflight=False):
+    parser = argparse.ArgumentParser(description="统一热词 Prompt 并检查 SFT 数据，默认检查所有音频文件头。" if preflight else __doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("train", type=Path)
     parser.add_argument("--workers", type=int, default=32, help="最大扫描进程数，默认 32")
     parser.add_argument("--no-turns", action="store_true", help="仅用于同目录索引与本训练集无关的情况，保留该索引原样")
+    if preflight:
+        parser.add_argument("--audio", choices=["headers", "decode", "none"], default="headers",
+                            help="headers 读取文件头，decode 逐块解码，none 只检查数据格式")
     args = parser.parse_args()
     if args.workers < 1 or (sys.platform == "win32" and args.workers > 61):
         parser.error("--workers 必须为正整数，Windows 上最多 61")
     try:
-        update(args.train, args.workers, not args.no_turns)
+        update(args.train, args.workers, not args.no_turns, check=args.audio if preflight else None)
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"更新失败，未发布新训练文件。{exc}\n")
+        parser.exit(1, f"检查或更新失败，{exc}\n")
 
 
 if __name__ == "__main__":

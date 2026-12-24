@@ -83,7 +83,7 @@ def _check_annotation_frames(meta, path, end_seconds, *, decode, allow_header_lo
                          f"(supervised_frames={supervised_frames!r}, source_frames={source_frames!r})")
 
 
-def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup=False):
+def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup=False, check_headers=False):
     """Validate one recording from fresh state and return the special tokens it uses."""
     allowed = {"audios", "messages", "recast", "history_intervention"}
     if not isinstance(row, dict) or not {"audios", "messages"} <= row.keys() <= allowed:
@@ -114,8 +114,15 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
         raise ValueError("Unexpected Fourth system instruction")
     if not open_end and (_content(messages[-2], "user") != EOS or _content(messages[-1], "assistant") != WAIT):
         raise ValueError("Expected final text-only end_of_audio followed by standalone WAIT")
-    if decode:
+    if decode or check_headers:
         import soundfile as sf
+    if check_headers:
+        source_info = sf.info(source_path)
+        file_stat = Path(source_path).stat()
+        if source_info.samplerate != SAMPLE_RATE:
+            from scipy.signal import resample_poly
+            if not callable(resample_poly):
+                raise ValueError("非 16 kHz 音频需要 scipy.signal.resample_poly")
     tokens = set() if open_end else {WAIT}
     has_text, previous_end = False, 0
     switch_turns = []
@@ -124,6 +131,17 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
             segment = decode_chunk_ref(ref)
             if segment["path"] != source_path or abs(segment["start"] - previous_end) > 1e-9:
                 raise ValueError("Audio references must cover one recording contiguously from zero")
+            samples = round(segment["input_seconds"] * SAMPLE_RATE)
+            if samples < max(160, round((segment["end"] - segment["start"]) * SAMPLE_RATE)):
+                raise ValueError("Invalid padded Fourth chunk duration")
+            if check_headers:
+                sr = source_info.samplerate
+                if (segment["end"] > source_info.frames / sr + 1e-8
+                        or round(segment["start"] * sr) >= round(segment["end"] * sr)):
+                    raise ValueError(f"音频分块越界或为空 {source_path}")
+                for key, actual in (("audio_size_bytes", file_stat.st_size), ("audio_mtime_ns", file_stat.st_mtime_ns)):
+                    if key in segment and segment[key] != actual:
+                        raise ValueError(f"原音频已变化，{key} 不匹配 {source_path}")
             previous_end = segment["end"]
             audio_user_prefix(_content(messages[1 + 2*i], "user"), instruction)
             reply = _content(messages[2 + 2*i], "assistant")
@@ -154,10 +172,11 @@ def validate_row(row, token_inventory=None, decode=False, *, allow_header_lookup
     if expected_switches is not None and expected_switches != set(switch_turns):
         raise ValueError("recast speaker_change events differ from the assistant replies")
     if open_end:
-        _check_annotation_frames(row["recast"], source_path, previous_end, decode=decode,
+        _check_annotation_frames(row["recast"], source_path, previous_end, decode=decode or check_headers,
                                  allow_header_lookup=allow_header_lookup)
-    elif decode:
-        source_info = sf.info(source_path)
+    elif decode or check_headers:
+        if not check_headers:
+            source_info = sf.info(source_path)
         if round(previous_end * source_info.samplerate) != source_info.frames:
             raise ValueError("Final audio interval ends before or beyond the source recording end")
     if token_inventory is not None and not tokens.issubset(token_inventory):
@@ -169,6 +188,10 @@ def check_cache_manifest(path, token_path):
     """Do not launch GPU workers with an incomplete or incompatible intervention preflight."""
     from importlib.metadata import version
     info = json.loads(path.read_text(encoding="utf-8"))
+    if info.get("source") and "source_size" in info and Path(info["source"]).is_file():
+        state = Path(info["source"]).stat()
+        if (info["source_size"], info["source_mtime_ns"]) != (state.st_size, state.st_mtime_ns):
+            raise ValueError("构建 Cache 后训练文件大小或修改时间已变化，请核对来源并重新构建 Cache")
     if info.get("format", 0) < 3:
         if info.get("intervention_rows") and "verified_intervention_rows" not in info:
             print("[提醒] 旧缓存没有全量译文校验记录，建议用新版 prepare_packing_cache.py 重新预检。",
