@@ -43,7 +43,7 @@ def start(ws, kind, **kwargs):
 
 @pytest.mark.parametrize("number_format", ["normalized", "verbatim"])
 @pytest.mark.parametrize("protocol", ["speaker", "explicit", "plain"])
-def test_web_and_http_send_the_focused_prompt(protocol, number_format):
+def test_web_and_http_send_the_entity_prompt(protocol, number_format):
     from fastapi.testclient import TestClient
     from omnicommit_asr.http_service import create_app as create_http_app
 
@@ -60,6 +60,10 @@ def test_web_and_http_send_the_focused_prompt(protocol, number_format):
         instruction += "Insert <|SPK_CHANGE|> when the speaker or language changes. Use digits for numbers."
     else:
         instruction += "Use digits for numbers." if number_format == "normalized" else "Preserve spoken numbers."
+    instruction += (
+        " A user turn may start with an Entity Reference list. It is a hint only: use a listed word only "
+        "when it is spoken and sounds like it, never copy a listed word that is not spoken."
+    )
     expected = {"role": "system", "content": instruction}
     options = ASRStreamOptions(protocol=protocol, number_format=number_format)
     pcm = bytes(32000)

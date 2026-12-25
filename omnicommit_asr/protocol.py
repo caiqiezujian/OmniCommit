@@ -6,7 +6,7 @@ WAIT = "<|WAIT|>"
 DIRECT = "<|DIRECT|>"
 SPK_CHANGE = "<|SPK_CHANGE|>"
 EOS = "<end_of_audio>"
-# Keep the speaker prompt byte-for-byte aligned with Fourth's FOCUSED_SPEAKER_DIGITS.
+# Keep the speaker prompt byte-for-byte aligned with Fourth's ENTITY_SPEAKER_DIGITS.
 # Other protocols share the language policy but must not request unsupported tokens.
 TRANSCRIPTION_INSTRUCTION = (
     "Transcribe speech exactly as spoken. Always follow the language of the current speech, "
@@ -15,9 +15,13 @@ TRANSCRIPTION_INSTRUCTION = (
 )
 DIRECT_INSTRUCTION = f"Use {DIRECT} for new text and {WAIT} when no text is ready."
 PLAIN_INSTRUCTION = f"Output new text directly and use {WAIT} when no text is ready."
+ENTITY_INSTRUCTION = (
+    " A user turn may start with an Entity Reference list. It is a hint only: use a listed word only "
+    "when it is spoken and sounds like it, never copy a listed word that is not spoken."
+)
 SPEAKER_SYSTEM_PROMPT = (
     f"{TRANSCRIPTION_INSTRUCTION}{DIRECT_INSTRUCTION} "
-    f"Insert {SPK_CHANGE} when the speaker or language changes. Use digits for numbers."
+    f"Insert {SPK_CHANGE} when the speaker or language changes. Use digits for numbers.{ENTITY_INSTRUCTION}"
 )
 
 
@@ -50,7 +54,7 @@ class ASRProtocol:
         if self.speaker_changes:
             return SPEAKER_SYSTEM_PROMPT
         action = DIRECT_INSTRUCTION if self.prefix else PLAIN_INSTRUCTION
-        return f"{TRANSCRIPTION_INSTRUCTION}{action} {numbers[number_format]}"
+        return f"{TRANSCRIPTION_INSTRUCTION}{action} {numbers[number_format]}{ENTITY_INSTRUCTION}"
 
     def parse_reply(self, reply):
         """Return exact new text, or an empty string for a standalone WAIT."""
