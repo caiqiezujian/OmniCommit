@@ -145,3 +145,39 @@ def test_tokenizer_incompatibility_is_not_a_bad_data_row(worker):
     with pytest.raises(TypeError, match="bad template"):
         Generator("local-qwen", 2, 1).generate([job("短")])
     worker.engine.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("level", ["full", "short", "minimal", "bare", "too_small"])
+def test_automatic_prompt_reduction_preserves_entire_recording(level):
+    from bc_realign.resegment_prompt import messages
+
+    source = job("看过星舟K2吗？")
+    source["blocks"].append(dict(language="en", text=" Yes.\n"))
+    source["terms"] = ["星舟K2"]
+    expected = dict(blocks=["看过星舟K2吗？", " Yes.\n"], terms=["星舟K2"])
+    seen = []
+
+    def tokens(chat, **kwargs):
+        assert json.loads(chat[-1]["content"]) == expected
+        seen.append(chat)
+        return [1] * sum(len(m["content"]) for m in chat)
+
+    target = messages(source, level="bare" if level == "too_small" else level)
+    length = len(tokens(target))
+    seen.clear()
+    budget = max(128, int(len(json.dumps([[s] for s in expected["blocks"]], ensure_ascii=False,
+                                          separators=(",", ":"))) * 1.85) + 96)
+    model = Generator("local-qwen", 2, 1, max_model_len=length + (0 if level == "too_small" else budget))
+    model._llm = Mock()
+    model._tokenizer = SimpleNamespace(encode=lambda s, **kw: list(s), apply_chat_template=tokens)
+    model._sampling = SimpleNamespace
+    model._llm.generate.return_value = [reply(json.dumps([["看过", "星舟K2吗？"], [" Yes.\n"]]))]
+    result, = model.generate([source])
+    assert seen[0] == messages(source) and seen[-1] == target
+    if level == "too_small":
+        assert "context" in result["error"] and result["attempts"] == 0
+        model._llm.generate.assert_not_called()
+    else:
+        assert result["attempts"] == 1 and result.get("prompt_level", "full") == level
+        assert result["cuts"] == [[2, 8], [6]]
+        assert model._llm.generate.call_args.kwargs["sampling_params"][0].max_tokens == budget

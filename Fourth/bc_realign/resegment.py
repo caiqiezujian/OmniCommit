@@ -319,8 +319,35 @@ def finish_items(merged, work, info):
             raise ValueError("合并文件与分片行数不同")
 
 
+def phrase_length(segment):
+    """Display units for corpus review. No term masking or inferred duration."""
+    value = segment["text"]
+    code = text_screen.language(segment["language"], value)
+    if code in ("zh", "ja", "th"):
+        return code, text_screen.measure(value, code)
+    return code, sum(any(c.isalnum() for c in part) for part in value.split())
+
+
+def length_report(lengths):
+    units = {"zh": "汉字", "ja": "汉字及假名", "th": "泰文基础字符"}
+    report = {}
+    for (lang, size), number in sorted(lengths.items()):
+        stats = report.setdefault(lang, dict(unit=units.get(lang, "含字母或数字的空格分隔单位"),
+                                             segments=0, histogram={}))
+        stats["segments"] += number
+        stats["histogram"][str(size)] = number
+    for stats in report.values():
+        total = 0
+        for size, number in stats["histogram"].items():
+            total += number
+            for percentile in (50, 90):
+                if total * 100 >= stats["segments"] * percentile:
+                    stats.setdefault(f"p{percentile}", int(size))
+    return report
+
+
 def finish_batch(items):
-    counts, languages, records = Counter(), Counter(), []
+    counts, languages, lengths, records = Counter(), Counter(), Counter(), []
     for raw, entry, result in items:
         meta = entry["meta"]
         counts["rows"] += 1
@@ -335,6 +362,7 @@ def finish_batch(items):
             raise ValueError(f"原文提取规则变更，第 {meta['merged_line']} 行无法关联")
         record = text.project(job, mapping, result["cuts"])
         counts["ok"] += 1
+        counts["prompt_" + result.get("prompt_level", "full")] += 1
         counts["segments"] += len(record["segments"])
         counts["blocks"] += len(record["blocks"])
         for block in record["blocks"]:
@@ -343,25 +371,27 @@ def finish_batch(items):
             counts["speaker_switches"] += "speaker" in block["change"]
         # Soft quality signals are review hints, not permission to rewrite text.
         for s in record["segments"]:
+            lengths[phrase_length(s)] += 1
             flags = text_screen.features(s, job["terms"])["reasons"]
             if flags:
                 s["flags"] = sorted(flags)
                 counts.update(flags)
         records.append((True, dump(dict(meta, ok=True, attempts=result["attempts"], **record))))
-    return records, counts, languages
+    return records, counts, languages, lengths
 
 
 def finish(merged, work, output, workers=32):
     info = manifest(work)
-    counts, languages = Counter(), Counter()
+    counts, languages, lengths = Counter(), Counter(), Counter()
     print(f"[恢复] 逐行核对 {info['rows']:,} 条，{workers} 进程", flush=True)
     with exclusive(work), new_dir(output) as stage:
         tasks = chunks(finish_items(merged, work, info))
         with (stage / "segmented.jsonl").open("wb") as all_rows, \
                 (stage / "failed.jsonl").open("wb") as failed:
-            for batch, stats, by_language in abc.audit.parallel(finish_batch, tasks, workers):
+            for batch, stats, by_language, sizes in abc.audit.parallel(finish_batch, tasks, workers):
                 counts.update(stats)
                 languages.update(by_language)
+                lengths.update(sizes)
                 for ok, raw in batch:
                     all_rows.write(raw)
                     if not ok:
@@ -372,7 +402,8 @@ def finish(merged, work, output, workers=32):
         if counts["rows"] != info["rows"] or counts["ok"] + errors != info["rows"]:
             raise ValueError("输出未覆盖所有 B/C 原行")
         report = dict(rows=info["rows"], partial=info["partial"], ok=counts["ok"], failed=errors,
-                      counts=counts, blocks_by_language=languages, has_index=info["has_index"])
+                      counts=counts, blocks_by_language=languages, has_index=info["has_index"],
+                      phrase_lengths=length_report(lengths))
         (stage / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                                             encoding="utf-8")
     print(f"[完成] 成功 {counts['ok']:,} 行，复核 {errors:,} 行，输出 {output}")

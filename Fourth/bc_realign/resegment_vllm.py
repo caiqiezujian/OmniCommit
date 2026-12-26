@@ -77,29 +77,38 @@ class Generator:
         for i in indices:
             previous = results[i]
             try:
-                chat = messages(jobs[i], retry=previous.get("error", ""))
+                reason = previous.get("error", "")
+                chat = messages(jobs[i], retry=reason)
                 blocks = [[b["text"]] for b in jobs[i]["blocks"]]
                 source = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
             except (ValueError, KeyError, TypeError) as exc:
                 results[i] = _failure(exc, rnd, previous.get("raw", ""))
                 continue
-            ids = self._tokens(chat)
-            left = self.max_model_len - len(ids)
             # Reserve room for the JSON copy including escaping and block
-            # delimiters. Multiple blocks can require over 2048 output tokens.
-            size = len(self._tokenizer.encode(source, add_special_tokens=False)) if left >= 32 else 0
+            # delimiters. Shorten only the few-shot examples using actual token
+            # counts, never the recording, hard boundaries or terminology.
+            size = len(self._tokenizer.encode(source, add_special_tokens=False))
+            budget = max(128, int(size * 2.1) + 144 if rnd else int(size * 1.85) + 96)
+            ids, level = self._tokens(chat), "full"
+            if len(chat) > 2 and len(ids) + budget > self.max_model_len:
+                for candidate in ("short", "minimal", "bare"):
+                    shorter = self._tokens(messages(jobs[i], retry=reason, level=candidate))
+                    if len(shorter) < len(ids):
+                        ids, level = shorter, candidate
+                    if len(ids) + budget <= self.max_model_len:
+                        break
+            left = self.max_model_len - len(ids)
             if left < max(32, size):
                 error = f"insufficient Qwen context: prompt={len(ids)}, limit={self.max_model_len}"
                 results[i] = _failure(error, rnd, previous.get("raw", ""))
                 continue
-            budget = int(size * 2.1) + 144 if rnd else int(size * 1.85) + 96
             prompts.append({"prompt_token_ids": ids})
             params.append(self._sampling(
                 temperature=0.20 if rnd else 0.0, top_p=0.95 if rnd else 1.0,
-                max_tokens=min(left, max(128, budget)), repetition_penalty=1.0,
+                max_tokens=min(left, budget), repetition_penalty=1.0,
                 seed=42 + rnd, skip_special_tokens=True,
             ))
-            submitted.append(i)
+            submitted.append((i, level))
         if not submitted:
             return []
         replies = self._llm.generate(prompts, sampling_params=params, use_tqdm=False)
@@ -107,7 +116,7 @@ class Generator:
             raise RuntimeError(f"vLLM returned {len(replies)} responses for {len(submitted)} requests")
 
         invalid = []
-        for i, reply in zip(submitted, replies):
+        for (i, level), reply in zip(submitted, replies):
             completion = reply.outputs[0] if reply.outputs else None
             raw = completion.text if completion else ""
             try:
@@ -122,6 +131,8 @@ class Generator:
             except ValueError as exc:
                 results[i] = _failure(exc, rnd + 1, raw)
                 invalid.append(i)
+            if level != "full":
+                results[i]["prompt_level"] = level
         return invalid
 
     def generate(self, jobs: list[dict]) -> list[dict]:

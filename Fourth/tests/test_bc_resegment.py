@@ -1,5 +1,6 @@
 """CPU-only checks for full-clip resegmentation and reversible attribution."""
 import json
+from itertools import combinations
 import os
 from pathlib import Path
 import subprocess
@@ -117,6 +118,7 @@ def test_inconsistent_or_missing_attribution_is_never_guessed():
 @pytest.mark.parametrize("code", sorted(EXAMPLES))
 def test_all_language_guides_and_examples(code):
     rows = [(code, example) for example in EXAMPLES[code]]
+    assert len(set(rows)) >= 10
     job = job_for(rows)
     chat = prompt.messages(job)
     assert prompt.RULES[code] in chat[0]["content"]
@@ -135,13 +137,45 @@ def test_mixed_dialogue_examples(rows):
     for question, reply in zip(chat[1:-1:2], chat[2:-1:2]):
         body = json.loads(question["content"])
         assert ["".join(group) for group in json.loads(reply["content"])] == body["blocks"]
-    if any(code == "zh" for code, _ in rows):
-        body = json.loads(chat[1]["content"])
-        assert text.validate(job_for(list(zip(["zh", "zh", "en", "zh"], body["blocks"])),
-                                     body["terms"]), chat[2]["content"])
-        body = json.loads(chat[3]["content"])
-        assert text.validate(job_for([("zh", t) for t in body["blocks"]], body["terms"]),
-                             chat[4]["content"])
+    assert prompt.demo(rows)[0] in chat
+
+
+def test_real_dialogues_match_recording_languages():
+    assert set(EXAMPLES) == set(prompt.RULES) == set(prompt.HANDOFF)
+    for size in (1, 2, 3):
+        for codes in combinations(EXAMPLES, size):
+            dialogue = prompt.best_dialogue(codes)
+            assert {code for code, _ in dialogue} == set(codes)
+            assert text.validate(job_for(dialogue), prompt.demo(dialogue)[1]["content"])
+    assert not prompt.best_dialogue(["und"])
+
+
+def test_no_foreign_examples_for_single_language_or_terms_unless_requested():
+    terms = ["星舟K2", "Nova 8 Pro"]
+    job = job_for(prompt.TERM_CASE, terms)
+    chat = prompt.messages(job)
+    question, reply = prompt.demo(prompt.TERM_CASE, terms)
+    assert chat[1:3] == [question, reply] and text.validate(job, reply["content"])
+    assert question not in prompt.messages(job_for(prompt.TERM_CASE))
+    single = prompt.messages(job_for([("zh", "星舟K2调试")], ["星舟K2"]))
+    assert "Nova 8 Pro" not in str(single)
+    assert json.loads(single[1]["content"])["terms"] == ["星舟K2"]
+    assert "星舟K2" not in str(prompt.messages(job_for([("ar", "قاهرة")], ["قاهرة"])))
+
+
+def test_short_prompt_and_full_language_coverage_even_for_many_switches():
+    job = job_for([(lang, EXAMPLES[lang][1]) for lang in EXAMPLES])
+    assert len(prompt.SYSTEM) < 400
+    assert "WAIT" not in prompt.SYSTEM and "DIRECT" not in prompt.SYSTEM
+    for level in ("full", "short", "minimal", "bare"):
+        chat = prompt.messages(job, level=level)
+        assert all(rule in chat[0]["content"] for rule in prompt.RULES.values())
+        assert json.loads(chat[-1]["content"])["blocks"] == [b["text"] for b in job["blocks"]]
+        if level == "bare":
+            assert len(chat) == 2
+            continue
+        demos = [s for question in chat[1:-1:2] for s in json.loads(question["content"])["blocks"]]
+        assert all(examples[0].replace("｜", "") in demos for examples in EXAMPLES.values())
 
 
 def test_chemical_units_technical_names_and_model_next_to_quantity():
@@ -178,6 +212,18 @@ def test_no_translation_no_markup_no_rewriting_and_no_malformed_offsets():
         with pytest.raises(ValueError):
             text.project(job, meta, value)
     assert answer(job_for([("en", "On Dec. 25,")]), [["On Dec. 25,"]])
+
+
+def test_length_summary_counts_original_text_separately_by_language():
+    samples = [("zh-CN", "明天5点"), ("zh", " 123，"), ("zh", "结束"),
+               ("ko", " 다시 한번"), ("ja", "みんな"), ("en", "I’m fine !")]
+    sizes = pipe.Counter(pipe.phrase_length(dict(language=c, text=t)) for c, t in samples)
+    report = pipe.length_report(sizes)
+    assert report["zh"] == dict(unit="汉字", segments=3, p50=2, p90=3,
+                                histogram={"0": 1, "2": 1, "3": 1})
+    assert report["ko"]["p50"] == report["en"]["p50"] == 2
+    assert report["ja"]["p50"] == 3
+    assert pipe.length_report({}) == {}
 
 
 def test_complete_gpu_groups():
@@ -285,7 +331,10 @@ class LLM:
     assert results[2]["stage"] == "source"
     assert results[3]["stage"] == "model" and results[3]["attempts"] == 3
     assert lines(out / "failed.jsonl") == results[2:]
-    assert pipe.load(out / "summary.json")["ok"] == 2
+    summary = pipe.load(out / "summary.json")
+    assert summary["ok"] == summary["counts"]["prompt_full"] == 2
+    assert summary["phrase_lengths"]["zh"]["p50"] == 4
+    assert sum(t["segments"] for t in summary["phrase_lengths"].values()) == 3
     assert merged.read_bytes() == original
     merged.write_bytes(original + original)
     run("finish", merged, work, tmp_path / "bad", "--workers", 2, fails=True)
