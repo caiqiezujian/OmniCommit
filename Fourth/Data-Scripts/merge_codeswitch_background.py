@@ -24,9 +24,6 @@ import re
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
 
-import numpy as np
-import soundfile as sf
-
 from filter_codeswitch_gaps import switch_intervals
 from filter_multilingual import recording_languages
 
@@ -239,11 +236,16 @@ def assignments(files, n):
 
 
 def rms(x):
+    import numpy as np
+
     return float(np.sqrt(np.mean(np.square(x), dtype=np.float64)))
 
 
 def noise_track(path, frames, rate, rng):
     """从长背景随机取一段，短背景循环时只在首尾做平滑过渡。"""
+    import numpy as np
+    import soundfile as sf
+
     with sf.SoundFile(str(path)) as src:
         if not len(src):
             raise ValueError("背景音为空")
@@ -287,6 +289,8 @@ def noise_track(path, frames, rate, rng):
 
 def add_background(audio, rate, noise, level):
     """按统一配方原地混音，所有声道保持相同的相对增益。"""
+    import numpy as np
+
     # 50 ms 帧的第 90 百分位避免长停顿显著拉低参考音量。全程只用一个增益。
     size = min(len(audio), max(1, round(rate * 0.05)))
     blocks = audio[:len(audio) // size * size].reshape(-1, size, audio.shape[1])
@@ -313,6 +317,9 @@ class BadBeds(NamedTuple):
 
 
 def mix_one(number, path, beds, target):
+    import numpy as np
+    import soundfile as sf
+
     try:
         # 仅将背景文件的错误交给主进程换音。语音读取、依赖或写盘失败仍须报错。
         errors = {}
