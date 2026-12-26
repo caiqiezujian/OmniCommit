@@ -12,7 +12,7 @@ import soundfile as sf
 
 FOURTH = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(FOURTH), str(FOURTH / "Data-Scripts")]
-from bc_realign import acoustic, run, semantic
+from bc_realign import acoustic, partition, run, semantic
 from classify_timestamps_abc import run as classify
 from fourth_asr.timestamped_source import parse_record
 from restore_bc_audio import run as restore_audio
@@ -97,6 +97,25 @@ def flow(tmp_path, monkeypatch):
             finish=["finish", str(work), str(realigned), "--workers", "1"],
             publish=["publish", str(abc), str(prepared), str(realigned), str(output), "--workers", "1"],
         )
+
+
+def test_partition_reads_real_abc_prepared_and_align_formats(flow):
+    root = flow.prepared.parent
+    partition.run(root / "abc", root / "abc_selection", workers=1)
+    assert read(root / "abc_selection" / "merged.jsonl") == [flow.bad, flow.long]
+    before = partition.run(flow.prepared, root / "before", workers=1)
+    assert before["candidate_rows"] == 2 and not flow.heard
+    run.main(flow.align)
+    after = partition.run(flow.prepared, root / "after", workers=1, work=flow.work)
+    assert after["candidate_rows"] == 1 and after["review_only"] == 1
+    assert sorted(flow.heard) == [4500, 6000]
+    rows = read(root / "after" / "merged.jsonl")
+    assert rows == read(root / "before" / "merged.jsonl")
+    assert [r["_bc_audio"]["background_audio"] for r in rows] == [
+        flow.bad["audios"][0], flow.long["audios"][0]]
+    review, target = read(root / "after" / "index.jsonl")
+    assert review["issues"] == ["text_mismatch"]
+    assert target["targets"][0]["duration_ms"] == 3970
 
 
 def test_pipeline_splits_reliable_audio_and_withholds_mismatched_text(flow):
