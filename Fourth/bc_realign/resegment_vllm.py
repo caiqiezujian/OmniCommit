@@ -1,0 +1,142 @@
+"""Offline Qwen text segmentation. The caller assigns the worker's GPUs."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+def _check_model(model: Path, tp: int):
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    text = config.get("text_config", config)
+    heads = text.get("num_attention_heads")
+    kv = text.get("num_key_value_heads")
+    if isinstance(heads, int) and heads % tp:
+        raise ValueError(f"attention heads={heads} incompatible with TP={tp}")
+    # A smaller set of KV heads may be replicated across TP workers.
+    if isinstance(kv, int) and kv > 0 and max(kv, tp) % min(kv, tp):
+        raise ValueError(f"KV heads={kv} incompatible with TP={tp}")
+
+
+def _failure(error, attempts, raw=""):
+    return dict(error=str(error)[:512] or "invalid Qwen response", attempts=attempts, raw=raw[:4096])
+
+
+class Generator:
+    """Return one validated cuts record or a bounded failure per input job.
+
+    Only actual model submissions count as attempts. Loading and engine errors
+    propagate so a failed worker cannot mark an entire shard as bad input.
+    """
+
+    def __init__(self, model: str, tp: int, batch_size: int, max_model_len: int = 8192,
+                 gpu_memory: float = 0.90, retries: int = 2):
+        if tp < 1 or batch_size < 1 or max_model_len <= 32 or retries < 0 or not 0 < gpu_memory <= 1:
+            raise ValueError("invalid TP, batch size, context length, retries or GPU memory fraction")
+        self.model = Path(model).expanduser()
+        self.tp, self.batch_size = tp, batch_size
+        self.max_model_len, self.gpu_memory, self.retries = max_model_len, gpu_memory, retries
+        self._llm = None
+
+    def _load(self):
+        _check_model(self.model, self.tp)
+        os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", VLLM_NO_USAGE_STATS="1",
+                          VLLM_WORKER_MULTIPROC_METHOD="spawn", TOKENIZERS_PARALLELISM="false")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        from vllm import LLM, SamplingParams
+
+        llm = LLM(
+            model=str(self.model), tokenizer=str(self.model), trust_remote_code=False,
+            dtype="bfloat16", tensor_parallel_size=self.tp, distributed_executor_backend="mp",
+            gpu_memory_utilization=self.gpu_memory, max_model_len=self.max_model_len,
+            max_num_seqs=min(512, self.batch_size), max_num_batched_tokens=32768,
+            enable_prefix_caching=True, enable_chunked_prefill=True, enforce_eager=False,
+            limit_mm_per_prompt={"image": 0, "video": 0}, seed=42,
+        )
+        self._tokenizer = llm.get_tokenizer()
+        self._sampling = SamplingParams
+        self._llm = llm
+
+    def _tokens(self, chat):
+        ids = self._tokenizer.apply_chat_template(
+            chat, tokenize=True, add_generation_prompt=True, enable_thinking=False,
+        )
+        if not isinstance(ids, list):
+            ids = ids["input_ids"]
+        if ids and isinstance(ids[0], list):
+            ids, = ids
+        if not ids:
+            raise RuntimeError("Qwen chat template produced no tokens")
+        return ids
+
+    def _batch(self, jobs, indices, results, rnd):
+        from bc_realign.resegment_prompt import messages
+        from bc_realign.resegment_text import validate
+
+        prompts, params, submitted = [], [], []
+        for i in indices:
+            previous = results[i]
+            try:
+                chat = messages(jobs[i], retry=previous.get("error", ""))
+                blocks = [[b["text"]] for b in jobs[i]["blocks"]]
+                source = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
+            except (ValueError, KeyError, TypeError) as exc:
+                results[i] = _failure(exc, rnd, previous.get("raw", ""))
+                continue
+            ids = self._tokens(chat)
+            left = self.max_model_len - len(ids)
+            # Reserve room for the JSON copy including escaping and block
+            # delimiters. Multiple blocks can require over 2048 output tokens.
+            size = len(self._tokenizer.encode(source, add_special_tokens=False)) if left >= 32 else 0
+            if left < max(32, size):
+                error = f"insufficient Qwen context: prompt={len(ids)}, limit={self.max_model_len}"
+                results[i] = _failure(error, rnd, previous.get("raw", ""))
+                continue
+            budget = int(size * 2.1) + 144 if rnd else int(size * 1.85) + 96
+            prompts.append({"prompt_token_ids": ids})
+            params.append(self._sampling(
+                temperature=0.20 if rnd else 0.0, top_p=0.95 if rnd else 1.0,
+                max_tokens=min(left, max(128, budget)), repetition_penalty=1.0,
+                seed=42 + rnd, skip_special_tokens=True,
+            ))
+            submitted.append(i)
+        if not submitted:
+            return []
+        replies = self._llm.generate(prompts, sampling_params=params, use_tqdm=False)
+        if len(replies) != len(submitted):
+            raise RuntimeError(f"vLLM returned {len(replies)} responses for {len(submitted)} requests")
+
+        invalid = []
+        for i, reply in zip(submitted, replies):
+            completion = reply.outputs[0] if reply.outputs else None
+            raw = completion.text if completion else ""
+            try:
+                if not completion:
+                    raise ValueError("empty Qwen response")
+                if completion.finish_reason == "length":
+                    raise ValueError("Qwen response reached token limit")
+                if completion.finish_reason != "stop":
+                    raise RuntimeError(f"vLLM generation failed: {completion.finish_reason}")
+                cuts = validate(jobs[i], raw)
+                results[i] = dict(cuts=cuts, attempts=rnd + 1)
+            except ValueError as exc:
+                results[i] = _failure(exc, rnd + 1, raw)
+                invalid.append(i)
+        return invalid
+
+    def generate(self, jobs: list[dict]) -> list[dict]:
+        if not jobs:
+            return []
+        if self._llm is None:
+            self._load()
+        results = [{} for _ in jobs]
+        pending = list(range(len(jobs)))
+        for rnd in range(self.retries + 1):
+            invalid = []
+            for start in range(0, len(pending), self.batch_size):
+                indices = pending[start:start + self.batch_size]
+                invalid.extend(self._batch(jobs, indices, results, rnd))
+            if not invalid:
+                break
+            pending = invalid
+        return results
