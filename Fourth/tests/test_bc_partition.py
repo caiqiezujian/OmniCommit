@@ -36,11 +36,11 @@ def segment(ms, text="请核对会议时间。"):
     return dict(audio="/clean/term.wav", timestamps=[dict(start_ms=100, end_ms=100 + ms, text=text)])
 
 
-def meeting(second_ms):
-    text = "<zh><spk1>大家好。<en><spk2>We are ready."
+def meeting(second_ms, english="We are ready."):
+    text = "<zh><spk1>大家好。<en><spk2>" + english
     spans = [
         dict(start_ms=0, end_ms=1700, text_plain="大家好。", language="zh", speaker="spk1"),
-        dict(start_ms=1800, end_ms=1800 + second_ms, text_plain="We are ready.", language="en", speaker="spk2"),
+        dict(start_ms=1800, end_ms=1800 + second_ms, text_plain=english, language="en", speaker="spk2"),
     ]
     return dict(audios=["/clean/shared.wav"], messages=[dict(role="assistant", content=text)],
                 output=dict(segments=[dict(source_text=text)]),
@@ -52,7 +52,8 @@ def prepared(tmp_path):
     src = tmp_path / "timestamp_bc_clean"
     src.mkdir()
     # A rows and a blank original line leave gaps in the two source coordinates.
-    rows = [segment(0), meeting(2000), meeting(2001), segment(900, "The price is 3.14 dollars.")]
+    rows = [segment(0, ""), meeting(2200), meeting(1400, "We are ready for the meeting."),
+            segment(900, "The price is 3.14 dollars.")]
     mapping = []
     for row, grade, pos, line in zip(rows, "CBBC", [1, 1, 2, 2], [1, 3, 4, 6]):
         mixed = None
@@ -70,7 +71,7 @@ def prepared(tmp_path):
     return src, tmp_path / "out", [c1, b1, b2, c2]
 
 
-def test_map_order_preserves_raw_rows_and_uses_child_times(prepared):
+def test_map_order_preserves_raw_rows_and_uses_child_text(prepared):
     src, out, rows = prepared
     before = {p: p.read_bytes() for p in src.iterdir()}
     partition(src, out)
@@ -84,7 +85,7 @@ def test_map_order_preserves_raw_rows_and_uses_child_times(prepared):
     ]
     assert [r["review_only"] for r in index] == [True, False, False, False]
     assert [[(t["unit"], t["reasons"]) for t in r["targets"]] for r in index] == [
-        [], [], [(2, ["check_2_3s"])], []]
+        [], [], [(2, ["long_text"])], []]
     summary = json.loads((out / "summary.json").read_bytes())
     assert [summary[k] for k in ("rows", "need_split", "no_split", "review_only")] == [4, 2, 2, 1]
     assert before == {p: p.read_bytes() for p in src.iterdir()}
@@ -99,12 +100,29 @@ def test_without_map_uses_b_then_c_and_preserves_unusable_records(tmp_path):
     c = write(src / "C.jsonl", [mismatch, dict(_abc_line=8, _abc_error="invalid_json", _abc_raw="{")])
     partition(src, out)
     assert (out / "merged.jsonl").read_bytes() == b"".join(b + c)
-    assert (out / "no_split.jsonl").read_bytes() == b[0]
-    assert (out / "need_split.jsonl").read_bytes() == b"".join(b[1:] + c)
+    assert (out / "no_split.jsonl").read_bytes() == b"".join(b[:4])
+    assert (out / "need_split.jsonl").read_bytes() == b"".join(b[4:] + c)
     index = read(out / "index.jsonl")
     assert [r["review_only"] for r in index] == [False] * 5 + [True, True]
     assert [[t["reasons"] for t in r["targets"]] for r in index] == [
-        [], [["check_2_3s"]], [["check_2_3s"]], [["long_unit"]], [["multi_sentence"]], [], []]
+        [], [], [], [], [["multi_sentence"]], [], []]
+
+
+def test_broken_time_coordinates_do_not_decide_text_quality(tmp_path):
+    src, out = tmp_path / "bc", tmp_path / "new"
+    src.mkdir()
+    b = write(src / "B.jsonl", [segment(5360, "那我们要吃喽。"), segment(0, "那我们要吃喽。")])
+    c = write(src / "C.jsonl", [segment(0, "我们需要进一步讨论"), meeting(5000)])
+    partition(src, out)
+    assert (out / "no_split.jsonl").read_bytes() == b"".join(b + c[1:])
+    assert (out / "need_split.jsonl").read_bytes() == c[0]
+    rows = read(out / "index.jsonl")
+    assert [bool(r["timing_issue"]) for r in rows] == [False, True, True, True]
+    assert not any(r["review_only"] for r in rows)
+    target, = rows[2]["targets"]
+    assert target["start_ms"] is target["end_ms"] is target["duration_ms"] is None
+    assert target["length"] == 9 and target["reasons"] == ["long_text"]
+    assert json.loads((out / "summary.json").read_bytes())["timing_issue_rows"] == 3
 
 
 def test_abc_index_skips_a_rows(tmp_path):
@@ -117,6 +135,28 @@ def test_abc_index_skips_a_rows(tmp_path):
                                   "2\tA\t1\t\n3\tB\t1\tshort_ratio\n", encoding="utf-8")
     partition(src, out)
     assert (out / "merged.jsonl").read_bytes() == c + b
+
+
+def test_group_exports_are_bounded_and_do_not_join_mixed_attributions(tmp_path):
+    src, out = tmp_path / "bc", tmp_path / "out"
+    src.mkdir()
+    fragments = ["我们", "今天", "主要", "讨论", "一下"]
+    row = dict(audio="/meeting.wav", timestamps=[
+        dict(text=t, language="zh", speaker="spk1", start_ms=i*900, end_ms=(i+1)*900)
+        for i, t in enumerate(fragments)])
+    write(src / "B.jsonl", [row] * 8)
+    write(src / "C.jsonl", [segment(800, "<zh><spk1>你好<en><spk2>Hello")])
+    partition(src, out)
+    report = json.loads((out / "summary.json").read_bytes())
+    assert report["row_reasons"] == {"fragment_run": 8}
+    assert report["unit_reasons"] == {"fragment_run": 40}
+    assert report["candidate_rows"] == report["target_groups"] == 8
+    assert report["review_only"] == 1
+    examples = read(out / "examples.jsonl")
+    assert len(examples) == 5
+    assert examples[0]["fragments"] == fragments
+    assert examples[0]["group"]["first_unit"] == 1 and examples[0]["group"]["last_unit"] == 5
+    assert read(out / "review.jsonl")[0]["targets"] == []
 
 
 @pytest.mark.parametrize("damage", ["digest", "counts", "order", "marker", "extra", "missing"])
@@ -154,7 +194,7 @@ def test_never_overwrites_an_existing_output(prepared):
 
 
 @pytest.mark.parametrize("fault", [None, "partial", "stale", "missing", "extra", "wrong_map"])
-def test_align_override_preserves_source_and_requires_complete_matching_results(prepared, fault):
+def test_align_audit_never_selects_by_duration_and_requires_complete_matching_results(prepared, fault):
     src, out, raw = prepared
     work = src.parent / "work"
     folder = work / "align"
@@ -173,7 +213,8 @@ def test_align_override_preserves_source_and_requires_complete_matching_results(
                 result["words"] = [
                     [dict(text="大家好。", start_ms=0, end_ms=900)],
                     [dict(text="We ", start_ms=1200, end_ms=1600),
-                     dict(text="are ready.", start_ms=3800 if i == 1 else 1600,
+                     dict(text="are ready." if i == 1 else "are ready for the meeting.",
+                          start_ms=3800 if i == 1 else 1600,
                           end_ms=4550 if i == 1 else 2600)],
                 ]
             if fault == "stale" and i == 2:
@@ -190,16 +231,17 @@ def test_align_override_preserves_source_and_requires_complete_matching_results(
         assert not out.exists()
         return
     assert (out / "merged.jsonl").read_bytes() == b"".join(raw)
-    assert (out / "no_split.jsonl").read_bytes() == raw[2]
-    assert (out / "need_split.jsonl").read_bytes() == raw[0] + raw[1] + raw[3]
+    assert (out / "no_split.jsonl").read_bytes() == raw[1]
+    assert (out / "need_split.jsonl").read_bytes() == raw[0] + raw[2] + raw[3]
     _, first, second, _ = read(out / "index.jsonl")
-    assert first["targets"] == [dict(unit=2, origin="span", language="en", speaker="spk2",
-                                     start_ms=1200, end_ms=4550, duration_ms=3350,
-                                     text="We are ready.", reasons=["long_unit", "long_pause"])]
-    assert second["targets"] == []
+    assert first["targets"] == []  # Long internal gap, short text
+    assert second["targets"] == [dict(unit=2, origin="span", language="en", speaker="spk2",
+                                      start_ms=1200, end_ms=2600, duration_ms=1400, group=1,
+                                      text="We are ready for the meeting.", reasons=["long_text"],
+                                      length=6, metric="words")]
     assert [r["merged_line"] for r in read(out / "review.jsonl")] == [1, 4]
     report = json.loads((out / "summary.json").read_bytes())
     assert report["timing_source"] == "aligned_words"
     assert report["by_grade"]["C"]["review_only"] == 2
-    assert report["by_grade"]["B"]["priority_rows"] == 1
-    assert report["unit_reasons"] == {"long_unit": 1, "long_pause": 1}
+    assert report["by_grade"]["B"]["target_groups"] == 1
+    assert report["unit_reasons"] == {"long_text": 1}

@@ -104,7 +104,8 @@ def test_partition_reads_real_abc_prepared_and_align_formats(flow):
     partition.run(root / "abc", root / "abc_selection", workers=1)
     assert read(root / "abc_selection" / "merged.jsonl") == [flow.bad, flow.long]
     before = partition.run(flow.prepared, root / "before", workers=1)
-    assert before["candidate_rows"] == 2 and not flow.heard
+    assert before["candidate_rows"] == 1 and not flow.heard
+    assert read(root / "before" / "no_split.jsonl")[0]["id"] == "mismatch"
     run.main(flow.align)
     after = partition.run(flow.prepared, root / "after", workers=1, work=flow.work)
     assert after["candidate_rows"] == 1 and after["review_only"] == 1
