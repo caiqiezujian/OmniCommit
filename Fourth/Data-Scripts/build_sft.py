@@ -12,8 +12,6 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
-import soundfile as sf
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fourth_asr.annotation_tail import project_open_tail
 from fourth_asr.continuation_punctuation import revise_continuation_periods
@@ -213,6 +211,8 @@ def prepare_record(record, audio_root, steps, number_format, release_on, *, prot
         raise ValueError("Expected one original audio path in audios")
     if release_on == "source-segment":
         record = normalize_source_record(record)
+    # 仅重铸音频需要 soundfile，离线审查可单独复用纯文本处理函数。
+    import soundfile as sf
     path = (audio_root / audios[0]).resolve(strict=True)
     try:
         info = sf.info(str(path))

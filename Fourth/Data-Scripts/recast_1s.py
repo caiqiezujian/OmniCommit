@@ -12,8 +12,6 @@ from pathlib import Path
 import sys
 from time import monotonic
 
-import soundfile as sf
-
 from build_sft import checked_changes, json_line, normalize_source_record
 from fourth_asr.annotation_tail import project_open_tail
 from fourth_asr.continuation_punctuation import revise_continuation_periods
@@ -165,6 +163,8 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     paths = record.get("audios")
     if not isinstance(paths, list) or len(paths) != 1 or not isinstance(paths[0], str) or not paths[0].strip():
         raise ValueError("expected exactly one source WAV in audios")
+    # 仅重铸音频需要 soundfile，离线审查可单独复用纯文本处理函数。
+    import soundfile as sf
     path = (root / paths[0]).resolve(strict=True)
     try:
         info = sf.info(str(path))

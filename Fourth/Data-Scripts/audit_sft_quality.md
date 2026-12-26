@@ -4,7 +4,7 @@
 
 ## 怎么跑
 
-从 OmniCommit 的 `Fourth/` 下运行，需要 Python 3.9 及以上。只看标签用标准库和项目已有模块。加 `--clips` 时，服务器上需要能访问源音频并安装 `soundfile`。拿到单文件版时，把命令中的 `Data-Scripts/audit_sft_quality.py` 换成 `audit_sft_quality.pyz` 即可。
+从 OmniCommit 的 `Fourth/` 下运行，需要 Python 3.9 及以上。审查使用同一版本的 `build_sft.py`、`recast_1s.py` 和项目模块。只核对标签和时间戳时无需打开音频。加 `--clips` 时，服务器上需要能访问源音频并安装 `soundfile`。
 
 ### 先跑一万行，看看输入是否正确
 
@@ -18,20 +18,42 @@ python3 -u Data-Scripts/audit_sft_quality.py \
 
 前一万行可能偏向某一种来源，仅用于预览。若训练直接用 `sft_entity/train.jsonl`，传入那个文件。无需 `turns.jsonl`，混合不同长度后原轮号可能已经失效。
 
-### 全量统计、比对时间戳并抽样听审
+### 全量复查之前的长等待，按三种情况分别抽样
 
 ```bash
 cd /data/yb/Code/OmniCommit/Fourth
 python3 -u Data-Scripts/audit_sft_quality.py \
-  /data/yb/Code/OmniCommit/Fourth/datasets/1224/sft_entity_mix/train.jsonl \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/sft_entity/train.jsonl \
   --timestamps /data/yb/Code/OmniCommit/Fourth/datasets/1221/timestamped.background.jsonl \
   --workers 32 --examples 20 --clips \
-  --output-dir /data/yb/Code/OmniCommit/Fourth/datasets/1224/audit_full
+  --output-dir /data/yb/Code/OmniCommit/Fourth/datasets/1224/audit_wait_v2
 ```
 
 - `--timestamps` 可省略，也可重复指定，例如再提供与单人术语对应的原始时间戳文件。只查有正文且长等待的训练行，按完整音频路径唯一匹配。找不到或同路径有多条标注会单独计数。即使限制了训练行数，也需扫完整个时间戳文件，才能判断路径是否唯一。
-- 不加 `--clips` 时不读音频。加上后只导出抽中的小片段，保留原始增益。若读取失败，听审页会显示原因，其他样本继续处理。
+- 不加 `--clips` 时不读音频。加上后只导出抽中的片段，保留原始增益。长等待专项样本会保留从等待开始到下一轮出字的完整区间。若读取失败，听审页会显示原因，其他样本继续处理。
 - 默认每类抽 10 条不同的训练行，每行取首次命中。可用 `--examples 1` 到 `--examples 100` 调整。相同文件和 `--seed` 的抽样与进程数无关。默认种子 42，最多 32 进程，按文件大小自动缩减。
+
+### 怎么看这次复查
+
+用同一份训练集和同一组时间戳，先在 `report.md` 搜索「同一批数据用两版规则复查」。脚本会重算旧版打不开的行及旧版 `uncut` 段数，不需要旧报告或缓存。再核对新版能读取多少行、仍然失败多少行，其中有多少行是新发现的。换了输入或指定了额外的时间戳文件，基数也可能改变。
+
+以训练前五秒均为 WAIT、第六秒给出「下午见」为例。若与这五秒相交的所有标注都到第五秒之后才结束，旧版统一归入 `uncut`，新版按覆盖率分成三组。
+
+| 标注时间 | 等待中的标注覆盖 | 分组 | 听审重点 |
+|---|---:|---|---|
+| 0.0～5.5 秒 | 100% | `uncut_dense`，至少 80% | 听前几个词能否单独提交，有没有更细的切分点 |
+| 2.0～5.5 秒 | 60% | `uncut_partial`，超过 20% 且不足 80% | 分开看前两秒和后面长句 |
+| 4.9～5.5 秒 | 2% | `uncut_late_start`，至多 20% | 先听前 4.9 秒是否有漏标 |
+
+完全未覆盖另计为 `gap`。区间重叠只计一次。20% 和 80% 仅用于听审分组。只有标注不能判定静音、真实语速或漏字。先看 `review.html` 的三组片段和下一轮提交，再决定是否重新对齐。
+
+提供 `--timestamps` 后会额外写出 `wait_windows.jsonl`。每段长等待一行，含未匹配、路径不唯一或标注异常的记录。文件可能有几百 MB，日常分析先看 `report.md`、`summary.json` 和 `examples.jsonl` 即可。
+
+- `train_line` 和 `timestamp_line` 是从 1 起算的物理行号。`timestamp_source` 从 0 开始，指向 `summary.json` 中的 `timestamps` 列表。不能唯一匹配时两个时间戳定位字段均为空。
+- `case` 给出主分类，`shape` 只细分 `uncut`。`legacy_uncut` 指旧版是否归入这一类。`legacy_error` 记录旧版读取失败的原因类别。缺失或异常时不写覆盖率，避免和真实零覆盖混淆。
+- `start_ms`、`end_ms` 标记等待起止。`covered_ms` 是等待内标注覆盖时长，`leading_unannotated_ms` 是开头未标注时长。`first_annotation_ms` 为首条相交标注在原音频中的实际起点，可能早于等待开始。
+- `next_turn` 为空代表等到录音结束。`next_chars` 按去除切换标记、归一化并忽略常见句读后的字符数统计。`in_next` 仅在整条正文对齐、至少一个相交单元完整落在后续第一轮时为真。
+- 开放尾部用 `supervised_frames` 和末个音频引用还原采样率，按 `source_frames` 验证父段，再核对子 span 的正文是否落在训练区间内。只在记录了末尾句号删除时略过单独计时的最后一个句号。标注换行和空白处理与 1 秒重铸共用逻辑。新旧两套计算都不会更改训练数据。
 - 默认在输入文件旁生成 `train.quality/`。每次使用新目录，脚本不覆盖旧报告。扫描期间在输出目录的父目录临时建立 SQLite 索引，请预留磁盘空间。报告含路径与原文，听审音频也只在本地使用。
 
 ## 先看哪些结果
@@ -42,6 +64,7 @@ python3 -u Data-Scripts/audit_sft_quality.py \
 | `summary.json` | 查看 `checks` 中每项检查的数量和建议，还有精确计数、参数、分组。可把这个文件发回来做第一轮分析 |
 | `review.html` | 浏览器直接打开。黄色是关注轮，可逐条听、做判断、写备注，刷新前导出 `sft-review.jsonl` |
 | `examples.jsonl` | 每个样本的原始行号、字节偏移、时间区间、前后文、提示、延迟事件和相关时间戳 |
+| `wait_windows.jsonl` | 提供时间戳时，记录所有长等待的起止、标注覆盖、下一轮情况和新旧分类 |
 | `clips/` | 成功导出的 WAV。若下载到电脑审查，请和 HTML 放在同一个报告目录里 |
 
 ## 先修哪一类

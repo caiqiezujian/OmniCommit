@@ -247,6 +247,162 @@ def test_different_terms_and_combining_marks_never_match_as_same_transcript(term
     assert case == "other" and not detail["text_aligned"]
 
 
+@pytest.mark.parametrize("start,kind", [(0, "dense"), (1000, "dense"), (1001, "partial"),
+                                         (3999, "partial"), (4000, "late_start"), (4900, "late_start")])
+def test_same_wait_clock_distinguishes_unfinished_annotation_onset(start, kind):
+    r = row([None, None, SPK_CHANGE + "下午见。"], durations=[3, 2, 1])
+    stamp = example_stamp("/audio/session.wav", "uncut")
+    stamp["timestamps"][0]["spans"][0]["start_ms"] = start
+    a, b, case, detail = audit.timing_findings(r, stamp)[0]
+    assert (a, b, case) == (0, 2, "uncut")
+    assert detail["shape"] == "uncut_" + kind
+    assert detail["leading_unannotated_ms"] == start
+    assert detail["covered_ms"] == 5000-start
+    assert detail["coverage_pct"] == (5000-start)/50
+    assert detail["units"][0]["in_next"]
+
+
+def test_coverage_clips_overlap_and_handles_internal_gaps():
+    stamp = dict(audio="r.wav", timestamps=[
+        dict(start_ms=0, end_ms=2200, text="今天"),
+        dict(start_ms=1800, end_ms=2000, text="下午"),
+        dict(start_ms=2500, end_ms=6500, text="三点见")])
+    _, _, case, detail = audit.timing_findings(row(["今天", None, "下午三点见"], durations=[1, 5, 1]), stamp)[0]
+    assert case == "late"
+    assert detail["first_annotation_ms"] == 0 and detail["leading_unannotated_ms"] == 0
+    assert detail["covered_ms"] == 4700 and detail["coverage_pct"] == 94
+    assert all(u["origin"] == "segment" for u in detail["units"])
+
+
+def test_real_recast_short_open_and_newline_are_recovered(tmp_path):
+    pytest.importorskip("soundfile")
+    from recast_1s import recast_record
+    text = "今天讨论这个项目的第二阶段。"
+    prefix = example_stamp("audio.wav", "uncut", text)
+    prefix["timestamps"][0]["end_ms"] = 5900
+    prefix["timestamps"][0]["spans"][0]["end_ms"] = 5500
+    wrapped = example_stamp("audio.wav", "uncut", "这个会议几点开始？")
+    del wrapped["timestamps"][0]["spans"]
+    wrapped["messages"][0]["content"] = "<zh><spk1>这个会议\n几点开始？"
+    samples = []
+    for i, source in enumerate((prefix, wrapped)):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        with wave.open(str(folder/"audio.wav"), "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", ""))
+            f.writeframes(bytes(6*32000))
+        args = Namespace(tail_policy="short-open", number_format="normalized", continuation_gap_ms=None)
+        rec, _, _ = recast_record(source, folder, args)
+        assert [m["content"] for m in rec["messages"][2:12:2]] == [WAIT]*5
+        source["audios"] = [str(folder / "audio.wav")]
+        samples.append(rec)
+    train = save(tmp_path/"train.jsonl", samples)
+    ts = save(tmp_path/"timestamps.jsonl", [wrapped, prefix])
+    before = (train.read_bytes(), ts.read_bytes())
+    counts, examples = execute(train, timestamps=[ts], clips=True)
+    assert before == (train.read_bytes(), ts.read_bytes())
+    assert counts["ts.legacy_error"] == counts["ts.recovered"] == 2
+    assert counts["rows.timing_recovered"] == 2
+    assert {item["line"] for item in examples if item["issue"] == "timing_recovered"} == {1, 2}
+    assert counts["ts.timing_error"] == counts["ts.legacy_uncut"] == 0
+    assert counts["ts.uncut_dense"] == 2 and counts["ts.uncut_dense_span"] == 1
+    assert counts["ts.uncut_dense_in_next"] == 2
+    assert counts["recovered.时间越界或空区间"] == counts["recovered.标注正文或归属不一致"] == 1
+    for item in examples:
+        if item["issue"] == "uncut_dense":
+            assert (tmp_path/"out"/item["clip"]).is_file()
+            assert item["timing"]["text_aligned"]
+    assert "标注覆盖 5 秒" in (tmp_path/"out"/"review.html").read_text("utf-8")
+
+
+def test_wait_audition_includes_the_start_even_if_wait_exceeds_20_seconds(tmp_path):
+    path = "/audio/session.wav"
+    r = row(["先听一下。"] + [None]*26 + ["下午见。"], path)
+    stamp = dict(audio=path, timestamps=[dict(start_ms=0, end_ms=1000, text="先听一下"),
+                                        dict(start_ms=26900, end_ms=27600, text="下午见")])
+    _, items = execute(save(tmp_path/"train.jsonl", [r]), timestamps=[save(tmp_path/"ts.jsonl", [stamp])])
+    sample, = [item for item in items if item["issue"] == "uncut_late_start"]
+    assert sample["context_s"] == [0, 28] and sample["interval_s"] == [1, 27]
+    assert sample["timing"]["leading_unannotated_ms"] == 25900
+    assert sample["turns"][-1]["reply"] == DIRECT + "下午见。"
+
+
+def test_supervised_limit_and_original_parent_are_checked_independently():
+    r = row([None, "下午见。"], durations=[5, .5], opened=True)
+    r["recast"].update(source_frames=6*44100, supervised_frames=round(5.5*44100))
+    stamp = example_stamp("/audio/session.wav", "uncut")
+    parent = stamp["timestamps"][0]
+    parent.update(end_ms=6000)
+    assert audit.timing_findings(r, stamp)[0][2] == "uncut"
+    parent.update(end_ms=6001)
+    with pytest.raises(ValueError, match="outside"):
+        audit.timing_findings(r, stamp)
+    parent.update(end_ms=6000)
+    parent["spans"][0]["end_ms"] = 5700
+    with pytest.raises(ValueError, match="监督区间"):
+        audit.timing_findings(r, stamp)
+    parent["spans"][0]["end_ms"] = 5400
+    r["recast"]["supervised_frames"] += 1
+    with pytest.raises(ValueError, match="监督帧数"):
+        audit.timing_findings(r, stamp)
+
+
+def test_separately_timed_period_only_removed_when_recorded():
+    r = row([None, "下午见"], durations=[5, .5], opened=True)
+    r["recast"].update(source_frames=6*16000)
+    stamp = dict(audio="/audio/session.wav", timestamps=[dict(start_ms=0, end_ms=5500, text="下午见"),
+                                                        dict(start_ms=5500, end_ms=5700, text="。")])
+    with pytest.raises(ValueError, match="监督"):
+        audit.timing_findings(r, stamp)
+    r["recast"]["terminal_period_removed"] = True
+    assert audit.timing_findings(r, stamp)[0][3]["text_aligned"]
+    stamp["timestamps"][-1]["text"] = "好。"
+    with pytest.raises(ValueError, match="监督"):
+        audit.timing_findings(r, stamp)
+
+
+def test_blank_child_does_not_delay_preceding_words():
+    stamp = example_stamp("/audio/session.wav", "late", text="下午 见")
+    spans = stamp["timestamps"][0]["spans"]
+    spans[1].update(start_ms=1900, text_plain="见")
+    spans.insert(1, dict(spans[0], start_ms=1800, end_ms=1900, text_plain=" "))
+    case = audit.timing_findings(row([None]*5 + ["下午见。"]), stamp)[0]
+    assert case[2] == "late"
+    assert [u["text"] for u in case[3]["units"]] == ["下午", " 见"]
+    assert case[3]["units"][0]["end_ms"] == 1800
+
+
+def test_per_wait_manifest_keeps_unknowns_and_true_bad_transcripts(tmp_path):
+    names = ["/audio/" + str(i) + ".wav" for i in range(5)]
+    records = [row(["早上好", None, SPK_CHANGE + "下午见。", None], name, [1, 5, 1, 5]) for name in names]
+    broken = example_stamp(names[0], "uncut")
+    broken["messages"][0]["content"] = "<zh><spk1>晚\n上见"
+    ok = dict(audio=names[1], timestamps=[dict(start_ms=0, end_ms=900, text="早上好"),
+                                         dict(start_ms=5900, end_ms=6440, text="下午见")])
+    duplicate = example_stamp(names[2])
+    dense = dict(audio=names[4], timestamps=[dict(start_ms=0, end_ms=900, text="早上好"),
+                                            dict(start_ms=1000, end_ms=6200, text="下午见")])
+    ts = save(tmp_path/"ts.jsonl", [ok, broken, duplicate, duplicate, dense])
+    c, samples = execute(save(tmp_path/"train.jsonl", records), timestamps=[ts])
+    assert c["ts.windows"] == c["events.long_wait"] == 10
+    assert c["ts.legacy_uncut"] == 2 and c["legacy_uncut.uncut_late_start"] == 1
+    assert c["ts.gap"] == 2 and c["ts.uncut_dense"] == c["ts.uncut_late_start"] == 1
+    for key in ("missing", "ambiguous", "timing_error"):
+        assert c["ts."+key] == 1 and c["ts."+key+"_windows"] == 2
+    assert c["ts.legacy_error"] == 1 and c["ts.recovered"] == c["ts.new_error"] == 0
+    item, = [s for s in samples if s["issue"] == "timing_error"]
+    assert item["interval_s"] == [1, 6] and item["timing"]["timestamp_line"] == 2
+    windows = list(map(json.loads, (tmp_path/"out"/"wait_windows.jsonl").read_bytes().splitlines()))
+    assert [w["train_line"] for w in windows] == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    assert [w["case"] for w in windows[0:3]] == ["timing_error", "timing_error", "uncut"]
+    assert windows[2]["covered_ms"] == 100 and windows[2]["next_chars"] == 3
+    assert windows[2]["next_switch"] and windows[2]["in_next"] and windows[2]["next_turn"] == 3
+    assert windows[3]["next_turn"] is None and windows[3]["covered_ms"] == 0
+    assert windows[4]["timestamp_source"] is None and "covered_ms" not in windows[4]
+    assert windows[6]["timestamp_line"] is None and "covered_ms" not in windows[6]
+    assert "1/2 (50.00%)" in (tmp_path/"out"/"report.md").read_text("utf-8")
+
+
 def test_summary_separates_unchecked_and_measured_zero(tmp_path):
     path = save(tmp_path/"train.jsonl", [row(["我同意。"])])
     execute(path)
@@ -254,9 +410,11 @@ def test_summary_separates_unchecked_and_measured_zero(tmp_path):
     assert data["checks"]["conflict"]["hits"] == 0
     assert data["checks"]["conflict"]["unit"] == "组"
     assert "late" not in data["checks"]
+    assert "uncut_dense" not in data["checks"] and not (tmp_path/"out"/"wait_windows.jsonl").exists()
     execute(path, "with_ts", timestamps=[save(tmp_path/"ts.jsonl", [example_stamp("/audio/session.wav")])])
     new = json.loads((tmp_path/"with_ts"/"summary.json").read_text(encoding="utf-8"))
     assert new["checks"]["late"]["hits"] == 0
+    assert (tmp_path/"with_ts"/"wait_windows.jsonl").read_bytes() == b""
 
 
 def test_spans_split_insidetoken_preserve_decimal_boundaries():
@@ -292,6 +450,7 @@ def test_parallel_matches_single_and_preserves_sampling(tmp_path, monkeypatch):
     c, samples = execute(train, "one", timestamps=[times], examples=3)
     c2, samples2 = execute(train, "two", workers=2, timestamps=[times], examples=3)
     assert c == c2 and samples == samples2
+    assert (tmp_path/"one"/"wait_windows.jsonl").read_bytes() == (tmp_path/"two"/"wait_windows.jsonl").read_bytes()
     assert c["ts.late"] == 25 and c["rows.long_wait"] == 25 and c["invalid"] == 1
     assert len([ex for ex in samples if ex["issue"] == "late"]) == 3
     for item in samples:

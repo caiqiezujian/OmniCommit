@@ -26,6 +26,9 @@ import unicodedata
 
 if Path(__file__).parent.name == "Data-Scripts":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_sft import normalize_source_record
+from recast_1s import span_units
 from fourth_asr.chunk_refs import decode_chunk_ref
 from fourth_asr.http_output_guard import repeated_tail
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT, get_protocol
@@ -38,6 +41,13 @@ TOKENS = get_protocol("speaker").tokens
 BLOCK = 4 * 1024 * 1024
 # 秒数按引用覆盖区间计算，短尾的补零和文本结束轮都不算。
 LONG_WAIT_US = 5_000_000
+# 仅对所有相交标注都跨过等待结束的窗口细分。阈值用于分组听审。
+WAIT_SHAPES = {
+    "uncut_dense": "标注覆盖至少 80%",
+    "uncut_partial": "标注覆盖超过 20% 且不足 80%",
+    "uncut_late_start": "标注覆盖至多 20%",
+}
+TIMING_ISSUES = {"gap", "uncut", "late", "timing_error", "timing_recovered", *WAIT_SHAPES}
 VOCAL = re.compile(r"呃+|嗯+|唔+|啊+|哦+|u+m+|u+h+m*|erm+|er+|h+m+|ah+|oh+", re.I)
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
 LATIN_WORD = re.compile(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*")
@@ -72,8 +82,12 @@ ISSUES = {
     "switch_after_wait": ("至少 5 秒 WAIT 后首段带切换标记", "先看标记前是否有很长的时间戳段，再查真实静音和漏标。"),
     "late": ("已结束的标注至少积压 2 秒", "整条去标点正文一致。检查是否能按已完成的 spans 更早提交，保留术语和边界约束。"),
     "uncut": ("长等待中只有未结束的标注", "回听是否已有可独立提交的短句。若有，优先细化时间戳。"),
+    "uncut_dense": ("长等待中" + WAIT_SHAPES["uncut_dense"], "先听这组。核实是否一整句共用一个时间戳，能否按短语重新对齐。"),
+    "uncut_partial": ("长等待中" + WAIT_SHAPES["uncut_partial"], "对照首个标注的起点，分别听前面的空档和后面的长句。"),
+    "uncut_late_start": ("长等待中" + WAIT_SHAPES["uncut_late_start"], "先听标注开始前的部分。若有清楚的话，检查是否缺标或时间偏移。"),
     "gap": ("长等待区间无标注覆盖", "回听是否真的静音，排查拼接空隙和缺标。"),
     "timing_error": ("原始时间戳无法核对", "检查音频版本、时间边界、文本和 spans。"),
+    "timing_recovered": ("旧版报错、新版可核对", "对照旧报错与详细标注，抽查短尾和换行处理后的正文与音频。"),
     "boundary": ("切换前后可比片段", "对比标记前后各三轮，注意标记也可能只是换语种。"),
     "restart": ("切换前三秒全 WAIT，切换后三秒有正文", "连同切换当轮一起回听，查前面是停顿、延后提交还是有语音未标。"),
 }
@@ -452,7 +466,7 @@ def conflicts(db, counts, samples, limit, seed):
         sample(samples, limit, seed, kind, *pair[0], 0, 1, pair[1])
 
 
-def scan(path, size, db, args):
+def scan(path, size, db, args, stage):
     db.execute("CREATE TABLE labels(audio BLOB, label BLOB, offset INTEGER, n INTEGER)")
     db.execute("CREATE TABLE targets(path TEXT, pos INTEGER, n INTEGER)")
     counts, groups, samples = Counter(), defaultdict(Counter), defaultdict(list)
@@ -481,8 +495,9 @@ def scan(path, size, db, args):
     conflicts(db, counts, samples, args.examples, args.seed)
     if args.timestamps:
         counts["ts.bad_path"] = 0
-        if counts["rows.long_wait"]:
-            check_times(path, db, counts, samples, args)
+        with (stage / "wait_windows.jsonl").open("w", encoding="utf-8", newline="\n") as out:
+            if counts["rows.long_wait"]:
+                check_times(path, db, counts, samples, args, out)
     return counts, groups, samples
 
 
@@ -507,15 +522,15 @@ def timestamp_block(path, start, stop):
     return line, rows
 
 
-def time_units(row, duration_ms):
-    """与主集重铸共用解析器。只有单人术语等无完整语义标记的数据直接用时间戳。"""
-    stamps = row["timestamps"]
-    if not isinstance(stamps, list) or not stamps:
-        raise ValueError("原文件没有有效 timestamps")
-    if "output" in row and "messages" in row and "audios" in row:
-        source = dict(row, timestamps=[dict(t, spans=None) if t.get("spans") == [] else t for t in stamps])
-        units = parse_record(source, duration_ms, release_on="timed-span")
-        return [(u.start_ms, u.end_ms, u.text) for u in units]
+def _empty_spans_to_none(record):
+    if any(t.get("spans") == [] for t in record["timestamps"]):
+        return dict(record, timestamps=[dict(t, spans=None) if t.get("spans") == [] else t
+                                        for t in record["timestamps"]])
+    return record
+
+
+def _simple_units(stamps, duration_ms):
+    """单人术语等没有完整语义标记的数据。"""
     if any("index" in t for t in stamps):
         stamps = sorted(stamps, key=lambda t: t["index"])
         if [t["index"] for t in stamps] != list(range(1, len(stamps)+1)):
@@ -531,16 +546,110 @@ def time_units(row, duration_ms):
             text = t.get("text_plain") or t.get("source_text") or t.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("时间戳缺少正文")
-            units.append((a, b, TAG.sub("", text)))
+            units.append((a, b, TAG.sub("", text), "span" if segment.get("spans") else "segment"))
     return units
 
 
-def timing_findings(row, stamp):
-    """只把能在实际下一次提交中找到的完整时间戳单元计入可核对延迟。"""
-    end = [0] + [round(decode_chunk_ref(v)["end"] * 1e6) for v in row["audios"]]
+def time_units(row, duration_ms):
+    """复用 1 秒重铸的换行和空白处理，保留每项来自子 span 还是整段。"""
+    stamps = row["timestamps"]
+    if not isinstance(stamps, list) or not stamps:
+        raise ValueError("原文件没有有效 timestamps")
+    if not ("output" in row and "messages" in row and "audios" in row):
+        return _simple_units(stamps, duration_ms)
+    source = _empty_spans_to_none(normalize_source_record(row))
+    parents = parse_record(source, duration_ms)
+    units = span_units(parents, Counter())
+    # span_units 将空白并入相邻正文，不产生独立的可提交时间点。
+    origins = ["span" if p.children else "segment" for p in parents
+               for u in (p.children or (p,)) if not p.children or u.text.strip()]
+    if len(units) != len(origins):
+        raise ValueError("重铸单元和原标注数量不符")
+    return [(u.start_ms, u.end_ms, u.text, origin) for u, origin in zip(units, origins)]
+
+
+def error_group(exc):
+    message = str(exc)
+    if "监督" in message:
+        return "监督时长或帧数"
+    if any(word in message for word in ("interval", "越界", "start_ms", "end_ms")):
+        return "时间越界或空区间"
+    if any(word in message for word in ("chronological", "乱序", "index", "indices")):
+        return "时间或序号顺序"
+    if any(word in message for word in ("reference", "transcript", "cover", "正文")):
+        return "标注正文或归属不一致"
+    return "其他标注结构"
+
+
+def legacy_comparison(stamp, end, runs):
+    """复算旧版失败行及 uncut 原分母，以免将本次新增匹配混入旧版的分布。"""
+    try:
+        if "output" in stamp and "messages" in stamp and "audios" in stamp:
+            parsed = parse_record(_empty_spans_to_none(stamp), end[-1]/1000 + 1, release_on="timed-span")
+            units = [(u.start_ms, u.end_ms) for u in parsed if u.text.strip()]
+        else:
+            units = [(a, b) for a, b, text, _ in time_units(stamp, end[-1]/1000 + 1) if text.strip()]
+    except BAD_ROW as exc:
+        return error_group(exc), set()
+    uncut = set()
+    for a, b in runs:
+        lo, hi = end[a]/1000, end[b]/1000
+        stops = [stop for start, stop in units if start < hi and stop > lo]
+        if stops and min(stops) > hi:
+            uncut.add(a)
+    return None, uncut
+
+
+def supervised_units(row, stamp, seconds):
+    """按原录音检查父段，按实际用于训练的前缀检查有正文的最细单元。"""
+    meta = row.get("recast", {})
+    supervised = seconds * 1000
+    duration = supervised
+    opened = any(e["kind"] == "annotation_end" for e in meta.get("events", ()))
+    if opened:
+        total, used = meta.get("source_frames"), meta.get("supervised_frames")
+        if not (type(total) is int and type(used) is int and 0 < used <= total and seconds > 0):
+            raise ValueError("缺失或无效的原音频与监督帧数")
+        rate = round(used / seconds)
+        if rate <= 0 or abs(rate * seconds - used) > 1e-5:
+            raise ValueError("监督帧数和音频引用末尾不匹配")
+        duration = total * 1000 / rate
+    units = time_units(stamp, duration + 1e-6)
+    # short-open 可裁掉单独标注的最后一个句号。不能借此忽略越过监督终点的正文。
+    if (opened and meta.get("terminal_period_removed") and units
+            and units[-1][2].strip() in (".", "。", "．")):
+        units.pop()
+    if not units or any(stop > supervised + 1e-6 for _, stop, _, _ in units):
+        raise ValueError("有效标注超出训练监督区间或缺少正文")
+    return units
+
+
+def wait_coverage(covered, lo, hi):
+    """将窗口内的标注取并集，重叠说话不能重复计时。"""
+    cursor, total = lo, 0
+    for unit in covered:  # time_units 已按开始时间检查顺序
+        start, end = max(cursor, unit["start_ms"]), min(hi, unit["end_ms"])
+        if start < end:
+            total += end - start
+            cursor = end
+    first = max(lo, covered[0]["start_ms"]) if covered else hi
+    return dict(covered_ms=round(total, 3), coverage_pct=round(100*total/(hi-lo), 4),
+                leading_unannotated_ms=round(first-lo, 3),
+                first_annotation_ms=covered[0]["start_ms"] if covered else None)
+
+
+def timeline(row):
+    seconds = [decode_chunk_ref(v)["end"] for v in row["audios"]]
+    end = [0] + [round(t * 1e6) for t in seconds]
     replies = [m["content"] for m in row["messages"][2:2*len(end)-1:2]]
-    # 开放尾部落在采样点上，允许 1 ms 舍入误差。
-    units = time_units(stamp, end[-1]/1000 + 1)
+    runs = [(a, b) for a, b, us in wait_runs([r == WAIT for r in replies], end) if us >= LONG_WAIT_US]
+    return seconds[-1], end, replies, runs
+
+
+def timing_findings(row, stamp, grid=None):
+    """只把能在实际下一次提交中找到的完整时间戳单元计入可核对延迟。"""
+    seconds, end, replies, runs = grid or timeline(row)
+    units = supervised_units(row, stamp, seconds)
     texts = transcript_parts(r.removeprefix(DIRECT).replace(SPK_CHANGE, "") if r != WAIT else "" for r in replies)
     raw = transcript_parts(u[2] for u in units)
     aligned = ("history_intervention" not in row and "".join(raw) == "".join(texts))
@@ -549,28 +658,30 @@ def timing_findings(row, stamp):
         positions.append((cursor, cursor + len(text)))
         cursor += len(text)
     results = []
-    for a, b, duration in wait_runs([r == WAIT for r in replies], end):
-        if duration < LONG_WAIT_US:
-            continue
+    for a, b in runs:
         lo, hi = end[a]/1000, end[b]/1000
         before = sum(map(len, texts[:a]))
         after = before + (len(texts[b]) if b < len(texts) else 0)
         covered = []
-        for (start, stop, text), (left, right) in zip(units, positions):
+        for (start, stop, text, origin), (left, right) in zip(units, positions):
             if stop <= lo or start >= hi or not text.strip():
                 continue
             sent_next = aligned and before <= left < right <= after
-            covered.append(dict(start_ms=start, end_ms=stop, text=text, in_next=sent_next))
-        # 不把无标注当成无声，不用音频时长或字数猜测实际发音时间。
+            covered.append(dict(start_ms=start, end_ms=stop, text=text, in_next=sent_next, origin=origin))
+        detail = dict(text_aligned=aligned, units=covered, **wait_coverage(covered, lo, hi))
         if not covered:
             case = "gap"
         elif all(u["end_ms"] > hi for u in covered):
             case = "uncut"
+            # 在这一类中，所有相交单元都跨过右端，标注并集从首个标注延续到等待结束。
+            overlap = hi - max(lo, covered[0]["start_ms"])
+            detail["shape"] = ("uncut_dense" if overlap*5 >= (hi-lo)*4 else
+                               "uncut_late_start" if overlap*5 <= hi-lo else "uncut_partial")
         elif any(u["in_next"] and hi-u["end_ms"] >= 2000 for u in covered):
             case = "late"
         else:
             case = "other"
-        results.append((a, b, case, dict(text_aligned=aligned, units=covered)))
+        results.append((a, b, case, detail))
     return results
 
 
@@ -579,18 +690,98 @@ def timing_batch(train, sources, batch):
         src = files.enter_context(train.open("rb"))
         streams = [files.enter_context(p.open("rb")) for p in sources]
         result = []
-        for line, pos, idx, ts_line, ts_pos in batch:
+        for line, pos, hits, idx, ts_line, ts_pos in batch:
             src.seek(pos)
-            streams[idx].seek(ts_pos)
-            try:
-                windows = timing_findings(json.loads(src.readline()), json.loads(streams[idx].readline()))
-            except BAD_ROW as exc:
-                windows = [(0, 1, "timing_error", dict(reason=str(exc)[:300]))]
-            result.append((line, pos, idx, ts_line, windows))
+            row = json.loads(src.readline())
+            grid = timeline(row)
+            _, end, replies, runs = grid
+            if hits == 1:
+                streams[idx].seek(ts_pos)
+                stamp = json.loads(streams[idx].readline())
+                old_error, old_uncut = legacy_comparison(stamp, end, runs)
+                try:
+                    windows = timing_findings(row, stamp, grid)
+                except BAD_ROW as exc:
+                    windows = [(a, b, "timing_error", dict(reason=str(exc)[:300], error=error_group(exc)))
+                               for a, b in runs]
+            else:
+                old_error, old_uncut = None, set()
+                idx = ts_line = None
+                windows = [(a, b, "missing" if hits == 0 else "ambiguous", {}) for a, b in runs]
+            audio = decode_chunk_ref(row["audios"][0])["path"]
+            for a, b, key, detail in windows:
+                text = replies[b].removeprefix(DIRECT) if b < len(replies) else ""
+                detail.update(start_ms=end[a]/1000, end_ms=end[b]/1000, legacy_uncut=a in old_uncut,
+                              next_turn=b+1 if text else None,
+                              next_chars=len(transcript_key(text.replace(SPK_CHANGE, ""))),
+                              next_switch=text.lstrip().startswith(SPK_CHANGE))
+            result.append((line, pos, audio, idx, ts_line, old_error, windows))
     return result
 
 
-def check_times(train, db, counts, samples, args):
+def record_windows(result, sources, counts, samples, args, out):
+    """一行可能有多段等待。按段写清单，按训练行抽样及统计读取失败原因。"""
+    line, pos, audio, idx, ts_line, old_error, windows = result
+    if not windows:
+        raise ValueError(f"第 {line} 行在复查时找不到长等待，请检查训练文件是否变化")
+    failed = windows[0][2] == "timing_error"
+    if old_error:
+        counts["ts.legacy_error"] += 1
+        if not failed:
+            counts["ts.recovered"] += 1
+            counts["recovered." + old_error] += 1
+    if failed:
+        counts["ts.timing_error"] += 1
+        counts["error." + windows[0][3]["error"]] += 1
+        counts["ts.new_error"] += int(not old_error)
+    origin = source_group(audio, False)
+    seen = set()
+    for a, b, key, detail in windows:
+        counts["ts.windows"] += 1
+        shape = detail.get("shape")
+        if detail["legacy_uncut"]:
+            counts["ts.legacy_uncut"] += 1
+            counts["legacy_uncut." + (shape or key)] += 1
+        if key in ("timing_error", "missing", "ambiguous"):
+            counts["ts." + key + "_windows"] += 1
+        else:
+            counts["ts." + key] += 1
+            counts["ts.aligned_windows"] += int(detail["text_aligned"])
+        units = detail.get("units", [])
+        in_next = any(u["in_next"] for u in units)
+        if shape:
+            counts["ts." + shape] += 1
+            counts["ts." + shape + "_in_next"] += int(in_next)
+            counts["ts." + shape + "_switch"] += int(detail["next_switch"])
+            counts["ts." + shape + "_span"] += int(any(u["origin"] == "span" for u in units))
+            counts["ts." + shape + "_us"] += round(1000*(detail["end_ms"]-detail["start_ms"]))
+            counts[f"source.{origin}.{shape}"] += 1
+        # 缺标/歧义不填假时间戳。完整文本只进入少量听审样本。
+        entry = dict(train_line=line, audio=audio, source=origin, first_turn=a+1, last_turn=b,
+                     timestamp_source=idx, timestamp_line=ts_line, case=key,
+                     **{k: v for k, v in detail.items() if k != "units"})
+        if units:
+            entry.update(unit_count=len(units), first_unit_origin=units[0]["origin"],
+                         first_unit_end_ms=units[0]["end_ms"], in_next=in_next)
+        if old_error:
+            entry["legacy_error"] = old_error
+        out.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+        kinds = [k for k in (key, shape) if k in TIMING_ISSUES]
+        if old_error and not failed:
+            kinds.append("timing_recovered")
+        if not kinds:
+            continue
+        detail.update(timestamp_file=str(sources[idx]), timestamp_line=ts_line)
+        if old_error:
+            detail["legacy_error"] = old_error
+        for kind in kinds:
+            if kind not in seen:
+                seen.add(kind)
+                counts["rows." + kind] += 1
+                sample(samples, args.examples, args.seed, kind, pos, line, a, b, detail)
+
+
+def check_times(train, db, counts, samples, args, out):
     sources = [p.resolve(strict=True) for p in args.timestamps]
     before = [p.stat() for p in sources]
     db.execute("CREATE TABLE stamps(path TEXT PRIMARY KEY, hits INTEGER DEFAULT 0, idx, n, pos) WITHOUT ROWID")
@@ -607,31 +798,34 @@ def check_times(train, db, counts, samples, args):
                 print(f"[时间戳] 已扫描 {lines:,} 行", flush=True)
     for hits, total in db.execute("SELECT hits,count(*) FROM targets JOIN stamps USING(path) GROUP BY hits"):
         counts["ts." + ("missing" if hits == 0 else "matched" if hits == 1 else "ambiguous")] += total
-    records = db.execute("SELECT t.n,t.pos,s.idx,s.n,s.pos FROM targets t JOIN stamps s USING(path) WHERE s.hits=1")
+    # 未匹配、歧义和解析失败也要逐段计入，避免遗漏一个训练行中的第二段长等待。
+    records = db.execute("SELECT t.n,t.pos,s.hits,s.idx,s.n,s.pos FROM targets t JOIN stamps s USING(path) "
+                         "ORDER BY t.rowid")
     batches = iter(lambda: list(islice(records, 128)), [])
     jobs = ((train, sources, batch) for batch in batches)
     print(f"[时间戳] 唯一匹配 {counts['ts.matched']:,} 行，开始核对标注与提交时间", flush=True)
-    for result in parallel(timing_batch, jobs, min(args.workers, (counts["ts.matched"]+127)//128)):
-        for line, pos, idx, ts_line, windows in result:
-            seen = set()
-            for a, b, key, detail in windows:
-                counts["ts." + key] += 1
-                if detail.get("text_aligned"):
-                    counts["ts.aligned_windows"] += 1
-                if key == "other" or key in seen:
-                    continue
-                seen.add(key)
-                counts["rows." + key] += 1
-                detail.update(timestamp_file=str(sources[idx]), timestamp_line=ts_line)
-                sample(samples, args.examples, args.seed, key, pos, line, a, b, detail)
+    total, done = counts["rows.long_wait"], 0
+    for batch in parallel(timing_batch, jobs, min(args.workers, (total+127)//128)):
+        for result in batch:
+            record_windows(result, sources, counts, samples, args, out)
+        done += len(batch)
+        if done // 50000 != (done-len(batch)) // 50000 or done == total:
+            print(f"[核对] {done:,}/{total:,} 行，共 {counts['ts.windows']:,} 段，"
+                  f"旧版失败现可读取 {counts['ts.recovered']:,} 行，仍需核查 {counts['ts.timing_error']:,} 行",
+                  flush=True)
+    categories = ("gap", "uncut", "late", "other", "timing_error_windows", "missing_windows", "ambiguous_windows")
+    if (done != total or counts["ts.windows"] != counts["events.long_wait"]
+            or sum(counts["ts."+k] for k in categories) != counts["ts.windows"]
+            or sum(counts["ts."+k] for k in WAIT_SHAPES) != counts["ts.uncut"]):
+        raise ValueError("长等待行数、段数或标注分类未对齐，已停止发布本次报告")
     for old, path in zip(before, sources):
         current = path.stat()
         if not os.path.samestat(old, current) or (old.st_size, old.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
             raise ValueError(f"时间戳文件在扫描期间发生变化 {path}")
 
 
-def context(row, a, b):
-    """保留被审查轮、前后文及此前还没出字的 WAIT，听审区间最长约 30 秒。"""
+def context(row, a, b, *, full_wait=False):
+    """长等待专项抽查保留整个等待和下一轮。其余片段最长约 30 秒。"""
     refs = [decode_chunk_ref(r) for r in row["audios"]]
     replies = [row["messages"][2*i+2]["content"] for i in range(len(refs))]
     left = a
@@ -643,7 +837,7 @@ def context(row, a, b):
         right += 1
     # 长等待重点看恢复位置。静音/残差另行选起点，以听到最容易残留人声的开头。
     focus = a if all(t == WAIT for t in replies) else b-1
-    while left < focus and refs[focus]["end"] - refs[left]["start"] > 20:
+    while not full_wait and left < focus and refs[focus]["end"] - refs[left]["start"] > 20:
         left += 1
     while right > focus+1 and refs[right-1]["end"] - refs[focus]["end"] > 10:
         right -= 1
@@ -697,7 +891,7 @@ def extract(path, folder, samples, clips):
                     continue
                 src.seek(pos)
                 row = json.loads(src.readline())
-                item.update(context(row, a, b))
+                item.update(context(row, a, b, full_wait=kind in TIMING_ISSUES or kind == "long_wait"))
                 if isinstance(detail, dict):
                     item["timing"] = detail
                 if kind in ("conflict", "different_text"):
@@ -731,6 +925,58 @@ def issue_count(c, key):
     if key in ("conflict", "different_text", "invalid"):
         return c[key]
     return c["rows." + key]
+
+
+def timing_report(c):
+    checked = sum(c["ts."+k] for k in ("gap", "uncut", "late", "other"))
+    old = c["ts.legacy_uncut"]
+    changed = old - sum(c["legacy_uncut."+k] for k in WAIT_SHAPES)
+    parts = [
+        "", "## 长等待与时间戳对照", "",
+        f"有正文的录音中，{c['rows.long_wait']:,} 行出现了 {c['ts.windows']:,} 段长等待。"
+        f"按路径唯一匹配 {c['ts.matched']:,} 行，未匹配 {c['ts.missing']:,} 行，有歧义 {c['ts.ambiguous']:,} 行。"
+        f"提供的时间戳文件中有 {c['ts.bad_path']:,} 行无法提取路径。",
+        "", "### 同一批数据用两版规则复查", "",
+        f"旧版读取失败 {c['ts.legacy_error']:,} 行，其中新版能读取 {c['ts.recovered']:,} 行。"
+        f"新版读取失败 {c['ts.timing_error']:,} 行，其中新增失败 {c['ts.new_error']:,} 行。"
+        "新版沿用重铸的换行和空白处理。开放尾部按原录音时长核对父段，再检查实际训练范围内的正文。",
+    ]
+    for prefix, title in (("recovered.", "新版能读取的行按旧报错分组"), ("error.", "新版失败的行按原因分组")):
+        reasons = [f"{key[len(prefix):]} {c[key]:,} 行" for key in sorted(c) if key.startswith(prefix)]
+        if reasons:
+            parts.extend(["", title + "，" + "，".join(reasons) + "。"])
+    parts.extend([
+        "", f"共核对 {fraction(checked, c['ts.windows'])} 段，其中整条正文能对齐 {c['ts.aligned_windows']:,} 段。"
+        f"未匹配 {c['ts.missing_windows']:,} 段，路径有歧义 {c['ts.ambiguous_windows']:,} 段，"
+        f"标注读取失败 {c['ts.timing_error_windows']:,} 段。每段均可在 `wait_windows.jsonl` 中查到。",
+        "", "| 可核对的标注与 WAIT 的关系 | 段数 |", "|---|---:|",
+        f"| 没有重叠的标注 | {c['ts.gap']:,} |",
+        f"| 有标注覆盖，但均未结束 | {c['ts.uncut']:,} |",
+        f"| 内容可在下一轮核对，至 WAIT 结束已积压至少 2 秒 | {c['ts.late']:,} |",
+        f"| 已有标注结束，但不满足上述积压条件或正文无法对齐 | {c['ts.other']:,} |",
+        "", "### 哪些等待值得优先听", "",
+        "只细分所有相交标注都跨过 WAIT 结束点的等待。以 5 秒为例，"
+        "若第 0 秒起就有一段标注横跨这 5 秒，先听能否在句中切开。若第 4.9 秒才有标注，先听前 4.9 秒是否漏标。"
+        "覆盖率按相交时长去重，标注覆盖不等于一直有人说话，空档也不能证明静音。",
+        "", "| 分组 | 旧版同一批等待中的占比 | 新版段数 | 等待小时 | 含子 span | 下一轮可定位到相交正文 | 下一轮以切换标记开头 |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    for key, title in WAIT_SHAPES.items():
+        root = "ts." + key
+        parts.append(f"| {title} | {fraction(c['legacy_uncut.'+key], old)} | {c[root]:,} | "
+                     f"{c[root+'_us']/3.6e9:,.2f} | {c[root+'_span']:,} | {c[root+'_in_next']:,} | {c[root+'_switch']:,} |")
+    parts.extend([
+        "", f"第二列以旧版的 {old:,} 段为分母，有 {changed:,} 段在新版转入其他分类或核对失败。"
+        f"其余列统计新版全部 {c['ts.uncut']:,} 段，包括新读到的标注。"
+        "后面三项可重叠。优先在 `review.html` 听覆盖至少 80% 的组，再听覆盖至多 20% 的组做对照。",
+    ])
+    origins = sorted({k.split(".")[1] for k in c if k.startswith("source.")})
+    if origins:
+        parts.extend(["", "| 录音来源 | 覆盖至少 80% | 中间组 | 覆盖至多 20% |", "|---|---:|---:|---:|"])
+        for origin in origins:
+            values = [f"{c['source.'+origin+'.'+k]:,}" for k in WAIT_SHAPES]
+            parts.append(f"| {origin} | " + " | ".join(values) + " |")
+    return parts
 
 
 def report(c, groups, clips, partial):
@@ -809,18 +1055,7 @@ def report(c, groups, clips, partial):
     if not c["rows.long_wait"]:
         parts.extend(["", "有正文的录音中未发现持续至少 5 秒的 WAIT，无需对照长等待时间戳。"])
     elif "ts.bad_path" in c:
-        parts.extend([
-            "", "## 长等待与时间戳对照", "",
-            f"只核对有正文且出现长等待的 {c['rows.long_wait']:,} 行。唯一匹配 {c['ts.matched']:,} 行，"
-            f"路径未匹配 {c['ts.missing']:,} 行，路径有歧义 {c['ts.ambiguous']:,} 行，标注读取失败 {c['ts.timing_error']:,} 行。"
-            f"提供的时间戳文件中有 {c['ts.bad_path']:,} 行无法提取路径。",
-            f"正文已对齐 {c['ts.aligned_windows']:,} 段。下面四类按长等待段数计，未覆盖不代表没有人声。",
-            "", "| 标注与 WAIT 的关系 | 段数 |", "|---|---:|",
-            f"| 没有重叠的标注 | {c['ts.gap']:,} |",
-            f"| 有标注覆盖，但均未结束 | {c['ts.uncut']:,} |",
-            f"| 内容可在下一轮核对，至 WAIT 结束已积压至少 2 秒 | {c['ts.late']:,} |",
-            f"| 已有标注结束，但不满足上述积压条件或正文无法对齐 | {c['ts.other']:,} |",
-        ])
+        parts.extend(timing_report(c))
     else:
         parts.extend(["", "本次未核对原始时间戳。有需要时用 --timestamps 指定原始标注文件。"])
     parts.extend([
@@ -835,7 +1070,7 @@ def report(c, groups, clips, partial):
     parts.extend(["", "来源按路径或静音标记估计。来源、热词、块长、屏蔽历史是不同维度，不能跨维度相加。",
                   "", "## 抽查清单", "", "| 检查项 | 命中 | 建议 |", "|---|---:|---|"])
     for key, (name, advice) in ISSUES.items():
-        if key in ("uncut", "gap", "late", "timing_error") and "ts.bad_path" not in c:
+        if key in TIMING_ISSUES and "ts.bad_path" not in c:
             continue
         unit = "组" if key in ("conflict", "different_text") else "行"
         parts.append(f"| {name} | {issue_count(c,key):,} {unit} | {advice} |")
@@ -917,9 +1152,18 @@ section{margin:12px 0}input{flex:1 1 190px}a{color:#00675c}
                 page.append(f"<p>时间戳第 {timing['timestamp_line']} 行　<small>{escape(timing['timestamp_file'])}</small></p>")
                 if "reason" in timing:
                     page.append(f"<p>{escape(timing['reason'])}</p>")
+                if "legacy_error" in timing:
+                    page.append(f"<p>旧版报错类别　{escape(timing['legacy_error'])}</p>")
+                if "covered_ms" in timing:
+                    following = (f"第 {timing['next_turn']} 轮提交 {timing['next_chars']} 个归一化字符"
+                                 if timing["next_turn"] else "等待持续到录音末尾")
+                    aligned = "整条正文已对齐" if timing["text_aligned"] else "整条正文无法确认对齐"
+                    page.append(f"<p><b>标注覆盖 {timing['covered_ms']/1000:g} 秒（{timing['coverage_pct']:g}%）</b>"
+                                f"　开头未覆盖 {timing['leading_unannotated_ms']/1000:g} 秒　{following}　{aligned}</p>")
                 for u in timing.get("units", ()):
                     clue = " · 下一轮提交" if u["in_next"] else ""
-                    page.append(f"<p>{u['start_ms']/1000:g}～{u['end_ms']/1000:g}s　{escape(u['text'])}{clue}</p>")
+                    origin = "子 span" if u["origin"] == "span" else "整段"
+                    page.append(f"<p>{origin}　{u['start_ms']/1000:g}～{u['end_ms']/1000:g}s　{escape(u['text'])}{clue}</p>")
             for edit in item.get("fillers", ()):
                 reasons = "，".join(dict.fromkeys(h["reason"] for h in edit["hits"]))
                 page.append(f"<p><small>第 {edit['turn']} 轮 · {escape(reasons)}</small></p>")
@@ -986,7 +1230,7 @@ def run(args):
         stage = Path(tmp) / "report"
         stage.mkdir()
         with closing(sqlite3.connect(Path(tmp) / "index.sqlite")) as db:
-            counts, groups, pool = scan(path, size, db, args)
+            counts, groups, pool = scan(path, size, db, args, stage)
         items = extract(path, stage, pool, args.clips)
         after = path.stat()
         if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -997,7 +1241,7 @@ def run(args):
                             unit="组" if key in ("conflict", "different_text") else "行",
                             examples=len(pool.get(key, ())), suggestion=advice)
                   for key, (title, advice) in ISSUES.items()
-                  if key not in ("gap", "late", "uncut", "timing_error") or args.timestamps}
+                  if key not in TIMING_ISSUES or args.timestamps}
         summary = dict(train=str(path), bytes_scanned=size, partial=partial, seed=args.seed,
                        timestamps=[str(p.resolve()) for p in args.timestamps],
                        examples_per_issue=args.examples, counts=counts, groups=groups, checks=checks, clips=clips)
