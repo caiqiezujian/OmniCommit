@@ -315,10 +315,12 @@ class Run:
 
 def ranges(units):
     """Split on actual ownership, not a fixed number of seconds or a stale parent timestamp."""
-    for _, group in groupby(enumerate(units), key=lambda p: (p[1]["lang"], p[1]["speaker"])):
+    for _, group in groupby(enumerate(units), key=lambda p: (p[1]["lang"], p[1]["speaker"],
+                                                           p[1].get("block"))):
         items = []
         for i, unit in group:
-            if items and unit["end_ms"] - items[0]["start_ms"] > 30000:
+            if (items and unit["end_ms"] - items[0]["start_ms"] > 30000
+                    and ("block" not in unit or unit["start_ms"] >= items[-1]["end_ms"])):
                 yield i-len(items), items
                 items = []
             items.append(unit)
@@ -367,29 +369,38 @@ def _predict_runs(models, groups, threshold, pad, retry):
         _verify_neighbors(runs)
 
 
-def align_rows(rows, models, root, threshold=0.80):
+def align_rows(rows, models, root, threshold=0.80, *, precut=False):
     """One result per input row, including failures. No model hypothesis replaces a label."""
     out = [dict(issues=[]) for _ in rows]
     ready = {}
     for i, row in enumerate(rows):
+        if precut:
+            out[i]["merged_line"] = row["merged_line"]
+            if row.get("issue"):
+                out[i].update(issues=[row["issue"]], detail=row["detail"])
+                continue
         try:
             samples, duration = read_audio(row, root)
         except (TypeError, OSError, ValueError, RuntimeError, AttributeError) as exc:
             out[i].update(issues=["audio_error"], detail=str(exc))
             continue
         try:
-            try:
-                units = records.extract(row)
-                if not units or any(u["start_ms"] < 0 or u["end_ms"] > duration + 1 for u in units):
-                    raise ValueError("source hints outside recording")
-            except (ValueError, OverflowError) as original:
-                # Only a verified single-language, single-speaker transcript can
-                # discard its bad hints and search the entire recording safely.
+            if precut:
+                from bc_realign.precut import acoustic_units
+                units = acoustic_units(row, duration)
+            else:
                 try:
-                    units = records.extract(records.untimed_source(row, duration))
-                except ValueError:
-                    raise original
-                out[i]["whole_recording_search"] = True
+                    units = records.extract(row)
+                    if not units or any(u["start_ms"] < 0 or u["end_ms"] > duration + 1 for u in units):
+                        raise ValueError("source hints outside recording")
+                except (ValueError, OverflowError) as original:
+                    # Only a verified single-language, single-speaker transcript can
+                    # discard its bad hints and search the entire recording safely.
+                    try:
+                        units = records.extract(records.untimed_source(row, duration))
+                    except ValueError:
+                        raise original
+                    out[i]["whole_recording_search"] = True
         except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError) as exc:
             out[i].update(issues=["invalid_source"], detail=str(exc))
             continue
@@ -410,8 +421,9 @@ def align_rows(rows, models, root, threshold=0.80):
             report["issues"].append(issue)
             if len(runs) == 1:
                 continue
-        if any(r.lang not in QWEN and not ctc.supports(r.lang) for r in runs):
-            report.update(detail="unknown language for forced alignment")
+        if any(r.lang not in QWEN and (not ctc.supports(r.lang) or (precut and models.ctc is None))
+               for r in runs):
+            report.update(detail="no configured forced aligner for this language")
             report["issues"].append("unsupported_language")
             continue
         if any(r.units[-1]["end_ms"] - r.units[0]["start_ms"] > 90000 for r in runs):

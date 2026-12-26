@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B/C 重标。按 align → segment → finish → publish 顺序运行，见 README.md。"""
+"""B/C 重标。已切分时用 align --segmented → finish → publish，见 resegment.md。"""
 from __future__ import annotations
 
 import argparse
@@ -96,8 +96,6 @@ def configure(args):
     if args.command == "align":
         prep = args.prepared.resolve()
         summary = load(prep / "summary.json")
-        files, parts = index(prep, args.shards, args.limit)
-        files.extend(fingerprint(prep / name) for name in ("summary.json", "audio_map.jsonl"))
         if args.ctc_model and not args.ctc_model.is_dir():
             raise ValueError(f"CTC 目录不存在 {args.ctc_model}")
         if args.ctc_model:
@@ -113,12 +111,26 @@ def configure(args):
                 print("[提示] 缺少以下语种的 CTC 权重，相关录音将单列复核", *missing)
         if not 0 < args.similarity <= 1:
             raise ValueError("--similarity 必须在 (0,1] 内")
+        asr_id, align_id = model_id(args.asr_model), model_id(args.align_model)
         root = args.audio_root or Path(summary.get("original", str(prep / "unused"))).parent
-        plan = dict(version=VERSION, prepared=str(prep), sources=files, parts=parts,
-                    partial=bool(args.limit), counts=summary["counts"], audio_root=str(root.resolve()),
+        source, partial = prep, bool(args.limit)
+        if args.segmented:
+            from bc_realign import precut
+            if (work / "plan.json").exists() and "phrases" not in load(work / "plan.json"):
+                raise ValueError("旧对齐目录未使用 27B 切分，请用新工作目录")
+            source, trial, refs = precut.prepare(prep, summary, args.segmented, work, args.workers)
+            partial = partial or trial
+        else:
+            refs = [fingerprint(prep / name) for name in ("summary.json", "audio_map.jsonl")]
+        files, parts = index(source, args.shards, args.limit)
+        plan = dict(version=VERSION, prepared=str(prep), sources=files + refs, parts=parts,
+                    partial=partial, counts=summary["counts"], audio_root=str(root.resolve()),
                     audio_map_sha256=summary["audio_map_sha256"], similarity=args.similarity,
-                    asr=model_id(args.asr_model), align=model_id(args.align_model),
+                    asr=asr_id, align=align_id,
                     ctc=fingerprint(args.ctc_model) if args.ctc_model else None)
+        if args.segmented:
+            plan["phrases"] = str(source)
+            plan["segmented"] = str(args.segmented.resolve())
         work.mkdir(parents=True, exist_ok=True)
         pin(work / "plan.json", plan)
         if not args.ctc_model:
@@ -132,6 +144,8 @@ def configure(args):
             if not (work / "align" / (part["name"] + ".jsonl")).is_file():
                 raise ValueError(f"请先完成 align 分片 {part['name']}")
         if args.command == "segment":
+            if plan.get("phrases"):
+                raise ValueError("已使用 27B 切分，align 后直接运行 finish，不可二次切分")
             pin(work / "segment.json", dict(version=VERSION, model=model_id(args.model),
                                             rules_only=args.rules_only))
     return plan
@@ -211,7 +225,7 @@ def worker(args, plan, parts, devices):
         output = work / stage / name
         partial = output.with_suffix(".partial")
         if acoustic_step:
-            source = Path(plan["prepared"]) / (part["grade"] + ".jsonl")
+            source = Path(plan.get("phrases", plan["prepared"])) / (part["grade"] + ".jsonl")
             start, end = part["start"], part["end"]
         else:
             source = work / "align" / name
@@ -224,7 +238,8 @@ def worker(args, plan, parts, devices):
             for batch in batches(stream, end, args.batch_size):
                 rows = [json.loads(raw) for raw in batch]
                 if acoustic_step:
-                    results = acoustic.align_rows(rows, model, plan["audio_root"], args.similarity)
+                    results = acoustic.align_rows(rows, model, plan["audio_root"], args.similarity,
+                                                  precut=bool(plan.get("phrases")))
                 else:
                     results = divide(rows, model)
                 if len(results) != len(batch):
@@ -312,28 +327,42 @@ def combine(row, evidence, decision):
 
 def finish_batch(batch):
     out = []
-    for g, n, original, aligned, divided in batch:
-        if sha(original) != load_hash(aligned) or sha(aligned) != load_hash(divided):
+    for g, n, original, aligned, divided, precut in batch:
+        first, second = (divided, aligned) if precut else (aligned, divided)
+        if sha(original) != load_hash(first) or sha(first) != load_hash(second):
             raise ValueError(f"{g} 第 {n} 行的原文、对齐或切分文件不配套")
         row, ev, dec = json.loads(original), json.loads(aligned), json.loads(divided)
+        if precut and (dec["grade"], dec["grade_line"], dec["merged_line"]) != (g, n, ev["merged_line"]):
+            raise ValueError(f"{g} 第 {n} 行的原文、对齐或切分行号不一致")
         issues, changed, after, raw = list(ev["issues"]), 0, None, original
         if dec.get("error"):
             issues.append("long_segments" if "3000" in dec["error"] else "semantic_failed")
             ev["detail"] = dec["error"]
         if not issues:
             try:
-                updated, quality, changed = combine(row, ev, dec)
+                if precut:
+                    from bc_realign.precut import rebuild
+                    from classify_timestamps_abc import classify
+                    updated = rebuild(row, dec, ev)
+                    quality = classify(updated)
+                    if any(t["end_ms"] - t["start_ms"] > 3000 for t in updated["timestamps"]):
+                        issues.append("long_segments")
+                        ev["detail"] = "已切短语实际对齐后仍超过 3000 ms"
+                    else:
+                        changed = len(updated["timestamps"])
+                else:
+                    updated, quality, changed = combine(row, ev, dec)
                 after = quality["grade"]
                 ev["after_reasons"] = quality["reasons"]
                 if after == "C":
                     issues.append("invalid_output")
-                else:
+                if not issues:
                     raw = dump(updated)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
                 issues.append("invalid_output")
                 ev["detail"] = str(exc)
         status = dict(grade=g, grade_line=n, ok=not issues, sha256=sha(raw), issues=issues,
-                      new_grade=after, split_units=changed)
+                      new_grade=after, split_units=changed if not issues else 0)
         ev.update(grade=g, grade_line=n, issues=issues, audio=row.get("audios", row.get("audio")),
                   original_line=row.get("_bc_audio", {}).get("original_line"))
         audit = dump(ev)
@@ -346,29 +375,39 @@ def finish_batch(batch):
 
 
 def finish_jobs(plan, work):
+    precut = bool(plan.get("phrases"))
     for grade in "BC":
         line, size, batch = 0, 0, []
-        with (Path(plan["prepared"]) / f"{grade}.jsonl").open("rb") as src:
+        with ExitStack() as stack:
+            src = stack.enter_context((Path(plan.get("phrases", plan["prepared"])) /
+                                       f"{grade}.jsonl").open("rb"))
+            if precut:
+                originals = stack.enter_context((Path(plan["prepared"]) / f"{grade}.jsonl").open("rb"))
             for part in plan["parts"]:
                 if part["grade"] != grade:
                     continue
                 if src.tell() != part["start"]:
                     raise ValueError("分片起点不一致")
                 name = part["name"] + ".jsonl"
-                with (work / "align" / name).open("rb") as a, (work / "segment" / name).open("rb") as d:
+                with ExitStack() as shard:
+                    a = shard.enter_context((work / "align" / name).open("rb"))
+                    if not precut:
+                        d = shard.enter_context((work / "segment" / name).open("rb"))
                     while src.tell() < part["end"]:
-                        raw, ar, dr = src.readline(), a.readline(), d.readline()
+                        ar = a.readline()
+                        raw, dr = (originals.readline(), src.readline()) if precut else (src.readline(), d.readline())
                         line += 1
                         if not raw or not ar or not dr:
                             raise ValueError(f"{name} 缺少记录，请检查 {grade} 第 {line} 行")
-                        batch.append((grade, line, raw, ar, dr))
+                        batch.append((grade, line, raw, ar, dr, precut))
                         size += len(raw) + len(ar) + len(dr)
                         if size >= 1024 * 1024:
                             yield (batch,)
                             size, batch = 0, []
-                    if a.readline() or d.readline() or src.tell() != part["end"]:
+                    if a.readline() or (not precut and d.readline()) or src.tell() != part["end"]:
                         raise ValueError(f"{name} 有多余行或分片错位")
-            if not plan["partial"] and (src.readline() or line != plan["counts"].get(grade, 0)):
+            if not plan["partial"] and (src.readline() or (precut and originals.readline())
+                                        or line != plan["counts"].get(grade, 0)):
                 raise ValueError(f"{grade} 录音数与 prepare 不同")
         if batch:
             yield (batch,)
@@ -378,10 +417,13 @@ def finish(args, plan):
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
         raise ValueError(f"请使用新的重标输出目录 {output}")
-    cfg = load(args.work / "segment.json")
-    for p in plan["parts"]:
-        if not (args.work / "segment" / (p["name"] + ".jsonl")).is_file():
-            raise ValueError(f"请先完成 segment 分片 {p['name']}")
+    if plan.get("phrases"):
+        cfg = dict(segmented=plan["segmented"], mode="precut")
+    else:
+        cfg = load(args.work / "segment.json")
+        for p in plan["parts"]:
+            if not (args.work / "segment" / (p["name"] + ".jsonl")).is_file():
+                raise ValueError(f"请先完成 segment 分片 {p['name']}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".bc_finish_") as tmp:
         stage = Path(tmp) / "result"
@@ -423,7 +465,8 @@ def finish(args, plan):
         summary = dict(results=results, issues=errors, languages=languages, grades=grades, partial=plan["partial"],
                        segment=cfg, audio_map_sha256=plan["audio_map_sha256"], status_sha256=digest.hexdigest())
         (stage / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-        lines = ["# B/C 重标结果", "", "| 组别 | 录音数 | 通过 | 待复核 | 已拆分的旧单元 |",
+        metric = "通过的新短语" if plan.get("phrases") else "已拆分的旧单元"
+        lines = ["# B/C 重标结果", "", f"| 组别 | 录音数 | 通过 | 待复核 | {metric} |",
                  "|---|---:|---:|---:|---:|"]
         for g, s in results.items():
             lines.append(f"| {g} | {s['rows']:,} | {s['passed']:,} | {s['pending']:,} | {s['split_units']:,} |")
@@ -448,6 +491,8 @@ def main(argv=None):
     align = cmds.add_parser("align", help="复核正文并按语种做声学对齐")
     align.add_argument("prepared", type=Path)
     align.add_argument("work", type=Path)
+    align.add_argument("--segmented", type=Path, help="用 resegment.py finish 生成的 segmented.jsonl 打时间戳")
+    align.add_argument("--workers", type=positive, default=32, help="关联 27B 切分的 CPU 进程数")
     align.add_argument("--asr-model", type=Path, required=True)
     align.add_argument("--align-model", type=Path, required=True)
     align.add_argument("--ctc-model", type=Path)

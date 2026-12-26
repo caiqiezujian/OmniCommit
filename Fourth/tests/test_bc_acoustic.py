@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bc_realign import acoustic
+from bc_realign import acoustic, precut, resegment_text
 
 
 def word(text, start, end):
@@ -102,6 +102,63 @@ def test_code_switch_and_same_language_speaker_change(models):
     assert [clip_bounds(x) for x in local.kwargs["audio"]] == [
         (40, 1140), (1730, 2700), (3170, 4290), (4730, 5830)
     ]
+
+
+def precut_job(row, cuts):
+    job, attribution = resegment_text.build(row)
+    data = resegment_text.project(job, attribution, cuts)
+    return dict(merged_line=100, audio=data["audio"], units=list(precut._targets(row, data)))
+
+
+def test_new_cut_crosses_old_spans_but_never_crosses_speaker_or_language(models):
+    import json
+    from fourth_asr.timestamped_source import parse_record
+
+    source = recording(span("谢谢", 100, 620), span("各位！", 700, 1100),
+                       span("안녕하세요.", 1800, 2650, "ko"), span("明天见。", 3300, 4350),
+                       span("再见！", 4850, 5700, speaker="spk2"))
+    source["output"] = json.dumps(source["output"])
+    job = precut_job(source, [[5], [6], [4], [3]])
+    assert job["units"][0]["search_ms"] == [100, 1100]
+    models.asr.transcribe.side_effect = [
+        [transcript("Chinese", "谢谢各位안녕하세요明天见再见")],
+        [transcript("Chinese", "谢谢各位"), transcript("Korean", "안녕하세요"),
+         transcript("Chinese", "明天见"), transcript("Chinese", "再见")],
+    ]
+    models.fa.align.return_value = [
+        aligned(0, ("谢谢", 120, 530), ("各位", 660, 1060)),
+        aligned(1160, ("안녕하세요", 1810, 2620)),
+        aligned(2660, ("明天见", 3250, 4210)),
+        aligned(4210, ("再见", 4810, 5750)),
+    ]
+    evidence, = acoustic.align_rows([job], models, ".", precut=True)
+    assert not evidence["issues"]
+    assert models.fa.align.call_args.kwargs["text"] == ["谢谢各位！", "안녕하세요.", "明天见。", "再见！"]
+    result = precut.rebuild(source, job, evidence)
+    assert result["messages"] == source["messages"] and isinstance(result["output"], str)
+    assert [(s["language"], s["speaker"], s["start_ms"], s["end_ms"]) for s in result["timestamps"]] == [
+        ("zh", "spk1", 120, 1060), ("ko", "spk1", 1810, 2620),
+        ("zh", "spk1", 3250, 4210), ("zh", "spk2", 4810, 5750)]
+    assert [u.text for u in parse_record(result, 6200, release_on="timed-span")] == [
+        "谢谢各位！", "안녕하세요.", "明天见。", "再见！"]
+    evidence["words"][2][0]["start_ms"] = 2300
+    with pytest.raises(ValueError, match="声学时间无效"):
+        precut.rebuild(source, job, evidence)
+
+
+@pytest.mark.parametrize("code,language,body", [("th", "Thai", "สวัสดี"), ("ar", "Arabic", "مرحبا")])
+def test_precut_ctc_required_for_unsupported_qwen_language(models, code, language, body):
+    source = recording(span(body, 0, 900, code))
+    job = precut_job(source, [[len(body)]])
+    models.asr.transcribe.return_value = [transcript(language, body)]
+    result, = acoustic.align_rows([job], models, ".", precut=True)
+    assert result["issues"] == ["unsupported_language"] and "words" not in result
+    models.ctc = MagicMock()
+    models.ctc.align.return_value = [word(body, 30, 1100)]
+    result, = acoustic.align_rows([job], models, ".", precut=True)
+    assert not result["issues"]
+    assert precut.rebuild(source, job, result)["timestamps"][0]["backend"] == "ctc"
+    models.fa.align.assert_not_called()
 
 
 @pytest.mark.parametrize("hypothesis,reason", [

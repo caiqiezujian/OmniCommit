@@ -1,6 +1,6 @@
 # 整条对话重新切分 B 和 C
 
-直接用上一步合并好的 `merged.jsonl`，包括原先判为 `no_split` 的行。只读原始 JSONL，保留所有 B/C 行的位置。这个阶段不听 WAV，不调用 ASR 或强制对齐，不生成新的毫秒数。输出给下一步重新打时间戳用。
+顺序为 **合并 B/C → 全量切分 → 声学对齐 → 写回时间戳 → 恢复混音并合入 A**。包括原先判为 `no_split` 的行。只有第 4 步读取 WAV。前 3 步只处理文字，生成的新切点不带毫秒数。
 
 ## 在服务器运行
 
@@ -8,13 +8,22 @@
 
 如果此前仅跑过 `prepare`，可以沿用已有工作目录执行新版 `infer`、`finish`。目录里的旧 `prompt_preview.json` 只是当时的预览，推理会读取当前代码。若已有旧版 `inference.json`，请按下面的命令使用新目录，避免串用断点。
 
-### 1. 准备原文
+### 0. 合并 B/C（已有 `merged.jsonl` 时跳过）
 
 ```bash
 cd /data/yb/Code/OmniCommit
 git switch main
 git pull --ff-only origin main
 cd Fourth
+python3 -u bc_realign/partition.py \
+  datasets/1224/timestamp_bc_clean datasets/1224/bc_partition_text_v2 --workers 32
+```
+
+输入目录应是 [恢复混音前路径](../Data-Scripts/restore_bc_audio.md) 的结果。使用完整 `merged.jsonl`。已经合并过且来源正确时只需要更新代码，跳过 `partition.py`。以下命令在 `Fourth` 下运行。
+
+### 1. 准备原文
+
+```bash
 python3 -u bc_realign/resegment.py prepare \
   datasets/1224/bc_partition_text_v2/merged.jsonl \
   datasets/1224/bc_resegment_work_v2 \
@@ -63,6 +72,49 @@ head -n 3 datasets/1224/bc_resegmented_v2/failed.jsonl
 | `failed.jsonl` | 同步汇集失败行。按 `stage=source` 查原始标注冲突或归属不明，按 `stage=model` 查模型异常、改字、切分问题或上下文不足。 |
 | `summary.json` | 检查 `rows = ok + failed`，看各语种块数、切换次数、尝试次数。软提示如 `inner_pause` 和 `long_text` 按片段统计，可在成功片段 `flags` 中抽查。 |
 
+### 4. 直接给新短语打时间戳
+
+使用已装好 `bc_realign/requirements-align.txt` 的声学环境。这里仅示例本地模型路径。安装和额外语种说明见 [环境准备](README.md#1-准备)。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+/data/yb/vens/bc_align/bin/python -u bc_realign/run.py align \
+  datasets/1224/timestamp_bc_clean \
+  datasets/1224/bc_align_work_v2 \
+  --segmented datasets/1224/bc_resegmented_v2/segmented.jsonl \
+  --asr-model /data/yb/models/Qwen3-ASR-1.7B \
+  --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
+  --gpus 0,1,2,3,4,5,6,7 --batch-size 8 --shards 32 --workers 32
+```
+
+- **必须传 `--segmented` 才会用新切点。** 保留与它同目录的 `summary.json`。目录里的旧 `run.py segment` 不再执行。不要把上一步导出的 `failed.jsonl` 另行拼回。
+- 首次执行用 32 个 CPU 进程逐行核对干净 B/C、路径映射、行号、原文摘要、切点和说话人归属，生成工作目录里的 `phrases/`。路径、摘要或内容错位时在模型启动前停止。切分阶段已经标记失败的记录保持原位，写入复核，不送给声学模型。
+- 每张卡独立跑 Qwen3-ASR 和 ForcedAligner。上一轮的时间只给出搜索范围，不会作为新时间写回。相邻同语种、同人短语可以一起对齐，按 27B 的切点收回对应字词的起止时间。换人、换语种分开检查。4 卡时两次 GPU 命令都用 `--gpus 0,1,2,3`。
+- 有授权可用的阿语、泰语等本地 CTC 模型时，在该命令末尾加 `--ctc-model /data/yb/models/ctc`，并换成真实目录。没有相应权重的录音进入复核。更换声学模型或切分结果要换工作目录。中断后原命令续跑。
+- 上一步若使用 `prepare --limit 200`，这一步会自动沿用该试跑范围。也可以在完整切分后用 `align --limit 100` 各取 B/C 前 100 条。两类试跑均可执行下一步汇总，不能发布。
+
+### 5. 写回新时间戳，检查失败原因
+
+```bash
+python3 -u bc_realign/run.py finish \
+  datasets/1224/bc_align_work_v2 \
+  datasets/1224/bc_realigned_v2 --workers 32
+cat datasets/1224/bc_realigned_v2/report.md
+```
+
+`summary.json` 的 `segment.mode` 应为 `precut`。成功行按照新短语重建 `timestamps`、`spans` 和对应标注，每片的起点取首字词起点，终点取末字词终点。`word_timestamps.jsonl` 中的 `merged_line` 可直接查回合并清单。对齐后依然超过 3000 ms 的片段、错字、切分失败或对齐不可靠等问题列在 `review/`。B/C 分组文件仍含待复核行，不直接训练。
+
+### 6. 换回训练音频路径，按原序合入 A
+
+```bash
+python3 -u bc_realign/run.py publish \
+  datasets/1224/timestamp_abc datasets/1224/timestamp_bc_clean \
+  datasets/1224/bc_realigned_v2 datasets/1224/bc_final_v2 --workers 32
+cat datasets/1224/bc_final_v2/summary.json
+```
+
+用 **`datasets/1224/bc_final_v2/timestamped.jsonl`** 继续 1 秒重铸。A 类保持原样，B/C 只取通过的行，原先加过背景音的录音恢复混音路径。未通过的原始 B/C 单独写入同目录的 `pending.jsonl`。核对 `timestamped_rows + pending_rows` 等于原 A+B+C 总行数。
+
 ### 怎样判断切得是否合适
 
 `summary.json` 中的 `counts.prompt_full`、`prompt_short`、`prompt_minimal`、`prompt_bare` 分别统计成功录音最后一次推理采用的提示版本，未出现的计数为零。按语言看 `phrase_lengths` 的片段总数、`p50`、`p90` 和 `histogram`。分位数按片段计算，包含短应答和强制换人的短片。中文统计汉字，日语统计汉字和假名，泰语统计基础字符，其余统计含字母或数字的空格分隔单位。纯数字片段在中文中可能记作 0。统计只反映文字长度，不代表时长。
@@ -106,4 +158,4 @@ head -n 3 datasets/1224/bc_resegmented_v2/failed.jsonl
 - `text` 是去掉归属标签后的整段原文。所有 `start` 和 `end` 均为其 Python 字符下标，从 0 开始，左闭右开。每片恒有 `text[start:end] == segment["text"]`。
 - `blocks` 存原语种和说话人及范围，`change` 列出触发边界的字段。每个 `segments` 元素都给出 `block` 的零基下标、`language`、`speaker`、`start`、`end` 和原文 `text`。
 - `source_units` 保留旧父段数组位置 `position`、已有的 `index`、子段 `spans` 和整段读音 `alignment_text`。用字符区间交集查询跨旧段的新片。旧时间可回源参考，不能按字数分配。读音串不能按显示文字下标硬切。
-- 旧 `run.py segment` 按旧片段分组，不能直接接这个输出。后续应对新的片段做声学对齐后再重建时间戳。
+- `run.py align --segmented` 使用以上映射。新短语与原读音区间完全一致时才沿用该读音。

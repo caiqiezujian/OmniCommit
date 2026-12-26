@@ -55,7 +55,7 @@ cat datasets/1224/bc_partition_text_v2/summary.json
 
 行号和片段编号从 1 开始。用 `bucket` 和 `bucket_line` 关联分流文件。`targets[].unit` 是按最细标注展开后的单元编号，`group` 指向 `groups` 中的组。每组的 `first_unit` 和 `last_unit` 都包含在组内。孤立依附词附带的 `left_context` 和 `right_context` 仅用于查看上下文。
 
-**只把 `targets` 非空的记录交给后续切分。** `review_only=true` 代表正文、归属或来源不能安全核对，或可选对齐结果报告异常。这些行在 `need_split.jsonl` 中保留原样，不生成目标。
+**当前 B/C 全量重切直接使用 `merged.jsonl`，不按 `targets` 过滤。** 仅在查看旧的预筛结果时区分候选与复核行。`review_only=true` 代表正文、归属或来源不能安全核对，或可选对齐结果报告异常。这些行在 `need_split.jsonl` 中保留原样，不生成目标。
 
 核对 `rows = need_split + no_split` 和 `need_split = candidate_rows + review_only`。一个单元可命中多个原因，查看 `row_reasons` 时同一原因每条录音只计一次。`timing_issue_rows` 单独计数，可能与上述分组重叠。
 
@@ -63,4 +63,4 @@ cat datasets/1224/bc_partition_text_v2/summary.json
 
 已有完整对齐结果时可以额外指定 `--aligned-work datasets/1224/bc_work`，校验分片、源行摘要和对齐结果。该参数不会启用按时长分流。第一次使用推荐直接跑本文顶部的命令。
 
-这一步不修改旧的 `run.py segment`，旧命令也不会自动使用新分组。先审查统计和样例，再确定语义切分 Prompt 及模型调用方式。
+下一步按[全量切分与对齐命令](resegment.md)运行 `resegment.py prepare`。新切点通过 `run.py align --segmented` 交给声学模型，无需重复运行 `run.py segment`。

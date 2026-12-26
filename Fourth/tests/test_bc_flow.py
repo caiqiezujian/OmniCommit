@@ -12,7 +12,7 @@ import soundfile as sf
 
 FOURTH = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(FOURTH), str(FOURTH / "Data-Scripts")]
-from bc_realign import acoustic, partition, run, semantic
+from bc_realign import acoustic, partition, resegment, resegment_text, run, semantic
 from classify_timestamps_abc import run as classify
 from fourth_asr.timestamped_source import parse_record
 from restore_bc_audio import run as restore_audio
@@ -67,6 +67,7 @@ def flow(tmp_path, monkeypatch):
     model.mkdir()
     (model / "config.json").write_text("{}", encoding="utf-8")
     heard = []
+    alignment_requests = []
 
     class Models:
         def __init__(self, *args, **kwargs):
@@ -79,7 +80,8 @@ def flow(tmp_path, monkeypatch):
         def align(self, batch):
             results = []
             for samples, text, lang in batch:
-                assert lang == "zh" and text == TRANSCRIPT
+                alignment_requests.append(text)
+                assert lang == "zh" and text.replace(" ", "") == TRANSCRIPT
                 assert len(samples) >= 4070 * 16
                 results.append([dict(text=word, start_ms=100 + i * 670, end_ms=720 + i * 670)
                                 for i, word in enumerate(WORDS)])
@@ -90,6 +92,7 @@ def flow(tmp_path, monkeypatch):
     with patch.dict(os.environ):
         yield SimpleNamespace(
             bad=bad, long=long, keep=keep, heard=heard, prepared=prepared, work=work,
+            alignment_requests=alignment_requests,
             realigned=realigned, output=output,
             align=["align", str(prepared), str(work), "--asr-model", str(model), "--align-model", str(model),
                    "--gpus", "cpu", "--shards", "2", "--batch-size", "2"],
@@ -97,6 +100,110 @@ def flow(tmp_path, monkeypatch):
             finish=["finish", str(work), str(realigned), "--workers", "1"],
             publish=["publish", str(abc), str(prepared), str(realigned), str(output), "--workers", "1"],
         )
+
+
+def cut_before_alignment(flow, *, limit=None, fail=False, workers=1):
+    parent = flow.prepared.parent
+    directory, working, output = parent / "merge", parent / "text_work", parent / "cut"
+    partition.run(flow.prepared, directory, workers=1)
+    merged = directory / "merged.jsonl"
+    info = resegment.prepare(merged, working, workers=1, limit=limit)
+
+    class FakeQwen:
+        def generate(self, jobs):
+            items = []
+            for job in jobs:
+                text = job["blocks"][0]["text"]
+                if text != TRANSCRIPT and fail:
+                    items.append(dict(error="bad model response", attempts=3))
+                    continue
+                pieces = ["请把最新的", "会议记录", "放在桌上。"] if text == TRANSCRIPT else [text]
+                cuts = resegment_text.validate(job, json.dumps([pieces]))
+                items.append(dict(cuts=cuts, attempts=1))
+            return items
+
+    config = dict(manifest=run.sha(run.dump(info)), code=resegment.code_id())
+    run.pin(working / "inference.json", config)
+    (working / "answers").mkdir()
+    for part in info["parts"]:
+        resegment.infer_part(working, part, run.sha(run.dump(config)), FakeQwen(), False)
+    resegment.finish(merged, working, output, workers=1)
+    flow.align.extend(["--segmented", str(output / "segmented.jsonl"), "--workers", str(workers)])
+    return output / "segmented.jsonl"
+
+
+def test_whole_text_to_timestamps_and_publication(flow):
+    cut_before_alignment(flow, workers=2)
+    run.main(flow.align)
+    assert flow.alignment_requests == ["请把最新的 会议记录 放在桌上。"]
+    assert sorted(flow.heard) == [4500, 6000]
+    run.main(flow.align)
+    assert len(flow.heard) == 2
+    with pytest.raises(ValueError, match="二次切分"):
+        run.main(flow.segment)
+    run.main([*flow.finish[:-1], "2"])
+    assert not (flow.work / "segment").exists()
+    assert run.load(flow.realigned / "summary.json")["segment"]["mode"] == "precut"
+    run.main(flow.publish)
+    updated, keep = read(flow.output / "timestamped.jsonl")
+    assert keep == flow.keep and updated["audios"] == flow.long["audios"]
+    assert updated["messages"] == flow.long["messages"]
+    units = parse_record(updated, 4500, release_on="timed-span")
+    assert [(u.text, u.start_ms, u.end_ms) for u in units] == [
+        ("请把最新的", 100, 1390), ("会议记录", 1440, 2730), ("放在桌上。", 2780, 4070)]
+    # Use the real 1 s builder on the clean WAV. The fake mixed path is deliberately absent.
+    from recast_1s import recast_record
+    clean, = read(flow.realigned / "B.jsonl")
+    sft, _, _ = recast_record(clean, flow.prepared, SimpleNamespace(
+        tail_policy="keep", continuation_gap_ms=300, number_format="normalized"))
+    assert [m["content"] for m in sft["messages"][2:12:2]] == [
+        "<|WAIT|>", "<|DIRECT|>请把最新的", "<|DIRECT|>会议记录", "<|WAIT|>", "<|DIRECT|>放在桌上。"]
+    assert read(flow.output / "pending.jsonl") == [flow.bad]
+
+
+def test_failed_cut_is_not_heard_or_published_as_old_timing(flow):
+    cut_before_alignment(flow, fail=True)
+    run.main(flow.align)
+    assert flow.heard == [4500]
+    run.main(flow.finish)
+    failed, = read(flow.realigned / "review/semantic_failed.jsonl")
+    assert failed["merged_line"] == failed["grade_line"] == 1
+    run.main(flow.publish)
+    assert read(flow.output / "pending.jsonl") == [flow.bad]
+
+
+def test_short_text_trial_never_publishes(flow):
+    cut_before_alignment(flow, limit=1)
+    run.main(flow.align)
+    assert flow.heard == [6000]
+    run.main(flow.finish)
+    assert run.load(flow.realigned / "summary.json")["partial"]
+    with pytest.raises(ValueError, match="不能发布"):
+        run.main(flow.publish)
+
+
+@pytest.mark.parametrize("damage", ["order", "hash", "speaker", "text", "short", "identity", "drop"])
+def test_mixed_or_changed_segment_files_fail_before_asr(flow, damage):
+    path = cut_before_alignment(flow)
+    rows = read(path)
+    if damage == "order":
+        rows.reverse()
+    elif damage == "hash":
+        rows[0]["source_sha256"] = "0" * 64
+    elif damage == "speaker":
+        rows[1]["segments"][0]["speaker"] = "spk9"
+    elif damage == "text":
+        rows[1]["segments"][0]["text"] = "意外修改"
+    elif damage == "short":
+        rows.pop()
+    elif damage == "identity":
+        rows[1]["grade"] = "C"
+    else:
+        rows[1]["segments"].pop()
+    write(path, rows)
+    with pytest.raises(ValueError):
+        run.main(flow.align)
+    assert not flow.heard and not (flow.work / "phrases").exists()
 
 
 def test_partition_reads_real_abc_prepared_and_align_formats(flow):
@@ -223,7 +330,8 @@ def test_tampered_status_cannot_promote_a_mismatch(flow):
     assert not flow.output.exists()
 
 
-def test_spawn_device_isolation_and_tp_then_parallel_finish(flow, tmp_path):
+@pytest.mark.parametrize("precut_mode", [False, True])
+def test_spawn_device_isolation_and_tp_then_parallel_finish(flow, tmp_path, precut_mode):
     """Use real worker subprocesses with tiny stand-ins for all GPU packages."""
     import subprocess
     fake = tmp_path / "standins"
@@ -270,11 +378,16 @@ class LLM:
         return [Obj(outputs=[Obj(text='[3,6]',finish_reason='stop')]) for _ in prompts]
 """, encoding="utf8")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(fake), os.environ.get("PYTHONPATH", "")]))
+    if precut_mode:
+        cut_before_alignment(flow, workers=2)
     stage = list(flow.align)
     stage[stage.index("cpu")] = "2,5"
-    for command in [stage, ["segment", flow.work, "--model", stage[stage.index("--asr-model")+1],
-                             "--gpus", "2,5", "--tp", "2"],
-                    ["finish", flow.work, flow.realigned, "--workers", "2"]]:
+    commands = [stage]
+    if not precut_mode:
+        commands.append(["segment", flow.work, "--model", stage[stage.index("--asr-model")+1],
+                         "--gpus", "2,5", "--tp", "2"])
+    commands.append(["finish", flow.work, flow.realigned, "--workers", "2"])
+    for command in commands:
         proc = subprocess.run([sys.executable, "-X", "utf8", str(FOURTH / "bc_realign/run.py"),
                                *map(str, command)], env=env, capture_output=True, timeout=90)
         assert proc.returncode == 0, (proc.stdout + proc.stderr).decode(errors="replace")
