@@ -98,7 +98,15 @@ def configure(args):
         summary = load(prep / "summary.json")
         if args.ctc_model and not args.ctc_model.is_dir():
             raise ValueError(f"CTC 目录不存在 {args.ctc_model}")
+        fa = None
         if args.ctc_model:
+            from bc_realign import mms_fa
+
+            fa = mms_fa.vocabulary(args.ctc_model)
+        if fa:
+            mms_fa.check_dependency()
+            print("[CTC] 使用 MMS-300M 强制对齐共享词表，按语种用 uroman 转写，保留原文", flush=True)
+        elif args.ctc_model:
             from bc_realign.ctc import MMS_LANGUAGES
             ctc = args.ctc_model
             missing = [lang for lang, code in MMS_LANGUAGES.items()
@@ -106,7 +114,7 @@ def configure(args):
                        and not ((ctc / "config.json").is_file()
                                 and (ctc / f"adapter.{code}.safetensors").is_file())]
             if len(missing) == len(MMS_LANGUAGES):
-                raise ValueError(f"CTC 目录下没有可用的分语种模型或 MMS 适配器 {ctc}")
+                raise ValueError(f"CTC 目录下没有可用的分语种模型、MMS 适配器或 MMS-FA 权重 {ctc}")
             if missing:
                 print("[提示] 缺少以下语种的 CTC 权重，相关录音将单列复核", *missing)
         if not 0 < args.similarity <= 1:
@@ -128,6 +136,11 @@ def configure(args):
                     audio_map_sha256=summary["audio_map_sha256"], similarity=args.similarity,
                     asr=asr_id, align=align_id,
                     ctc=fingerprint(args.ctc_model) if args.ctc_model else None)
+        if fa:
+            from importlib.metadata import version
+            plan["mms_fa"] = dict(uroman=version("uroman"), files=[
+                fingerprint(args.ctc_model / name) for name in
+                ("config.json", "preprocessor_config.json", "vocab.json", "model.safetensors")])
         if args.segmented:
             plan["phrases"] = str(source)
             plan["segmented"] = str(args.segmented.resolve())

@@ -36,6 +36,7 @@ python3.11 -m venv /data/yb/vens/bc_align
 [Qwen3-ForcedAligner 官方列表](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B) 覆盖中、英、粤、法、德、意、日、韩、葡、俄、西。其余 19 种语言使用本地 CTC 模型。可以选以下任意一种配置。
 
 - 给 `--ctc-model` 指定一个根目录。在其下提供 `ar/`、`th/` 等以语言代码命名的独立子目录，每个是可由 Transformers 读取的完整 16 kHz Wav2Vec2ForCTC 字符模型和 Processor，使用 safetensors。优先采用这些模型。
+- 已有 [MMS-300M-1130 Forced Aligner](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner) 时，直接指定该模型目录。它使用共享的拉丁字母词表，不需要分语种 adapter。旧环境补装 `uroman==1.3.1.1`，详见[第 4 步](resegment.md#4-直接给新短语打时间戳)。模型卡标注 CC BY-NC 4.0，请核对实际用途的授权。
 - 也可以使用 [facebook/mms-1b-all](https://huggingface.co/facebook/mms-1b-all)。模型卡列出的许可为 **CC BY-NC 4.0**。下方下载步骤只适用于许可允许的用途。商业数据流程请使用已有相应授权的模型。下载脚本固定版本，只取模型、处理器文件和指定语言的适配器，不上传数据。默认取 19 个适配器。仅需阿语和泰语时在末尾添加 `--languages ar th`。
 
 ```bash

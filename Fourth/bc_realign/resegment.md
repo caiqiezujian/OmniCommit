@@ -90,8 +90,29 @@ cd /data/yb/Code/OmniCommit/Fourth
 - **必须传 `--segmented` 才会用新切点。** 保留与它同目录的 `summary.json`。目录里的旧 `run.py segment` 不再执行。不要把上一步导出的 `failed.jsonl` 另行拼回。
 - 首次执行用 32 个 CPU 进程逐行核对干净 B/C、路径映射、行号、原文摘要、切点和说话人归属，生成工作目录里的 `phrases/`。路径、摘要或内容错位时在模型启动前停止。切分阶段已经标记失败的记录保持原位，写入复核，不送给声学模型。
 - 每张卡独立跑 Qwen3-ASR 和 ForcedAligner。上一轮的时间只给出搜索范围，不会作为新时间写回。相邻同语种、同人短语可以一起对齐，按 27B 的切点收回对应字词的起止时间。换人、换语种分开检查。4 卡时两次 GPU 命令都用 `--gpus 0,1,2,3`。
-- 有授权可用的阿语、泰语等本地 CTC 模型时，在该命令末尾加 `--ctc-model /data/yb/models/ctc`，并换成真实目录。没有相应权重的录音进入复核。更换声学模型或切分结果要换工作目录。中断后原命令续跑。
+- 已有阿语、泰语等本地 CTC 模型时，在该命令末尾加 `--ctc-model /data/yb/models/ctc`，并换成真实目录。没有相应权重的录音进入复核。更换声学模型或切分结果要换工作目录。中断后原命令续跑。
 - 上一步若使用 `prepare --limit 200`，这一步会自动沿用该试跑范围。也可以在完整切分后用 `align --limit 100` 各取 B/C 前 100 条。两类试跑均可执行下一步汇总，不能发布。
+
+#### 已有 mms-300m-1130-forced-aligner
+
+用下面这条对齐命令替代上面的第 4 步，前 3 步可以直接复用。已跑过其他对齐配置的工作目录不能混用，示例中的 `bc_align_work_v2` 需要是新目录或同配置断点。原来只安装过 Qwen 的环境先补装一次 uroman。
+
+```bash
+/data/yb/vens/bc_align/bin/python -m pip install uroman==1.3.1.1
+
+/data/yb/vens/bc_align/bin/python -u bc_realign/run.py align \
+  datasets/1224/timestamp_bc_clean \
+  datasets/1224/bc_align_work_v2 \
+  --segmented datasets/1224/bc_resegmented_v2/segmented.jsonl \
+  --asr-model /data/yb/models/Qwen3-ASR-1.7B \
+  --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
+  --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
+  --gpus 0,1,2,3,4,5,6,7 --batch-size 8 --shards 32 --workers 32
+```
+
+使用 [Hugging Face 版模型](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner/tree/main) 的目录，需包含 `config.json`、`preprocessor_config.json`、`vocab.json` 和 `model.safetensors`。模型卡标注 CC BY-NC 4.0，请先核对使用授权。启动时出现 `[CTC] 使用 MMS-300M` 表示通过配置检查。每个声学进程首次遇到相应语种时才加载权重。
+
+例如中文接泰语，中文段仍走 Qwen。泰语段用 uroman 临时转写为拉丁字母，按[共享词表](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner/blob/main/vocab.json)对齐，按原文位置还原 27B 短语。输出保留泰文和声调符号。阿语同理。遇到没有读法的数字、无法转写的词或声学证据不足时，整条录音进入复核。检查 `review/alignment_failed.jsonl` 和 `pending.jsonl`，不要直接回填旧时间。
 
 ### 5. 写回新时间戳，检查失败原因
 

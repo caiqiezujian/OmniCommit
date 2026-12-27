@@ -6,6 +6,8 @@ import unicodedata as ud
 
 import numpy as np
 
+from . import mms_fa
+
 
 MMS_LANGUAGES = {
     "ar": "ara", "th": "tha", "vi": "vie", "id": "ind", "tr": "tur",
@@ -124,6 +126,7 @@ class CTCAligner:
         self.device = device
         self._loaded = self._lang = None
         self._net = self._processor = None
+        self._fa_vocab = self._romanizer = None
 
     def _load(self, lang):
         local = self.root / lang
@@ -131,20 +134,35 @@ class CTCAligner:
         if not (path / "config.json").is_file():
             raise ValueError(f"Missing local CTC model at {path} or {local}")
         code = MMS_LANGUAGES[lang]
-        if path == self.root and not (path / f"adapter.{code}.safetensors").is_file():
+        shared = path == self.root
+        roman = self._fa_vocab if path == self._loaded else mms_fa.vocabulary(path)
+        if shared and not roman and not (path / f"adapter.{code}.safetensors").is_file():
             raise ValueError(f"Missing local MMS adapter.{code}.safetensors in {path}")
         if path != self._loaded:
-            from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
+            from transformers import Wav2Vec2ForCTC
 
             self._loaded = self._lang = self._net = None
-            self._processor = Wav2Vec2Processor.from_pretrained(path, local_files_only=True)
+            self._fa_vocab = roman
+            if roman:
+                from transformers import Wav2Vec2FeatureExtractor
+                from uroman import Uroman
+
+                if self._romanizer is None:
+                    self._romanizer = Uroman()
+                self._processor = Wav2Vec2FeatureExtractor.from_pretrained(path, local_files_only=True)
+                rate = self._processor.sampling_rate
+            else:
+                from transformers import Wav2Vec2Processor
+
+                self._processor = Wav2Vec2Processor.from_pretrained(path, local_files_only=True)
+                rate = self._processor.feature_extractor.sampling_rate
+            if rate != 16000:
+                raise ValueError(f"CTC model must use 16 kHz audio: {path}")
             self._net = Wav2Vec2ForCTC.from_pretrained(
                 path, local_files_only=True, use_safetensors=True,
             ).to(self.device)
-            if self._processor.feature_extractor.sampling_rate != 16000:
-                raise ValueError(f"CTC model must use 16 kHz audio: {path}")
             self._loaded = path
-        if path == self.root and lang != self._lang:
+        if shared and not roman and lang != self._lang:
             self._lang = None
             self._processor.tokenizer.set_target_lang(code)
             self._net.load_adapter(code, local_files_only=True, use_safetensors=True)
@@ -158,10 +176,16 @@ class CTCAligner:
         if audio.ndim != 1 or audio.size < 400 or not np.isfinite(audio).all() or not np.ptp(audio):
             raise ValueError("CTC requires nonconstant, finite mono 16 kHz audio of at least 25 ms")
         self._load(lang)
-        tok = self._processor.tokenizer
-        ids, units = _targets(text, lang, tok.get_vocab(), tok.word_delimiter_token)
         config = self._net.config
-        if tok.pad_token_id != config.pad_token_id:
+        if self._fa_vocab:
+            # This checkpoint's <blank> is 0, whereas tokenizer <pad> is 1.
+            blank = self._fa_vocab["<blank>"]
+            ids, units = mms_fa.targets(text, MMS_LANGUAGES[lang], self._fa_vocab, self._romanizer)
+        else:
+            tok = self._processor.tokenizer
+            blank = tok.pad_token_id
+            ids, units = _targets(text, lang, tok.get_vocab(), tok.word_delimiter_token)
+        if blank != config.pad_token_id:
             raise ValueError("CTC tokenizer and model blank IDs disagree")
         import torch
 
@@ -172,4 +196,4 @@ class CTCAligner:
         stride = config.inputs_to_logits_ratio
         if stride < 16 or stride * len(logp) > len(audio):
             raise ValueError("Inconsistent CTC frame stride or audio duration")
-        return _align_logits(logp, ids, units, config.pad_token_id, stride)
+        return _align_logits(logp, ids, units, blank, stride)
