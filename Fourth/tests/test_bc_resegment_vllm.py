@@ -181,3 +181,22 @@ def test_automatic_prompt_reduction_preserves_entire_recording(level):
         assert result["attempts"] == 1 and result.get("prompt_level", "full") == level
         assert result["cuts"] == [[2, 8], [6]]
         assert model._llm.generate.call_args.kwargs["sampling_params"][0].max_tokens == budget
+
+
+def test_queued_requests_keep_order_and_use_individual_retry_settings(worker):
+    model = Generator("local-qwen", 2, 2, retries=1, queue_size=4)
+    jobs = [job("a"), job("abcd"), job("ab"), job("abc")]
+    worker.engine.generate.return_value = [
+        reply("ok"), reply("final fail"), reply("first fail"), reply("ok")]
+    answers = model.generate(jobs, reasons=["", "", "", "bad"], rounds=[0, 0, 0, 1])
+    assert worker.load.call_args.kwargs["max_num_seqs"] == 2
+    worker.engine.generate.assert_called_once()
+    call = worker.engine.generate.call_args
+    assert [s.seed for s in call.kwargs["sampling_params"]] == [42, 43, 42, 42]
+    assert [len(p["prompt_token_ids"]) for p in call.args[0]] == [4, 4, 2, 1]
+    assert [a["attempts"] for a in answers] == [1] * 4
+    assert answers[0]["cuts"] == [[1]] and answers[1]["cuts"] == [[4]]
+    assert answers[2]["raw"] == "first fail" and answers[2]["pending"] and answers[2]["retry_round"] == 1
+    assert answers[3]["raw"] == "final fail" and "pending" not in answers[3]
+    with pytest.raises(ValueError, match="retry state"):
+        model.generate(jobs, rounds=[2] * 4)

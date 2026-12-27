@@ -30,11 +30,14 @@ class Generator:
     """
 
     def __init__(self, model: str, tp: int, batch_size: int, max_model_len: int = 8192,
-                 gpu_memory: float = 0.90, retries: int = 2):
+                 gpu_memory: float = 0.90, retries: int = 2, queue_size: int | None = None):
         if tp < 1 or batch_size < 1 or max_model_len <= 32 or retries < 0 or not 0 < gpu_memory <= 1:
             raise ValueError("invalid TP, batch size, context length, retries or GPU memory fraction")
         self.model = Path(model).expanduser()
         self.tp, self.batch_size = tp, batch_size
+        # Let vLLM refill freed slots before the longest generation finishes.
+        # This does not increase the engine's max_num_seqs or KV budget.
+        self.queue_size = max(batch_size, queue_size or batch_size)
         self.max_model_len, self.gpu_memory, self.retries = max_model_len, gpu_memory, retries
         self._llm = None
 
@@ -69,20 +72,21 @@ class Generator:
             raise RuntimeError("Qwen chat template produced no tokens")
         return ids
 
-    def _batch(self, jobs, indices, results, rnd):
+    def _batch(self, jobs, indices, results, rounds):
         from bc_realign.resegment_prompt import messages
-        from bc_realign.resegment_text import validate
+        from bc_realign.resegment_response import checked_cuts
 
         prompts, params, submitted = [], [], []
         for i in indices:
             previous = results[i]
+            rnd = rounds[i]
             try:
                 reason = previous.get("error", "")
                 chat = messages(jobs[i], retry=reason)
                 blocks = [[b["text"]] for b in jobs[i]["blocks"]]
                 source = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
             except (ValueError, KeyError, TypeError) as exc:
-                results[i] = _failure(exc, rnd, previous.get("raw", ""))
+                results[i] = _failure(exc, previous.get("attempts", 0), previous.get("raw", ""))
                 continue
             # Reserve room for the JSON copy including escaping and block
             # delimiters. Shorten only the few-shot examples using actual token
@@ -100,7 +104,7 @@ class Generator:
             left = self.max_model_len - len(ids)
             if left < max(32, size):
                 error = f"insufficient Qwen context: prompt={len(ids)}, limit={self.max_model_len}"
-                results[i] = _failure(error, rnd, previous.get("raw", ""))
+                results[i] = _failure(error, previous.get("attempts", 0), previous.get("raw", ""))
                 continue
             prompts.append({"prompt_token_ids": ids})
             params.append(self._sampling(
@@ -108,15 +112,22 @@ class Generator:
                 max_tokens=min(left, budget), repetition_penalty=1.0,
                 seed=42 + rnd, skip_special_tokens=True,
             ))
-            submitted.append((i, level))
+            submitted.append((i, level, size))
         if not submitted:
             return []
+        if len(submitted) > self.batch_size:
+            # Run likely long decodes first, then scatter results to input order.
+            order = sorted(range(len(submitted)), key=lambda k: -submitted[k][2])
+            prompts = [prompts[k] for k in order]
+            params = [params[k] for k in order]
+            submitted = [submitted[k] for k in order]
         replies = self._llm.generate(prompts, sampling_params=params, use_tqdm=False)
         if len(replies) != len(submitted):
             raise RuntimeError(f"vLLM returned {len(replies)} responses for {len(submitted)} requests")
 
         invalid = []
-        for (i, level), reply in zip(submitted, replies):
+        for (i, level, _), reply in zip(submitted, replies):
+            attempts = results[i].get("attempts", 0) + 1
             completion = reply.outputs[0] if reply.outputs else None
             raw = completion.text if completion else ""
             try:
@@ -126,28 +137,40 @@ class Generator:
                     raise ValueError("Qwen response reached token limit")
                 if completion.finish_reason != "stop":
                     raise RuntimeError(f"vLLM generation failed: {completion.finish_reason}")
-                cuts = validate(jobs[i], raw)
-                results[i] = dict(cuts=cuts, attempts=rnd + 1)
+                cuts, regrouped = checked_cuts(jobs[i], raw)
+                results[i] = dict(cuts=cuts, attempts=attempts)
+                if regrouped:
+                    results[i]["regrouped"] = True
             except ValueError as exc:
-                results[i] = _failure(exc, rnd + 1, raw)
+                results[i] = _failure(exc, attempts, raw)
                 invalid.append(i)
             if level != "full":
                 results[i]["prompt_level"] = level
         return invalid
 
-    def generate(self, jobs: list[dict]) -> list[dict]:
+    def generate(self, jobs: list[dict], *, reasons=None, rounds=None) -> list[dict]:
+        """With saved round indices, run one pass and persist only genuine retries as pending."""
         if not jobs:
             return []
         if self._llm is None:
             self._load()
-        results = [{} for _ in jobs]
+        results = [{} for _ in jobs] if reasons is None else [dict(error=r) for r in reasons]
+        deferred = rounds is not None
+        rounds = list(rounds) if deferred else [0] * len(jobs)
+        if (len(results) != len(jobs) or len(rounds) != len(jobs)
+                or any(type(r) is not int or not 0 <= r <= self.retries for r in rounds)):
+            raise ValueError("invalid retry state for Qwen requests")
         pending = list(range(len(jobs)))
-        for rnd in range(self.retries + 1):
+        while pending:
             invalid = []
-            for start in range(0, len(pending), self.batch_size):
-                indices = pending[start:start + self.batch_size]
-                invalid.extend(self._batch(jobs, indices, results, rnd))
-            if not invalid:
+            for start in range(0, len(pending), self.queue_size):
+                indices = pending[start:start + self.queue_size]
+                invalid.extend(self._batch(jobs, indices, results, rounds))
+            pending = [i for i in invalid if rounds[i] < self.retries]
+            for i in pending:
+                rounds[i] += 1
+                if deferred:
+                    results[i].update(pending=True, retry_round=rounds[i])
+            if deferred:
                 break
-            pending = invalid
         return results

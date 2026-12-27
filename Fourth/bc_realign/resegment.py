@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""B/C 全量重切。prepare 和 finish 只用 CPU，infer 在本地 GPU 上运行 Qwen。"""
+"""B/C 全量重切。prepare、recover 和 finish 只用 CPU，infer 在本地 GPU 上运行 Qwen。"""
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager, ExitStack
 from itertools import islice
 import json
@@ -24,6 +24,7 @@ from bc_realign.run import dump, fingerprint, load, pin, sha
 
 CPU_BATCH = 64
 PART_SIZE = 1024
+PACK_LIMIT = 32
 
 
 @contextmanager
@@ -154,13 +155,15 @@ def manifest(work):
     return info
 
 
-def read_part(work, part):
+def read_part(work, part, *, copy_to=None):
     raw = (work / "inputs" / part["name"]).read_bytes()
     if sha(raw) != part["digest"]:
         raise ValueError(f"输入分片已损坏 {part['name']}")
     rows = [json.loads(line) for line in raw.splitlines()]
     if len(rows) != part["count"]:
         raise ValueError(f"输入分片数量错误 {part['name']}")
+    if copy_to is not None:
+        (copy_to / "inputs" / part["name"]).write_bytes(raw)
     return rows
 
 
@@ -175,27 +178,94 @@ def read_result(work, part, signature):
     return [json.loads(line) for line in body.splitlines()]
 
 
-def infer_part(work, part, signature, generator, retry):
-    """One result slot per merged line. Only successful, complete shards are published."""
+def write_result(work, part, signature, results):
+    if len(results) != part["count"]:
+        raise ValueError(f"断点结果数量错误 {part['name']}")
     path = work / "answers" / part["name"]
-    entries = read_part(work, part)
-    previous = read_result(work, part, signature) if path.is_file() else None
-    if previous is not None and not retry:
-        return 0, sum("error" in r for r in previous)
-    results = previous or [dict(error=e.get("error", "待推理"), attempts=0) for e in entries]
-    pending = [i for i, e in enumerate(entries) if "job" in e and "error" in results[i]]
-    if pending:
-        answers = generator.generate([entries[i]["job"] for i in pending])
-        if len(answers) != len(pending):
+    body = b"".join(map(dump, results))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(dump(dict(signature=signature, source=part["digest"], digest=sha(body))) + body)
+    tmp.replace(path)
+
+
+def needs_model(result, retry):
+    return "error" in result and not result.get("source_error") and (retry or result.get("pending", False))
+
+
+def work_batches(work, info, signature, retry, queue_size):
+    """Pool sparse recovery leftovers while keeping full shards independently resumable."""
+    sparse, count = [], 0
+    for part in info["parts"]:
+        if not (work / "answers" / part["name"]).exists():
+            yield [part]
+            continue
+        results = read_result(work, part, signature)
+        size = sum(needs_model(r, retry) for r in results)
+        if not size:
+            continue
+        if sparse and (count + size > queue_size or len(sparse) >= PACK_LIMIT):
+            yield sparse
+            sparse, count = [], 0
+        sparse.append(part)
+        count += size
+    if sparse:
+        yield sparse
+
+
+def infer_batch(work, parts, signature, generator, retry, backlog=None):
+    """Pack only open slots. Preserve order, file boundaries and all accepted results."""
+    slots, jobs, reasons, writes = [], [], [], []
+    stats = Counter()
+    for part in parts:
+        existing = (work / "answers" / part["name"]).is_file()
+        results = read_result(work, part, signature) if existing else []
+        entries = read_part(work, part)
+        changed = False
+        for i, entry in enumerate(entries):
+            if not existing:
+                results.append(dict(error=entry["error"], attempts=0, source_error=True)
+                               if "error" in entry else dict(attempts=0))
+            if "job" not in entry:
+                stats["source"] += 1
+                continue
+            if existing and not needs_model(results[i], retry):
+                continue
+            changed = True
+            slots.append((results, i))
+            jobs.append(entry["job"])
+            reasons.append(results[i].get("error", ""))
+        if changed or not existing:
+            writes.append((part, results))
+        stats["failed"] += sum("error" in r for r in results)
+    if jobs:
+        if backlog is not None:
+            rounds = [results[i].get("retry_round", 0) for results, i in slots]
+            answers = generator.generate(jobs, reasons=reasons, rounds=rounds)
+        else:
+            answers = generator.generate(jobs)
+        if len(answers) != len(slots):
             raise RuntimeError("推理返回数量不匹配")
-        for i, answer in zip(pending, answers):
-            results[i] = answer
-    if pending or previous is None:
-        body = b"".join(map(dump, results))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(dump(dict(signature=signature, source=part["digest"], digest=sha(body))) + body)
-        tmp.replace(path)
-    return len(pending), sum("error" in r for r in results)
+        for (results, i), answer in zip(slots, answers):
+            previous = results[i]
+            stats["requests"] += answer["attempts"]
+            stats["regrouped"] += bool(answer.get("regrouped"))
+            stats["passed"] += "cuts" in answer
+            stats["exhausted"] += "error" in answer and not answer.get("pending", False)
+            stats["failed"] += ("error" in answer) - ("error" in previous)
+            results[i] = dict(answer, attempts=previous["attempts"] + answer["attempts"])
+    for part, results in writes:
+        write_result(work, part, signature, results)
+        waiting = sum(r.get("pending", False) for r in results)
+        if waiting and backlog is not None:
+            backlog.append((part, waiting))
+            stats["waiting"] += waiting
+    stats["sent"] = len(jobs)
+    return stats
+
+
+def infer_part(work, part, signature, generator, retry):
+    stats = infer_batch(work, [part], signature, generator, retry)
+    return stats["sent"], stats["failed"]
 
 
 def groups(gpus, tp):
@@ -206,31 +276,67 @@ def groups(gpus, tp):
     return [",".join(cards[i:i+tp]) for i in range(0, len(cards), tp)]
 
 
-def worker(args, devices, parts, counter, signature):
+def retry_batch(backlog, queue_size):
+    """Take a bounded wave, even if one shard alone exceeds the target."""
+    parts, total = [], 0
+    while backlog and len(parts) < PACK_LIMIT:
+        if parts and total + backlog[0][1] > queue_size:
+            break
+        part, size = backlog.popleft()
+        parts.append(part)
+        total += size
+    return parts
+
+
+def worker(args, devices, parts, counter, signature, progress, started):
     if hasattr(os, "setsid"):
         os.setsid()
     os.environ["CUDA_VISIBLE_DEVICES"] = devices
     from bc_realign.resegment_vllm import Generator
 
     model = Generator(str(args.model), args.tp, args.batch_size, args.max_model_len,
-                      args.gpu_memory, args.retries)
+                      args.gpu_memory, args.retries, args.queue_size)
     print(f"[GPU {devices}] 工作进程已启动，首次有效请求加载模型", flush=True)
-    started = monotonic()
+    backlog, drained = deque(), False
     while True:
-        with counter.get_lock():
-            i = counter.value
-            counter.value += 1
-        if i >= len(parts):
+        # Keep only part names in memory. A crash after a pass leaves all
+        # successful rows committed and the next round in its signed shard.
+        repeat = bool(backlog) and (drained or len(backlog) >= PACK_LIMIT
+                                    or sum(n for _, n in backlog) >= args.queue_size)
+        if repeat:
+            batch = retry_batch(backlog, args.queue_size)
+            task = "批量重试"
+        elif drained:
             return
-        part = parts[i]
-        sent, failed = infer_part(args.work, part, signature, model, args.retry_failed)
-        print(f"[GPU {devices}] 第 {i+1}/{len(parts)} 个任务 {part['name']}，"
-              f"本次送模 {sent} 行，复核 {failed} 行，累计 {monotonic()-started:.0f}s", flush=True)
+        else:
+            with counter.get_lock():
+                i = counter.value
+                counter.value += 1
+            if i >= len(parts):
+                drained = True
+                continue
+            batch = parts[i]
+            task = f"第 {i+1}/{len(parts)} 个任务"
+        begin = monotonic()
+        stats = infer_batch(args.work, batch, signature, model, args.retry_failed and not repeat, backlog)
+        duration = max(monotonic() - begin, 1e-6)
+        with progress.get_lock():
+            progress[0] += stats["passed"]
+            progress[1] += stats["exhausted"]
+            progress[2] += stats["requests"]
+            passed, failed, requests = progress[:]
+        elapsed = max(monotonic() - started, 1e-6)
+        label = batch[0]["name"] if len(batch) == 1 else f"{len(batch)} 片合跑（首片 {batch[0]['name']}）"
+        print(f"[GPU {devices}] {task} {label}，本次送模 {stats['sent']} 行，"
+              f"通过 {stats['passed']} 行（归组通过 {stats['regrouped']} 行），"
+              f"待重试 {stats['waiting']} 行，最终复核 {stats['exhausted']} 行，本批 {duration:.1f}s，"
+              f"本次启动全卡累计通过 {passed:,}，复核 {failed:,}，请求 {requests:,}，"
+              f"通过 {passed/elapsed:.2f} 行/s", flush=True)
 
 
 def code_id():
     names = ("resegment_vllm.py", "resegment_prompt.py", "resegment_examples.py",
-             "resegment_text.py", "text_screen.py")
+             "resegment_text.py", "text_screen.py", "resegment_response.py")
     return {name: sha((HERE / name).read_bytes().replace(b"\r\n", b"\n")) for name in names}
 
 
@@ -247,8 +353,21 @@ def stop_worker(child):
 
 
 def infer(args):
-    devices = groups(args.gpus, args.tp)
     info = manifest(args.work)
+    saved = args.work / "inference.json"
+    prior = load(saved) if saved.exists() else {}
+    if prior and prior["code"] != code_id():
+        raise ValueError("断点使用旧版推理代码，请先用 recover 将旧工作目录恢复到新目录")
+    if args.model is None:
+        args.model = Path(prior["model"][0]).parent if prior else Path("/data/yb/models/Qwen3.8-27B")
+    args.tp = args.tp or prior.get("tp", 2)
+    args.max_model_len = args.max_model_len or prior.get("max_model_len", 8192)
+    if args.retries is None:
+        args.retries = prior.get("retries", 2)
+    if not 0 < args.gpu_memory <= 1 or args.retries < 0 or args.max_model_len <= 32:
+        raise ValueError("请检查显存比例、重试次数和上下文长度")
+    devices = groups(args.gpus, args.tp)
+    args.queue_size = max(args.batch_size, args.queue_size)
     model = args.model.resolve()
     # Bind checkpoints to source shards, prompt, validator, local weights and decoding policy.
     config = dict(manifest=sha(dump(info)), code=code_id(), model=fingerprint(model / "config.json"),
@@ -258,24 +377,21 @@ def infer(args):
         pin(args.work / "inference.json", config)
         signature = sha(dump(config))
         (args.work / "answers").mkdir(exist_ok=True)
-        parts = []
-        for part in info["parts"]:
-            if (args.work / "answers" / part["name"]).exists():
-                results = read_result(args.work, part, signature)
-                if not args.retry_failed or not any("error" in r for r in results):
-                    continue
-            parts.append(part)
-        print(f"[推理] 共 {len(info['parts'])} 片，待处理 {len(parts)} 片，"
-              f"GPU 分组 {devices}，每组 TP={args.tp}，批量 {args.batch_size}", flush=True)
+        parts = list(work_batches(args.work, info, signature, args.retry_failed, args.queue_size))
+        print(f"[推理] 共 {len(info['parts'])} 片，待处理 {sum(map(len, parts))} 片，合为 {len(parts)} 个任务，"
+              f"GPU 分组 {devices}，每组 TP={args.tp}，并发上限 {min(512, args.batch_size)}，"
+              f"送入队列 {args.queue_size}，最多额外重试 {args.retries} 次，模型 {model}", flush=True)
         if not parts:
             print("[推理完成] 已有完整断点")
             return
         ctx = mp.get_context("spawn")
         counter = ctx.Value("i", 0)
+        progress = ctx.Array("q", 3)
+        started = monotonic()
         active = {}
         try:
             for group in devices[:len(parts)]:
-                child = ctx.Process(target=worker, args=(args, group, parts, counter, signature))
+                child = ctx.Process(target=worker, args=(args, group, parts, counter, signature, progress, started))
                 child.start()
                 active[child.sentinel] = child
             while active:
@@ -293,9 +409,10 @@ def infer(args):
                 if child.is_alive():
                     child.kill()
                     child.join()
-        if any(not (args.work / "answers" / p["name"]).is_file() for p in parts):
+        if next(work_batches(args.work, info, signature, False, args.queue_size), None) is not None:
             raise RuntimeError("仍有推理分片未完成，请续跑")
-        print("[推理完成] 请运行 finish 检查并恢复原序")
+        print(f"[推理完成] 本次通过 {progress[0]:,} 行，最终复核 {progress[1]:,} 行，"
+              f"实际请求 {progress[2]:,} 次。请运行 finish 检查并恢复原序")
 
 
 def finish_items(merged, work, info):
@@ -307,8 +424,12 @@ def finish_items(merged, work, info):
     with merged.open("rb") as source:
         for part in info["parts"]:
             entries = read_part(work, part)
+            if not (work / "answers" / part["name"]).is_file():
+                raise ValueError(f"{part['name']} 尚未推理，请先续跑 infer")
             results = read_result(work, part, signature)
             for entry, result in zip(entries, results):
+                if result.get("pending"):
+                    raise ValueError(f"{part['name']} 仍有待推理行，请先续跑 infer")
                 line += 1
                 raw = source.readline()
                 meta = entry["meta"]
@@ -362,6 +483,10 @@ def finish_batch(items):
             raise ValueError(f"原文提取规则变更，第 {meta['merged_line']} 行无法关联")
         record = text.project(job, mapping, result["cuts"])
         counts["ok"] += 1
+        if result.get("recovered"):
+            counts["recovered"] += 1
+        if result.get("regrouped"):
+            counts["regrouped"] += 1
         counts["prompt_" + result.get("prompt_level", "full")] += 1
         counts["segments"] += len(record["segments"])
         counts["blocks"] += len(record["blocks"])
@@ -420,6 +545,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="stage", required=True)
     prep = sub.add_parser("prepare", help="提取全量原文，生成便携推理分片")
+    restore = sub.add_parser("recover", help="CPU 检查旧断点，在独立新目录恢复成功行和可归组的原始回复")
+    restore.add_argument("old_work", type=Path)
+    restore.add_argument("work", type=Path, help="新的工作目录，保留旧断点")
+    restore.add_argument("--workers", type=positive, default=32)
+    restore.add_argument("--retries", type=int, default=1, help="后续每行首次推理失败后最多再试几次，默认 1")
     gpu = sub.add_parser("infer", help="多组 vLLM 离线推理，支持断点续跑")
     post = sub.add_parser("finish", help="从原清单切回文字和标签，生成新目录")
     for cmd in (prep, post):
@@ -429,20 +559,22 @@ def main(argv=None):
     prep.add_argument("--limit", type=positive, help="只准备前 N 行试跑，使用单独工作目录")
     post.add_argument("output", type=Path, help="新的输出目录")
     gpu.add_argument("work", type=Path)
-    gpu.add_argument("--model", type=Path, default=Path("/data/yb/models/Qwen3.8-27B"))
+    gpu.add_argument("--model", type=Path, help="默认从断点读取，新任务默认 /data/yb/models/Qwen3.8-27B")
     gpu.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
-    gpu.add_argument("--tp", type=positive, default=2)
-    gpu.add_argument("--batch-size", type=positive, default=256, help="每组一次提交的录音数")
-    gpu.add_argument("--max-model-len", type=positive, default=8192)
+    gpu.add_argument("--tp", type=positive, help="默认从断点读取，新任务默认 2")
+    gpu.add_argument("--batch-size", type=positive, default=256, help="每组同时运行的序列上限，最多 512")
+    gpu.add_argument("--queue-size", type=positive, default=1024, help="每组每次排队的行数，默认 1024")
+    gpu.add_argument("--max-model-len", type=positive, help="默认从断点读取，新任务默认 8192")
     gpu.add_argument("--gpu-memory", type=float, default=0.90)
-    gpu.add_argument("--retries", type=int, default=2)
+    gpu.add_argument("--retries", type=int, help="默认从断点读取，新任务默认额外重试 2 次")
     gpu.add_argument("--retry-failed", action="store_true", help="只重跑断点中推理失败的行和未完成片")
     args = parser.parse_args(argv)
     try:
         if args.stage == "infer":
-            if not 0 < args.gpu_memory <= 1 or args.retries < 0 or args.max_model_len <= 32:
-                raise ValueError("请检查显存比例、重试次数和上下文长度")
             infer(args)
+        elif args.stage == "recover":
+            from bc_realign.resegment_recover import recover
+            recover(args.old_work, args.work, args.workers, args.retries)
         elif args.stage == "prepare":
             prepare(args.merged, args.work, args.workers, args.limit)
         else:
