@@ -39,6 +39,8 @@ cat datasets/1224/bc_resegment_work_v3/recovery.json
 
 **接着直接运行第 2 步，再运行第 3 步。** 不用重新合并、准备或加 `--retry-failed`。恢复时的 `--retries 1` 表示后续每行先推一次，校验失败最多额外重试一次。可以在第一次恢复时选 `--retries 2` 沿用原预算。已经切好的行不受该参数影响。
 
+八卡已经在跑，需要再用一台四卡服务器分担时，见[跨机器分片与合并](resegment_share.md)。导出期间八卡继续运行。
+
 ### 0. 合并 B/C（已有 `merged.jsonl` 时跳过）
 
 ```bash
