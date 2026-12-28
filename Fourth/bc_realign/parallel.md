@@ -1,139 +1,456 @@
-# 八卡先打时间戳，四卡补完剩余切分
+# B/C 双机运行命令 · 八卡先标时间戳，四卡补语义切分
 
-适合已经从八卡主任务导出过一包倒序分片，且两边已经写出部分结果的场景。沿用原始 B/C 行号、切点和重试预算。无需重新 prepare、recover 或重跑旧的 merge、run_timestamp_day.sh。
+适用于八卡主任务和四卡倒序分片都已有推理断点的情况。**第 2 步交接完成后，第 3、4 步并行执行。第 6 步只补标四卡新增成功的行。**
 
-| 顺序 | 四卡机器 | 八卡机器 |
-|---|---|---|
-| 1 | 停旧切分，打包已写盘结果 | 旧切分可继续，等四卡旧包传到 |
-| 2 | 等待新任务 | 停旧切分，执行 split 冻结两机结果 |
-| 3 | 接收 remaining，补跑切分 | 执行 first，立刻开始首批时间戳 |
-| 4 | 补跑完成后打包回传 | 等首批和补跑都完成再执行 finish |
+| 步骤 | 执行机器 | 操作 | 何时进入下一步 |
+|---|---|---|---|
+| [1](#save) | 四卡 | 停旧任务，保存已写盘结果 | 生成 `bc_4gpu_snapshot/SHA256SUMS` |
+| [2](#split) | 八卡 | 拉取旧包、校验，再停旧任务，执行 `split` | 读交接报告，确认 `remaining` |
+| [3](#first) | 八卡终端 1 | `first` 启动首批声学标注 | 启动后即可同时进行第 4 步 |
+| [4](#retry) | 八卡终端 2 → 四卡 | 发送 `remaining`，四卡补跑未开始和待重试行 | 四卡补跑完成 |
+| [5](#return) | 四卡 → 八卡终端 2 | 打包、回传、校验补跑结果 | 回传校验通过，且第 3 步完成 |
+| [6](#finish) | 八卡 | `finish` 补标、合并、核验、恢复混音、筛选 | 查看主集和分流统计 |
 
-## 1. 四卡保存旧结果
+[查看阶段报告](#reports) · [查找最终文件和断点续跑](#resume)
 
-示例假设旧四卡导出包在 `/data/yb/bc_4gpu`。如果路径不同，进入实际包含 `run_4gpu.py` 的目录。在推理终端按一次 Ctrl+C，等子进程退出，再执行以下命令。保留原目录。
+**执行前核对路径。** 三条 `rsync` 命令都在八卡执行，将 `root@四卡IP` 替换为实际 SSH 用户和地址。也可以手动复制对应的整个目录，再执行接收端校验。示例使用以下目录。
+
+| 位置 | 示例路径 |
+|---|---|
+| 四卡旧推理包 | `/data/yb/bc_4gpu`，包含 `run_4gpu.py`、`inference.json` 和 `answers/` |
+| 八卡仓库 | `/data/yb/Code/OmniCommit`，分支 `main` |
+| 八卡旧推理目录 | `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_resegment_work_v3` |
+| 八卡新工作目录 | `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel` |
+| 八卡声学环境 | `/data/yb/vens/bc_align/bin/python` |
+
+各代码块按所在机器分开运行。出现报错先检查本步输出。保存两台机器的旧目录，新包使用独立目录。两机同名分片可能对应不同原片，不能直接互相覆盖 `answers/`。本流程无需再执行旧版 `merge`、`recover` 或 `run_timestamp_day.sh`。
+
+<a id="save"></a>
+
+## 1. 四卡 · 保存已有推理结果
+
+旧四卡任务还在运行时，在原终端按一次 **Ctrl+C**，等进程退出。此时八卡可以继续推理。已停止的任务直接打包。
+
+### 1.1 打包四卡旧断点
+
+若四卡旧包在其他目录，只改第一行的 `cd`。使用原有 vLLM 环境。
 
 ```bash
-cd /data/yb/bc_4gpu
-python3 -u runtime/bc_realign/resegment_share.py pack . /data/yb/bc_4gpu_snapshot
-cd /data/yb/bc_4gpu_snapshot
-sha256sum manifest.json inference.json verified.json answers/*.jsonl > SHA256SUMS
+cd /data/yb/bc_4gpu &&
+python3 -u runtime/bc_realign/resegment_share.py pack \
+  . \
+  /data/yb/bc_4gpu_snapshot
 ```
 
-将整个 `bc_4gpu_snapshot` 复制到八卡的 `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_snapshot`。旧版 pack 允许未完成任务打包。校验清单用于区分原本缺片与传输漏片。若已另存一份最后的结果包，直接在那个包里生成校验清单即可。
+旧任务只收集已经提交的 `answers/NNNNNN.jsonl`。推理中或仍为 `.tmp` 的内容尚未提交，交接时会按最后一份完整断点分配。若已经打过最后一份包，保留它，从 1.2 继续。
 
-两边只接收完整提交的 `answers/NNNNNN.jsonl`。尚在显存中、只写到 `.tmp` 的结果没有提交，相应行会按最后一份正式断点补跑。两台机器的同名文件可能对应不同原片，不能直接覆盖。
-
-## 2. 八卡冻结两边的已提交断点
-
-先核对传输，成功后再停八卡旧切分并等待子进程退出。
+### 1.2 生成旧包传输校验清单
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_snapshot
-sha256sum --quiet -c SHA256SUMS
+cd /data/yb/bc_4gpu_snapshot &&
+sha256sum *.json answers/*.jsonl > SHA256SUMS
+```
+
+<a id="split"></a>
+
+## 2. 八卡 · 核对两机结果并分出剩余任务
+
+### 2.1 拉取四卡旧包并验证
+
+```bash
+rsync -aP \
+  root@四卡IP:/data/yb/bc_4gpu_snapshot/ \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_snapshot/
 ```
 
 ```bash
-cd /data/yb/Code/OmniCommit
-git pull --ff-only origin main
-cd Fourth
-python3 -u bc_realign/parallel.py split --workers 32
-cat datasets/1224/bc_parallel/snapshot/report.md
+cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_snapshot &&
+sha256sum --quiet -c SHA256SUMS &&
+echo "四卡旧包校验通过"
 ```
 
-默认查找 `datasets/1224/bc_resegment_work_v3`，缺少清单时选 v2。若推理使用了其他目录，在 split 后加 `--work /实际八卡工作目录 --snapshot /四卡旧结果包`。只有完整 B/C 主任务可以参与交接。运行时会检查锁、原分片映射、模型校验记录和切分规则。
+**看到校验通过后**，在八卡旧推理终端按一次 **Ctrl+C**，等进程退出。无需等待分片号到达 `001759`。
 
-- 任一方成功，直接复用。两方都成功时采用八卡切点，若结果有差异，另一份写入 `decisions` 的 `alternate`。
-- 两方都没成功且仍有 `pending`，四卡接着之前的错误原因和轮次重试。未开始的有效行也一起打包。
-- 两边都无待重试机会的最终失败、原文异常，保留旧行和原因，进入待复核文件。它们不送进声学模型。
-- 汇总满足 总行数 = 首批成功 + 已耗尽重试 + 原文异常 + 待重试 + 未开始。新目录只在核验完整后出现。
-
-只执行一次 split。复制 `datasets/1224/bc_parallel/snapshot/remaining` 到四卡的 `/data/yb/bc_remaining`，八卡本地也要保留它。包内自带运行代码、文本、分片和重试记录，无需复制音频或模型。若报告的四卡补跑行数是 0，则跳过第 4 步，仍执行 first 和 finish。
-
-## 3. 八卡立即开始首批时间戳
-
-本步和第 4 步可以同时执行。默认使用 `datasets/1224/timestamp_bc_clean` 的 B/C、`audio_map.jsonl` 和 `summary.json`。若此前做过 shorten，就用恢复目录里已缩短的干声。切换边界按原说话人和语种恢复，旧标注只用于限定声学搜索范围。通过切分的行才读取音频。
-
-首次创建声学环境时执行下列安装命令。已有可用环境时跳过。
+### 2.2 更新八卡代码并检查输入
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth
-python3.11 -m venv /data/yb/vens/bc_align
+cd /data/yb/Code/OmniCommit &&
+git switch main &&
+git pull --ff-only origin main &&
+git log -1 --oneline
+```
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+ls -lh bc_realign/parallel.py &&
+ls -lh datasets/1224/bc_resegment_work_v3/ \
+       datasets/1224/bc_4gpu_snapshot/ \
+       datasets/1224/timestamp_bc_clean/ \
+       datasets/1224/timestamp_abc/
+```
+
+如果旧八卡任务实际在 `bc_resegment_work_v2`，将上面的检查路径和下面的 `--work` 改成 v2。两版都存在时以旧 `infer` 命令使用的目录为准。主任务应覆盖全部 B/C，四卡旧包应来自该任务。
+
+### 2.3 用 32 个进程逐行核对
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+python3 -u bc_realign/parallel.py split \
+  --work /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_resegment_work_v3 \
+  --snapshot /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_snapshot \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --workers 32
+```
+
+`split` 只需成功执行一次。它会检查任务来源、模型校验记录、分片映射和切点，将结果写入 `bc_parallel/snapshot/`。
+
+| 同一原始行的状态 | 处理 |
+|---|---|
+| 至少一方成功 | 首批直接复用，跳过四卡补跑 |
+| 两边成功但切点不同 | 优先采用八卡切点，另一份保存在 `decisions` 的 `alternate` |
+| 两边都未成功，仍有 `pending` | 四卡继承失败原因、尝试次数和已有的重试轮次 |
+| 尚未开始的有效行 | 交给四卡 |
+| 已耗尽重试且没有待重试结果，或原文异常 | 保留原行和原因，单列复核，不送入声学模型 |
+
+### 2.4 查看交接报告和数量
+
+```bash
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/snapshot/report.md
+```
+
+```bash
+python3 - <<'PY'
+import json
+
+path = "/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/snapshot/summary.json"
+with open(path, encoding="utf-8") as f:
+    data = json.load(f)
+
+c = data["counts"]
+assert data["remaining"] == c["pending"] + c["unstarted"]
+assert data["rows"] == c["ready"] + c["review"] + c["invalid_source"] + data["remaining"]
+print("B/C 总行数", data["rows"])
+print("首批可以标注", c["ready"])
+print("四卡剩余任务 remaining", data["remaining"])
+print(json.dumps(c, ensure_ascii=False, indent=2))
+PY
+```
+
+- **`remaining > 0`** 时，同时执行第 3 步和第 4 步。
+- **`remaining = 0`** 时，无需传补跑包。执行第 3 步，完成后直接到第 6 步。此时 `finish` 不读取 `--returned` 指向的目录。
+
+<a id="first"></a>
+
+## 3. 八卡终端 1 · 首批时间戳标注
+
+### 3.1 准备声学环境
+
+已有可用环境时跳到 3.2。首次使用可在等待传输时预先安装。八卡声学环境与四卡 27B 的 vLLM 环境相互独立。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+python3.11 -m venv /data/yb/vens/bc_align &&
 /data/yb/vens/bc_align/bin/python -m pip install -r bc_realign/requirements-align.txt
 ```
 
+旧环境如果只缺少 MMS 共用词表所需的 `uroman`，单独补装即可。
+
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth
-/data/yb/vens/bc_align/bin/python -c 'import torch, qwen_asr, soundfile, scipy, uroman; print(torch.__version__, torch.cuda.device_count())'
+/data/yb/vens/bc_align/bin/python -m pip install uroman==1.3.1.1
+```
+
+### 3.2 检查 CUDA、依赖和三个模型目录
+
+```bash
+/data/yb/vens/bc_align/bin/python - <<'PY'
+import torch
+import qwen_asr
+import soundfile
+import scipy
+import uroman
+
+print("PyTorch", torch.__version__)
+print("CUDA 可用", torch.cuda.is_available())
+print("可见 GPU 数量", torch.cuda.device_count())
+for i in range(torch.cuda.device_count()):
+    print(i, torch.cuda.get_device_name(i))
+PY
+```
+
+```bash
+ls -lh /data/yb/models/Qwen3-ASR-1.7B/ \
+       /data/yb/models/Qwen3-ForcedAligner-0.6B/ \
+       /data/yb/models/mms-300m-1130-forced-aligner/
+```
+
+按下方配置应能看到 GPU 0 至 7。MMS 使用完整的 Hugging Face 模型目录。若实际模型或干声目录不同，第 3 步和第 6 步要同步修改。
+
+### 3.3 启动 first
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
 /data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
-  --gpus 0,1,2,3,4,5,6,7 --workers 32 --report-every 10000
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --prepared /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_bc_clean \
+  --asr-model /data/yb/models/Qwen3-ASR-1.7B \
+  --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
+  --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --workers 32 \
+  --shards 256 \
+  --asr-batch-size 64 \
+  --align-batch-size 128 \
+  --audio-budget-seconds 1920 \
+  --batch-buffer 2 \
+  --prefetch-workers 4 \
+  --similarity 0.80 \
+  --multilingual-global skip \
+  --report-every 10000
 ```
 
-| 默认项 | 值 |
-|---|---|
-| `--asr-model` | `/data/yb/models/Qwen3-ASR-1.7B` |
-| `--align-model` | `/data/yb/models/Qwen3-ForcedAligner-0.6B` |
-| `--ctc-model` | `/data/yb/models/mms-300m-1130-forced-aligner` |
-| `--multilingual-global skip` | 多语录音保留局部 ASR、边界及可疑间隙检查，跳过整段参考 ASR |
-| `--asr-batch-size 64 --align-batch-size 128` | 每卡上限，沿用原有显存不足自动缩批 |
-| `--audio-budget-seconds 1920 --prefetch-workers 4` | 每批按补齐后音频秒数控制，每卡预读 4 线程 |
-| `--prepared`、`--abc` | `datasets/1224/timestamp_bc_clean`、`datasets/1224/timestamp_abc` |
-| `--overlap-index` | 如存在则读取 `datasets/1224/overlap_bc/index.tsv`，可缺省 |
+八卡从 `timestamp_bc_clean` 读取 B/C、`audio_map.jsonl` 和 `summary.json`。做过 shorten 的录音按已恢复路径读取缩短后的干声。旧时间仅限定搜索范围。新时间来自实际音频对齐。
 
-自定义模型或输入路径时，同样的参数也要传给 finish。使用 MMS 时需要完整的 Hugging Face 格式目录和 uroman。原有声学环境如果只缺 uroman，可单独安装 `uroman==1.3.1.1`。模型与输入配置会锁定，GPU 编号、预读线程、批量上限和 CPU 进程数可调整。
+- 每卡 ASR 最高 64 条、Aligner 最高 128 段。每批按补齐后 1,920 秒音频预算限制，显存不足时沿用自动缩批策略。
+- `--multilingual-global skip` 跳过多语整段参考识别。逐段 ASR、换语种前后文字和可疑间隙检查仍执行。单语录音仍核验整段。
+- 初次运行前若已有 `datasets/1224/overlap_bc/index.tsv`，会自动核对其中的 `original_line`、`line`、`grade`、`grade_line`。未提供时报告单列旧时间戳的交叠线索。首次启动后保持这份索引的有无和内容不变。
 
-### 运行中查看首批质量
+**另开八卡终端 2，立即进行第 4 步。** 首批运行过程中可按第 7 节查看质量报告。
+
+<a id="retry"></a>
+
+## 4. 八卡终端 2 和四卡 · 发送剩余任务并补跑
+
+### 4.1 八卡终端 2 发送新包
+
+保留八卡的 `snapshot/remaining` 原件。四卡目标目录使用本次任务的独立目录。包内含推理代码、文本、分片、校验和重试记录，模型权重和音频无需随包复制。
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth
-cat datasets/1224/bc_parallel/reports/first/latest.md
-head -n 1 datasets/1224/bc_parallel/reports/first/examples.jsonl | python3 -m json.tool --no-ensure-ascii
+rsync -aP \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/snapshot/remaining/ \
+  root@四卡IP:/data/yb/bc_remaining/
 ```
 
-- 每批先在 1,000 行出预览，随后每 10,000 行保存一份累计 MD 和 JSON。报告只读已写入完整行，结束时更新尾批。声学吞吐和 ETA 由原推理终端打印。
-- `examples.jsonl` 按类别保留样例。`audio` 是干声路径，`original_line` 是原始行，`search_ms` 是旧定位，`new_ms` 才是首末对齐字词给出的新时间。失败例会保留原因及可用的局部识别结果。
-- 录音先按切分异常和进入声学检查两类统计。声学通过率以实际进入声学检查的行为分母，完整录音的最终可用率还要看重建和筛选。每个语种分别统计涉及该语种的录音。
-- Overlap 精确组使用按原始物理行排序的 TSV，至少含 `original_line`、`line`、`grade`、`grade_line`，只含 B/C 行。未提供时单列旧时间戳交叠线索。换语种后短片段按旧定位和短文本分别观察。阶段数据随写盘顺序变化，不能当作随机抽样。
-
-## 4. 四卡运行新包并回传
-
-必须在刚复制的 `bc_remaining` 内启动。模型内容须与原任务相同。原任务 TP=2 时，四卡分两组。示例按一张 80 GB 卡另占约 13 GB 的情况，先给 vLLM 设 0.78 的比例。按实测调整，显存比例不保证一定能启动。
+### 4.2 四卡检查新包
 
 ```bash
-cd /data/yb/bc_remaining
+cd /data/yb/bc_remaining &&
+ls -lh &&
+python3 - <<'PY'
+import json
+
+with open("manifest.json", encoding="utf-8") as f:
+    data = json.load(f)
+assert data["share"]["kind"] == "remaining"
+print("剩余数据量", data["rows"])
+print("总分片数量", len(data["parts"]))
+print("待重试数据量", data["share"]["pending"])
+print("模型配置", data["share"]["policy"])
+PY
+```
+
+这里的总行数应等于 2.4 的 `remaining`。发现不一致时先检查复制的目录。
+
+### 4.3 四卡启动 27B 补跑
+
+使用四卡原有的 vLLM 环境和同一套模型权重。在新目录运行随包携带的入口，TP 和重试预算自动继承。原任务 TP=2 时，4 张卡分为两组。
+
+```bash
+cd /data/yb/bc_remaining &&
 python3 -u run_4gpu.py \
   --model /data/yb/models/Qwen3.8-27B \
-  --gpus 0,1,2,3 --gpu-memory 0.78 --batch-size 256 --queue-size 1024
-python3 -u runtime/bc_realign/resegment_share.py pack . /data/yb/bc_4gpu_done
+  --gpus 0,1,2,3 \
+  --gpu-memory 0.78 \
+  --batch-size 256 \
+  --queue-size 1024
 ```
 
-新包 pack 遇到缺片或待重试行会拒绝生成。将整个 `/data/yb/bc_4gpu_done` 复制到八卡的 `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done`。只需回传结果包。
+`0.78` 是针对一张 80 GB 卡另有约 13 GB 显存被占用时的起始设置。启动前可用 `nvidia-smi` 查看实际占用，按可用显存调整。启动时先校验输入、模型及分词器，再运行推理。
 
-## 5. 八卡补标、核验、恢复混音
+### 4.4 四卡另开终端查看进度
+
+首次启动写出 `inference.json` 后执行。
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py finish \
-  --gpus 0,1,2,3,4,5,6,7 --workers 32 --report-every 10000
-cat datasets/1224/bc_parallel/reports/all/latest.md
-cat datasets/1224/bc_parallel/realigned/report.md
-cat datasets/1224/bc_parallel/screened/summary.json
+cd /data/yb/bc_remaining &&
+python3 -u runtime/bc_realign/resegment_share.py status .
 ```
 
-finish 核查首批完成标记和回传包，只给补跑成功的新行打时间戳。合流按 B/C 组内行号逐行核对原文摘要、切点、声学记录和全量行数，再用原始 ABC 索引恢复顺序及混音路径。
+<a id="return"></a>
 
-| `datasets/1224/bc_parallel/` 下的文件 | 用途 |
+## 5. 四卡和八卡终端 2 · 回传补跑结果
+
+### 5.1 四卡打包并生成校验清单
+
+等待第 4 步推理完成。新包的 `pack` 会检查所有分片，仍有待重试行或缺片时先续跑 4.3。
+
+```bash
+cd /data/yb/bc_remaining &&
+python3 -u runtime/bc_realign/resegment_share.py pack \
+  . \
+  /data/yb/bc_4gpu_done
+```
+
+```bash
+cd /data/yb/bc_4gpu_done &&
+sha256sum manifest.json inference.json verified.json packed.json answers/*.jsonl > SHA256SUMS
+```
+
+### 5.2 八卡终端 2 拉取补跑结果并校验
+
+```bash
+rsync -aP \
+  root@四卡IP:/data/yb/bc_4gpu_done/ \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done/
+```
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done &&
+sha256sum --quiet -c SHA256SUMS &&
+echo "四卡补跑结果校验通过"
+```
+
+回传可以在首批声学标注运行时完成。`finish` 需等 `first` 正常结束并释放工作目录锁。
+
+<a id="finish"></a>
+
+## 6. 八卡 · 补打时间戳并完成全量核验
+
+### 6.1 检查首批完成标记
+
+```bash
+test -f /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/first/complete.json &&
+echo "首批时间戳已完成"
+```
+
+若没有看到完成提示，检查第 3 步的终端。中断时重新运行 3.3。
+
+### 6.2 启动 finish
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py finish \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --prepared /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_bc_clean \
+  --returned /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done \
+  --abc /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_abc \
+  --asr-model /data/yb/models/Qwen3-ASR-1.7B \
+  --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
+  --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --workers 32 \
+  --shards 256 \
+  --asr-batch-size 64 \
+  --align-batch-size 128 \
+  --audio-budget-seconds 1920 \
+  --batch-buffer 2 \
+  --prefetch-workers 4 \
+  --similarity 0.80 \
+  --multilingual-global skip \
+  --max-span-ms 2000 \
+  --report-every 10000
+```
+
+`finish` 复用首批完整断点，给补跑成功的录音打时间戳。随后按 B/C 组内行号合流，核对原文摘要、切点、声学记录和总行数，恢复语种、说话人、原始顺序和混音路径，最后执行 SFT 筛选。
+
+`--max-span-ms 2000` 是最终筛选的最细标注时长上限。上面的命令将结构合格的 A 类单独保存。若决定把它们合入主集，可在首次执行 `finish` 时增加 `--include-a`。
+
+<a id="reports"></a>
+
+## 7. 八卡 · 运行中查看质量报告
+
+### 7.1 首批报告、统计、样例和历史快照
+
+每批先在 1,000 行出预览，随后每 10,000 行保留累计 MD 和 JSON，结束时更新剩余行。批次不足 1,000 行时看结束汇总。终端会打印当前声学阶段的速度和预计剩余时间。
+
+```bash
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/first/latest.md
+```
+
+```bash
+python3 -m json.tool --no-ensure-ascii \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/first/latest.json
+```
+
+```bash
+head -n 1 /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/first/examples.jsonl \
+  | python3 -m json.tool --no-ensure-ascii
+```
+
+```bash
+ls -lh /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/first/
+```
+
+`examples.jsonl` 按类别保留样例。`audio` 是干声路径，`original_line` 是原始行，`search_ms` 是旧搜索区间，`new_ms` 是本轮对齐得到的起止时间。失败例保留原因和可用的局部识别结果。
+
+### 7.2 补跑批质量
+
+有四卡补跑任务且第 6 步已生成阶段报告时执行。
+
+```bash
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/rest/latest.md
+```
+
+### 7.3 两批合计、重标核验和最终筛选
+
+```bash
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/reports/all/latest.md
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/realigned/report.md
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/screened/report.md
+python3 -m json.tool --no-ensure-ascii \
+  /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/screened/summary.json
+```
+
+声学通过率以进入声学检查的行为分母。切分和源数据异常单列，多语录音计入涉及的每种语言。阶段结果按写盘顺序累计，适合早期检查。最终主集数量以 `screened/summary.json` 为准。
+
+<a id="resume"></a>
+
+## 8. 查找最终文件和断点续跑
+
+所有路径均位于 `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/`。
+
+| 文件 | 用途 |
 |---|---|
-| `reports/rest/latest.md`、`reports/all/latest.md` | 补跑批、两批合计的声学统计 |
-| `realigned/B.jsonl`、`realigned/C.jsonl` | 含所有 B/C 原位置。未通过行仍有旧标注，查看 `status.jsonl` 区分 |
-| `realigned/word_timestamps.jsonl`、`realigned/review/` | 声学证据及分原因复核文件 |
-| `screened/timestamped.jsonl` | 最终选中的时间戳主集，已恢复混音路径，供后续重铸 |
-| `screened/structural_only.jsonl` | 默认单列仅通过结构检查的 A。首次 finish 加 `--include-a` 可并入主集 |
+| `snapshot/report.md`、`snapshot/summary.json` | 两机交接结果、冲突和剩余数量 |
+| `first/align/`、`rest/align/` | 首批及补跑批的声学断点。无剩余行时没有第二批 |
+| `realigned/B.jsonl`、`realigned/C.jsonl` | 保留全部 B/C 原位置，失败行仍含旧标注，配合 `status.jsonl` 查看 |
+| `realigned/word_timestamps.jsonl`、`realigned/review/` | 字词证据和分原因复核记录 |
+| **`screened/timestamped.jsonl`** | **本次通过筛选、已恢复混音路径的 B/C 时间戳主集** |
+| `screened/structural_only.jsonl` | 单列通过结构检查的 A |
 | `screened/pending.jsonl` | 原文、切分、声学或重建失败的完整行 |
-| `screened/review.jsonl`、`screened/review_reasons.jsonl` | 额外 SFT 质量筛选拦下的行及原因 |
+| `screened/review.jsonl` | SFT 附加筛选拦下的完整行 |
+| `screened/review_reasons.jsonl` | 与 `review.jsonl` 逐行对应的原因 |
 
-### 断点与文件保留
+### 8.1 核对 A、B、C 每组的最终去向
 
-- 四卡补跑、八卡 first 或 finish 中断就重跑同一命令。四卡以本地最新提交断点优先。声学任务复用完整分片和 `.partial` 中已写完的行，截断不完整的尾行。
-- 交接后保留两机旧目录、八卡交接快照、核对后的回传包、干声和 ABC 原文件。不要移动或替换已经绑定的文件。新阶段的输出不写回原推理目录。
-- 若首批或补跑提前结束，检查日志。错误模型、漏传、错序或内容改变会阻止合流发布。未通过的录音不补造时间戳。
+```bash
+python3 - <<'PY'
+import json
+
+path = "/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel/screened/summary.json"
+with open(path, encoding="utf-8") as f:
+    data = json.load(f)
+
+for grade in "ABC":
+    total = data["counts"][grade]
+    parts = [data[k][grade] for k in ("published", "structural_only", "pending", "review")]
+    assert total == sum(parts), (grade, total, parts)
+    print(grade, "原始", total, "主集", parts[0], "仅结构检查", parts[1],
+          "待复核", parts[2], "筛选复核", parts[3])
+print("A/B/C 分流总数核对通过")
+PY
+```
+
+### 8.2 中断后从哪里继续
+
+| 情况 | 恢复操作 |
+|---|---|
+| 传输中断或校验未通过 | 重跑对应的 `rsync`，再校验。旧包和新包分开存放 |
+| `split` 已成功 | 保留整个 `snapshot`，从第 3、4 步继续 |
+| 四卡补跑中断 | 在 `/data/yb/bc_remaining` 重跑 4.3，复用最新正式断点 |
+| 八卡首批中断 | 重跑 3.3，完整分片跳过，未完成分片从最后一条完整记录继续 |
+| 八卡补标或核验中断 | 重跑 6.2，已完成的首批声学结果直接复用 |
+| 提示 `pack` 输出目录已存在 | 若是同一份完整包，继续校验和传输。若旧任务又有新进度，另选新目录重新打包，并同步更新传输和接收路径 |
+
+续跑期间保留两机旧断点、八卡快照、补跑回传包、干声、ABC 原文件和模型。不要替换已绑定的文件。GPU 编号、预读线程、批量上限和 CPU 进程数可调整，输入版本、分片规划、模型和标注策略应保持一致。
+
+本流程结束于时间戳清单。1 秒重铸、干预、混合分块、缓存和训练另行执行。
