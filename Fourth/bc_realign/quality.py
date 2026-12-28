@@ -60,6 +60,7 @@ class Stats:
         self.total, self.indexed = total, indexed
         self.counts = Counter(rows=0, passed=0, failed=0, not_aligned=0)
         self.issues = Counter()
+        self.timing, self.rejected = Counter(), Counter()
         self.durations = Counter(phrases=0, gt_2000ms=0, gt_3000ms=0, gt_5000ms=0)
         self.groups, self.languages = defaultdict(Counter), defaultdict(Counter)
         self.examples = {}
@@ -102,6 +103,19 @@ class Stats:
             if longest > 2000:
                 tags.add("long_phrase")
         self.issues.update(set(ev["issues"]))
+        edits = [e for r in ev.get("runs", []) for e in r.get("timing", [])]
+        if ev.get("first_attempt"):
+            self.timing["retried_rows"] += 1
+        if edits:
+            self.timing["affected_rows"] += 1
+            for e in edits:
+                if e.get("rejected"):
+                    self.rejected[e["rejected"]] += 1
+                else:
+                    self.timing["adjusted_phrases"] += 1
+                    self.timing["joined_tokens"] += e["joined"]
+            if result == "passed":
+                self.timing["adjusted_passed_rows"] += 1
         self.counts["rows"] += 1
         self.counts[result] += 1
         for key in tags:
@@ -109,6 +123,9 @@ class Stats:
         for lang in languages:
             self.languages[lang][result] += 1
         keys = ["error_" + issue for issue in ev["issues"]] if failed else ["passed"]
+        if edits and not failed:
+            keys.append("timing_adjusted")
+        keys.extend("timing_" + e["rejected"] for e in edits if e.get("rejected"))
         keys.extend(f"{k}_{result}" for k in tags if k not in ("B", "C"))
         for key in keys:
             if key not in self.examples:
@@ -116,13 +133,16 @@ class Stats:
 
     def summary(self, complete=False):
         return dict(total=self.total, complete=complete, overlap_index=self.indexed, counts=self.counts,
-                    groups=self.groups, languages=self.languages, issues=self.issues, durations=self.durations)
+                    groups=self.groups, languages=self.languages, issues=self.issues, durations=self.durations,
+                    timing=self.timing, rejected_timing=self.rejected)
 
     def absorb(self, data):
         if data["overlap_index"] != self.indexed or not data["complete"]:
             raise ValueError("阶段报告不完整或使用了不同的 Overlap 索引")
         for key in ("counts", "issues", "durations"):
             getattr(self, key).update(data[key])
+        self.timing.update(data.get("timing", {}))
+        self.rejected.update(data.get("rejected_timing", {}))
         for key in ("groups", "languages"):
             for name, stats in data[key].items():
                 getattr(self, key)[name].update(stats)
@@ -135,7 +155,7 @@ def _rate(n, total):
 def markdown(stats, name, complete):
     c, d = stats.counts, stats.durations
     checked = c["passed"] + c["failed"]
-    label = {"first": "首批", "rest": "四卡补跑批", "all": "两批合计"}[name]
+    label = {"first": "首批", "rest": "四卡补跑批", "all": "两批合计", "pilot": "同批试跑"}[name]
     lines = [f"# {label}声学质量{'汇总' if complete else '进度'}", "",
              f"已读取 {c['rows']:,}/{stats.total:,} 行。切分或源数据异常 {c['not_aligned']:,} 行，"
              f"进入声学检查 {checked:,} 行，通过 {c['passed']:,} 行，失败 {c['failed']:,} 行，"
@@ -163,6 +183,13 @@ def markdown(stats, name, complete):
         lines.append(f"| {sec} 秒 | {d[key]:,} | {_rate(d[key], d['phrases'])} |")
     lines.extend(["", "## 异常原因", "", "同一行可以有多个原因。", ""])
     lines.extend(f"- {k}  共 {n:,} 行" for k, n in stats.issues.most_common())
+    t = stats.timing
+    lines.extend(["", "## 短语时间校正", "",
+                  f"扩大窗口重试 {t['retried_rows']:,} 行。按最后一次对齐结果统计，"
+                  f"发现时间异常 {t['affected_rows']:,} 行，其中校正后通过全部声学检查 {t['adjusted_passed_rows']:,} 行。",
+                  f"局部调整 {t['adjusted_phrases']:,} 个短语，合入相邻词的零时长字词 {t['joined_tokens']:,} 个。"
+                  "短语数含整行最终未通过的情况。以下按每段遇到的首个无法修复的原因统计。", ""])
+    lines.extend(f"- {k}  共 {n:,} 段" for k, n in stats.rejected.most_common())
     return "\n".join(lines) + "\n"
 
 

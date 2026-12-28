@@ -140,7 +140,8 @@ def configure(args):
             refs = [fingerprint(prep / name) for name in ("summary.json", "audio_map.jsonl")]
         files, parts = index(source, args.shards, args.limit)
         plan = dict(version=VERSION, prepared=str(prep), sources=files + refs, parts=parts,
-                    alignment_policy=ALIGN_POLICY, multilingual_global=args.multilingual_global,
+                    alignment_policy=getattr(args, "alignment_policy", ALIGN_POLICY),
+                    multilingual_global=args.multilingual_global,
                     partial=partial, counts=summary["counts"], audio_root=str(root.resolve()),
                     audio_map_sha256=summary["audio_map_sha256"], similarity=args.similarity,
                     asr=asr_id, align=align_id,

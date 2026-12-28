@@ -1,5 +1,7 @@
 # B/C 双机运行命令 · 八卡先标时间戳，四卡补语义切分
 
+**八卡已经运行过旧版 `first` 且异常率很高时，直接到[第 9 节 · 原任务升级](#upgrade)。** 四卡继续原来的补跑，无需重新切分或执行 `split`。下方第 1～8 节适用于从两台切分机首次交接的任务。
+
 适用于八卡主任务和四卡倒序分片都已有推理断点的情况。**第 2 步交接完成后，第 3、4 步并行执行。第 6 步只补标四卡新增成功的行。**
 
 | 步骤 | 执行机器 | 操作 | 何时进入下一步 |
@@ -493,3 +495,112 @@ PY
 续跑期间保留两机旧断点、八卡快照、补跑回传包、干声、ABC 原文件和模型。不要替换已绑定的文件。GPU 编号、预读线程、批量上限和 CPU 进程数可调整，输入版本、分片规划、模型和标注策略应保持一致。
 
 本流程结束于时间戳清单。1 秒重铸、干预、混合分块、缓存和训练另行执行。
+
+<a id="upgrade"></a>
+
+## 9. 八卡已停、四卡仍在补跑时，升级旧任务
+
+本节沿用八卡原命令的 `/data/yb/vens/bc_align/bin/python`。不需要重建环境。旧任务在 `bc_parallel`，新标注在同级的 `bc_parallel_v2`。保留整个旧目录和四卡任务。第一批直接读取旧的 `snapshot` 和 `first/phrases`，旧的 `first/align` 只用于比较。
+
+### 9.1 八卡更新代码
+
+```bash
+cd /data/yb/Code/OmniCommit &&
+git switch main &&
+git pull --ff-only origin main &&
+cd Fourth &&
+ls -lh datasets/1224/bc_parallel/snapshot/summary.json \
+       datasets/1224/bc_parallel/first/phrases/index.json \
+       datasets/1224/bc_parallel/first/plan.json &&
+/data/yb/vens/bc_align/bin/python bc_realign/parallel.py first --help
+```
+
+帮助中应有 `--reuse-from` 和 `--pilot-rows`。下列命令使用与首轮相同的默认配置。干声目录是 `datasets/1224/timestamp_bc_clean`。三套模型分别在 `/data/yb/models/` 下的 `Qwen3-ASR-1.7B`、`Qwen3-ForcedAligner-0.6B` 和 `mms-300m-1130-forced-aligner`。每个等级 256 片，ASR 和 Aligner 批量上限 64 和 128，音频预算 1,920 秒，缓冲 2，预读 4，ASR 相似度 0.80，多语整段识别 `skip`，每 10,000 行报告一次。原任务若改过路径或参数，请在试跑、首批和补标时同步指定。
+
+### 9.2 用旧断点里的同一批录音做对照
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
+  --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
+  --gpus 0,1,2,3,4,5,6,7 --workers 32 --pilot-rows 1024
+```
+
+程序选择旧分片里已写完的完整行，按原文摘要和合并行号核对。八片各至少有 128 行时共对照 1,024 行。它们与之前按写盘顺序统计的首 1,000 行可能不同。旧断点不足时以报告的实际数量为准。试跑结束后自动退出，不会进入全量。中断后可重跑完全相同的命令。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/pilot &&
+cat comparison.md latest.md
+```
+
+先比较同一批的声学通过数、`alignment_failed`、`switch_error`、`switch_edge` 和长短语分布。`comparison.json` 中的 `regressed_merged_lines` 列出原通过现失败的行号。报告的异常原因可重叠。建议先检查这批结果，若通过率依然很低或换语种边界出现明显问题，先保留报告排查。
+
+抽查一条校正后通过的样例，用 `raw` 对照 `applied_ms`。时间均为整条音频上的毫秒，`unit` 从该说话段的 1 开始。
+
+```bash
+python3 - <<'PY'
+import json
+path = "/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/pilot/examples.jsonl"
+with open(path, encoding="utf-8") as stream:
+    for line in stream:
+        row = json.loads(line)
+        if row["category"] == "timing_adjusted":
+            print(row["merged_line"], row["audio"])
+            for run in row["runs"]:
+                if run.get("timing"):
+                    print(run["lang"], run["speaker"], run["first_unit"])
+                    print(json.dumps(run["timing"][:3], ensure_ascii=False, indent=2))
+                    break
+            break
+    else:
+        print("本批没有校正后通过的样例，请查看 latest.md")
+PY
+```
+
+### 9.3 八卡继续全量
+
+去掉 `--pilot-rows`。试跑已核对的新结果作为分片前缀续用。旧声学异常不会直接带入新任务。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
+  --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
+  --gpus 0,1,2,3,4,5,6,7 --workers 32
+```
+
+在另一个终端查看首批进度。
+
+```bash
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/first/latest.md
+```
+
+### 9.4 四卡回传后补标、合并、筛选
+
+四卡补跑结束后仍按[第 5 节](#return)打包、回传和校验。确认 9.3 完成后执行下面的命令。不要再用 6.2 的旧输出路径。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth &&
+/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py finish \
+  --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
+  --returned /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done \
+  --abc /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_abc \
+  --gpus 0,1,2,3,4,5,6,7 --workers 32
+```
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 &&
+cat reports/all/latest.md realigned/report.md screened/report.md &&
+ls -lh screened/timestamped.jsonl
+```
+
+第 8 节列出的结果和复核文件都在新目录中，交接快照仍留在旧目录。核对总数时将 8.1 的路径改成 `bc_parallel_v2/screened/summary.json`。
+
+### 9.5 新的时间校正规则
+
+- 双机流程的 `first` 与 `finish` 使用相同的 `qwen_phrase_v2` 策略。先核对字词是否逐个短语覆盖原文。干净结果保持原样。MMS 和旧版独立标注入口沿用严格检查。
+- 仅对有异常的 Qwen 短语调用当前安装版本的 `fix_timestamp`。单个端点移动上限 160 ms，仅采纳已有时间点。相邻短语同一说话段内重叠不超过 80 ms 时，可将后一短语的起点移到前一短语终点。每个短语的结束时间保持不变。
+- 连续最多两个零时长字词可以和同一短语内距离不超过 160 ms 的有时长字词合并。不跨短语借字，不跨换人、换语种边界修补。不按字数均分时间。
+- 越界、严重倒退、整段缺少有效时间、需要插值的情况仍会被拦下。多段录音沿用原有扩大窗口重试及局部 ASR、切换边界和间隔检查。重建与 SFT 筛选继续要求最终时间严格有效。

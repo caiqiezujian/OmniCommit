@@ -269,6 +269,149 @@ def test_tampered_returned_cuts_and_wrong_overlap_never_reach_model(flow, tmp_pa
     assert not (root / "screened").exists()
 
 
+def test_upgrade_pilot_replays_old_partial_then_resumes_both_waves(flow, tmp_path, monkeypatch):
+    from bc_realign import acoustic, phrase_timing, run
+    args, old, local, digest = _setup(flow, tmp_path, monkeypatch)
+    base = acoustic.Models
+
+    class Jitter(base):
+        def __init__(self, cfg, device):
+            super().__init__(cfg, device)
+            if cfg.alignment_policy == phrase_timing.POLICY:
+                self.timestamp_fix = lambda x: [100, 720, 720, 1390]
+
+        def align(self, batch):
+            values = super().align(batch)
+            values[0][1]["start_ms"] = 640
+            return values
+
+    monkeypatch.setattr(acoustic, "Models", Jitter)
+    options = parallel.options
+
+    def legacy(argv):
+        cfg = options(argv)
+        cfg.alignment_policy = run.ALIGN_POLICY
+        return cfg
+
+    with monkeypatch.context() as m:
+        m.setattr(parallel, "options", legacy)
+        assert parallel.main(["first", *args])["issues"]["alignment_failed"] == 1
+    # Stopped v1 process with a torn last record. Preserve it byte for byte.
+    (old / "first/complete.json").unlink()
+    sealed, = (old / "first/align").glob("*.jsonl")
+    part = sealed.rename(sealed.with_suffix(".partial"))
+    with part.open("ab") as stream:
+        stream.write(b'{"unfinished"')
+    before = {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="旧声学策略"):
+        parallel.main(["first", *args])
+    with pytest.raises(SystemExit):
+        parallel.options(["first", *args, "--reuse-from", str(old)])
+
+    new = tmp_path / "bc_parallel_v2"
+    common = [*args, "--reuse-from", str(old), "--root", str(new)]
+    pilot = ["first", *common, "--pilot-rows", "1024"]
+    finish = ["finish", *common, "--abc", str(tmp_path / "abc")]
+    stats = parallel.main(pilot)
+    assert stats["rows"] == 1 and stats["transitions"] == {"recovered": 1}
+    assert stats["before"]["counts"]["failed"] == stats["after"]["counts"]["passed"] == 1
+    assert stats["after"]["timing"]["adjusted_passed_rows"] == 1
+    assert (new / "reports/pilot/comparison.json").is_file()
+    assert not (new / "first/complete.json").exists()
+    assert not (new / "first/phrases").exists()
+    assert not (new / "snapshot").exists()
+    assert not list((new / "first/align").glob("*.jsonl"))
+    assert (new / "first/align" / part.name).is_file()
+    assert parallel.main(pilot) == stats
+    with pytest.raises(ValueError, match="首批时间戳尚未完成"):
+        parallel.main(finish)
+    assert parallel.main(["first", *common])["counts"]["passed"] == 1
+    assert flow.heard == [4500, 4500]  # Strict baseline and pilot. No third call.
+
+    remote = tmp_path / "remote"
+    shutil.copytree(old / "snapshot/remaining", remote)
+    child = pipe.manifest(remote)
+    sig = _install(remote, child, local, digest)
+    pipe.write_result(remote, child["parts"][0], sig, [dict(cuts=[[6]], attempts=2)])
+    share.pack(remote, tmp_path / "bc_4gpu_done")
+    assert parallel.main(finish)["timestamped_rows"] == 1
+    assert load(new / "combined/plan.json")["alignment_policy"] == phrase_timing.POLICY
+    assert load(new / "reports/all/latest.json")["timing"]["adjusted_passed_rows"] == 1
+    assert flow.heard == [4500, 4500, 6000]
+    assert {p: p.read_bytes() for p in old.rglob("*") if p.is_file()} == before
+
+
+def test_pilot_matches_eight_shard_prefixes_and_accounts_for_every_row(tmp_path, monkeypatch):
+    from bc_realign import pilot, run
+
+    old, new = tmp_path / "bc_parallel", tmp_path / "bc_parallel_v2"
+    first = old / "first"
+    src = first / "phrases"
+    src.mkdir(parents=True)
+    (first / "align").mkdir()
+    (new / "first").mkdir(parents=True)
+    jobs = [dump(dict(grade="B", merged_line=i, grade_line=i, original_line=i, audio="x.wav",
+                      **(dict(issue="semantic_failed") if i == 10000 else
+                         dict(units=[dict(language="it", text="ciao")]))))
+            for i in range(10000, 11600)]
+    (src / "B.jsonl").write_bytes(b"".join(jobs))
+    (src / "C.jsonl").write_bytes(b"")
+    sources, parts = run.index(src, 8, None)
+    plan = dict(phrases=str(src), sources=sources, parts=parts)
+    (first / "plan.json").write_bytes(dump(plan))
+
+    def write_evidence(part, path, legacy):
+        with (src / "B.jsonl").open("rb") as data, path.open("wb") as out:
+            data.seek(part["start"])
+            while data.tell() < part["end"]:
+                raw = data.readline()
+                job = json.loads(raw)
+                n = job["merged_line"]
+                issues = ["semantic_failed"] if job.get("issue") else []
+                if (legacy and n == 10001) or (not legacy and n == 10002):
+                    issues = ["alignment_failed"]
+                out.write(dump(dict(source_sha256=sha(raw), merged_line=n, issues=issues,
+                                    words=[] if issues else [[dict(start_ms=0, end_ms=560)]])))
+            if legacy:
+                out.write(b'{"incomplete"')
+
+    for part in parts:
+        write_evidence(part, first / "align" / (part["name"] + ".partial"), True)
+
+    def launch(cfg, subset):
+        assert subset["partial"] and len(subset["parts"]) == 8
+        (cfg.work / "align").mkdir()
+        for part in subset["parts"]:
+            write_evidence(part, cfg.work / "align" / (part["name"] + ".jsonl"), False)
+
+    monkeypatch.setattr(run, "launch", launch)
+    cfg = parallel.options(["first", "--reuse-from", str(old), "--root", str(new), "--pilot-rows", "1024"])
+    cfg.work = new / "first"
+    data = pilot.compare(cfg, plan, dict(overlap_index=False))
+    assert data["rows"] == 1024
+    assert data["transitions"] == dict(not_aligned=1, recovered=1, regressed=1, passed_both=1021)
+    assert data["regressed_merged_lines"] == [10002]
+    assert run._workload(dict(plan, partial=True, prepared=str(src)), cfg.work / "align")[1:] == (1600, 1024)
+    for part in parts:
+        prefix = cfg.work / "align" / (part["name"] + ".partial")
+        with (src / "B.jsonl").open("rb") as original, prefix.open("r+b") as checkpoint:
+            original.seek(part["start"])
+            assert run.resume(original, checkpoint, part["end"]) == 128
+            assert original.tell() < part["end"]
+
+
+def test_pilot_rejects_checkpoint_from_different_input(flow, tmp_path, monkeypatch):
+    args, old, _, _ = _setup(flow, tmp_path, monkeypatch)
+    parallel.main(["first", *args])
+    path, = (old / "first/align").glob("*.jsonl")
+    path.write_bytes(dump(dict(source_sha256="stale")))
+    new = tmp_path / "new"
+    with pytest.raises(ValueError, match="旧声学断点与短语不一致"):
+        parallel.main(["first", *args, "--reuse-from", str(old), "--root", str(new), "--pilot-rows", "1"])
+    assert flow.heard == [4500]
+    assert not (new / "first/align").exists()
+
+
 def test_pending_seed_carries_reason_round_and_attempts_only_once(hosts, tmp_path):
     eight, four, parts, child, sig, other = hosts
     snapshot = tmp_path / "snapshot"

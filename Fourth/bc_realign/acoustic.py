@@ -10,7 +10,7 @@ import unicodedata
 
 import numpy as np
 
-from . import records, ctc
+from . import records, ctc, phrase_timing
 from .batching import RATE, BatchLimits, ExhaustedOOM, Stage, audio_batches as _audio_batches
 from .boundary import LOCAL_PAD_MS, inspect_switches
 from .performance import Performance
@@ -51,8 +51,8 @@ def read_audio(row, root):
 
 
 def _raw_times(data):
-    # qwen-asr 0.0.6 otherwise repairs non-monotone predictions by interpolation.
-    # Keep raw predictions so each bad item can be isolated after a batched call.
+    # Defer the official fix until we know the exact phrase boundaries. The
+    # original strict workflow always audits the unmodified model output.
     return data.tolist()
 
 
@@ -82,6 +82,11 @@ class Models:
         self.asr = Qwen3ASRModel.from_pretrained(str(args.asr_model), **options,
                     max_inference_batch_size=self.limits.asr, max_new_tokens=2048)
         self.fa = Qwen3ForcedAligner.from_pretrained(str(args.align_model), **options)
+        self.timestamp_fix = None
+        if getattr(args, "alignment_policy", None) == phrase_timing.POLICY:
+            self.timestamp_fix = self.fa.aligner_processor.fix_timestamp
+            if not callable(self.timestamp_fix):
+                raise RuntimeError("当前 qwen-asr 缺少 fix_timestamp，无法执行短语时间校正")
         self.fa.aligner_processor.fix_timestamp = _raw_times
         self.ctc = ctc.CTCAligner(str(args.ctc_model), device) if args.ctc_model else None
 
@@ -232,17 +237,20 @@ def project(unit, tokens):
     return words
 
 
-def project_run(units, tokens, left, right):
+def project_run(units, tokens, left, right, *, fix=None, trace=None):
     if isinstance(tokens, ValueError):
         raise tokens
-    seq, previous = [], left
+    seq, previous, irregular = [], left, False
     for t in tokens:
         if (not isinstance(t, dict) or not isinstance(t.get("text"), str)
                 or type(t.get("start_ms")) is not int or type(t.get("end_ms")) is not int):
             raise ValueError("invalid word or time type")
         a, b = left + t["start_ms"], left + t["end_ms"]
-        if not previous <= a < b <= right:
-            raise ValueError(f"non-monotone, zero-length or out-of-range prediction {a}..{b} ms")
+        if not previous <= a < b <= right or a < left:
+            if fix is None or not _letters(t["text"]):
+                raise ValueError(f"non-monotone, zero-length or out-of-range prediction {a}..{b} ms "
+                                 f"(previous end {previous}, window {left}..{right})")
+            irregular = True
         previous = b
         if _letters(t["text"]):
             seq.append(dict(text=t["text"], start_ms=a, end_ms=b))
@@ -255,10 +263,12 @@ def project_run(units, tokens, left, right):
             cursor += 1
         if expected != got:
             raise ValueError("forced alignment words do not exactly cover the reference")
-        parts.append(project(u, seq[first:cursor]))
+        parts.append(seq[first:cursor])
     if cursor != len(seq):
         raise ValueError("unexpected trailing alignment tokens")
-    return parts
+    if irregular:
+        parts = phrase_timing.reconcile(parts, left, right, fix, trace if trace is not None else [])
+    return [project(u, group) for u, group in zip(units, parts, strict=True)]
 
 
 @dataclass
@@ -272,6 +282,7 @@ class Run:
     problem: tuple | None = None
     window: tuple | None = None
     check: dict | None = None
+    timing: list | None = None
 
     @property
     def lang(self):
@@ -290,14 +301,16 @@ class Run:
         text = " ".join(map(reading, self.units))
         return self.audio[a*16:b*16], text, self.lang
 
-    def accept(self, raw):
+    def accept(self, raw, fix=None):
         self.parts = self.check = self.problem = None
+        self.timing = []
         if isinstance(raw, ExhaustedOOM):
             self.problem = ("oom", str(raw))
             return
         a, b = self.window
         try:
-            parts = project_run(self.units, raw, a, b)
+            parts = project_run(self.units, raw, a, b, fix=fix if self.lang in QWEN else None,
+                                trace=self.timing)
         except ValueError as exc:
             self.problem = ("alignment_failed", str(exc))
             return
@@ -317,6 +330,8 @@ class Run:
             result["aligned_ms"] = self.bounds()
         if self.check:
             result["local_asr"] = self.check
+        if self.timing:
+            result["timing"] = self.timing
         if self.problem:
             result["reason"], result["detail"] = self.problem
         return result
@@ -378,7 +393,7 @@ def _predict_runs(models, groups, threshold, pad, retry):
         raise RuntimeError("forced alignment returned the wrong number of runs")
     verify, clips = [], []
     for run, raw in zip(queue, predictions):
-        run.accept(raw)
+        run.accept(raw, getattr(models, "timestamp_fix", None))
         if len(groups[run.row]) > 1 and run.parts and not run.problem:
             start, end = run.bounds()
             # Independent, unprompted recognition on the proposed interval, never on the transcript.

@@ -9,7 +9,7 @@ import sys
 
 FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH))
-from bc_realign import handoff, quality, resegment as pipe, run, waves
+from bc_realign import handoff, phrase_timing, quality, resegment as pipe, run, waves
 from bc_realign.run import dump, fingerprint, load, pin, sha
 
 
@@ -27,6 +27,9 @@ def options(argv):
             cmd.add_argument("--snapshot", type=Path, help="四卡旧 pack，默认 bc_4gpu_snapshot")
             continue
         cmd.add_argument("--prepared", type=Path, help="B/C 干声目录，默认 timestamp_bc_clean")
+        cmd.add_argument("--reuse-from", type=Path, help="只读复用旧任务 snapshot 和 first/phrases，输出到独立 --root")
+        if name == "first":
+            cmd.add_argument("--pilot-rows", type=run.positive, help="在旧声学断点同一批录音上对照试跑后退出")
         cmd.add_argument("--overlap-index", type=Path, help="可选的 overlap_bc/index.tsv")
         cmd.add_argument("--report-every", type=run.positive, default=10000, help="按已写入的完整行出报告")
         cmd.add_argument("--asr-model", type=Path, default=Path("/data/yb/models/Qwen3-ASR-1.7B"))
@@ -57,6 +60,14 @@ def options(argv):
                                    else base / "bc_resegment_work_v2")).resolve()
         args.snapshot = (args.snapshot or base / "bc_4gpu_snapshot").resolve()
     else:
+        args.reuse_from = args.reuse_from.resolve() if args.reuse_from else None
+        if args.reuse_from and (args.reuse_from == args.root or args.reuse_from in args.root.parents
+                                or args.root in args.reuse_from.parents):
+            parser.error("--reuse-from 与 --root 需要两个独立目录，如 bc_parallel 和 bc_parallel_v2")
+        if getattr(args, "pilot_rows", None) and not args.reuse_from:
+            parser.error("--pilot-rows 需要 --reuse-from 指向已暂停的旧任务")
+        args.snapshot = (args.reuse_from or args.root) / "snapshot"
+        args.alignment_policy = phrase_timing.POLICY
         args.prepared = (args.prepared or base / "timestamp_bc_clean").resolve()
         if args.overlap_index is None:
             default = base / "overlap_bc/index.tsv"
@@ -73,10 +84,10 @@ def _settings(args):
         for path in sorted(model.iterdir()):
             if path.is_file() and path.suffix in (".json", ".bin", ".safetensors", ".model", ".txt"):
                 model_files.append(fingerprint(path))
-    return dict(prepared=str(args.prepared),
-                snapshot=sha((args.root / "snapshot/summary.json").read_bytes()),
+    return dict(prepared=str(args.prepared), reuse_from=str(args.reuse_from) if args.reuse_from else None,
+                snapshot=sha((args.snapshot / "summary.json").read_bytes()),
                 overlap_index=fingerprint(args.overlap_index) if args.overlap_index else None,
-                models=model_files, policy=run.ALIGN_POLICY,
+                models=model_files, policy=args.alignment_policy,
                 similarity=args.similarity, multilingual_global=args.multilingual_global,
                 audio_root=str(args.audio_root.resolve()) if args.audio_root else None)
 
@@ -102,8 +113,15 @@ def _phase(args, name, *, launch=True):
     folder = args.root / "reports" / name
     if not launch and not (work / "complete.json").exists():
         raise ValueError("首批时间戳尚未完成，请先续跑 parallel.py first")
-    index = waves.prepare(args.prepared, args.root / "snapshot", work / "phrases", args.workers,
+    phrases = (args.reuse_from / "first/phrases" if name == "first" and args.reuse_from
+               else work / "phrases")
+    if name == "first" and args.reuse_from and not (phrases / "index.json").is_file():
+        raise ValueError(f"旧任务缺少已核验的短语清单 {phrases}，无法复用")
+    index = waves.prepare(args.prepared, args.snapshot, phrases, args.workers,
                           args.overlap_index, args.returned if name == "rest" else None)
+    pilot_rows = getattr(args, "pilot_rows", None)
+    if pilot_rows and (not index["rows"] or (work / "complete.json").exists()):
+        raise ValueError("首批为空或已完成，无需再试跑")
     if (work / "complete.json").exists():
         report = load(folder / "latest.json")
         phase = _check_complete(work, report, index)
@@ -112,11 +130,14 @@ def _phase(args, name, *, launch=True):
     phase, sources, plan = None, [], None
     if index["rows"]:
         cfg = argparse.Namespace(**vars(args), command="align", work=work, segmented=None, limit=None,
-                                 wave_phrases=work / "phrases")
+                                 wave_phrases=phrases)
         plan = run.configure(cfg)
         policy = {k: plan.get(k) for k in ("version", "alignment_policy", "multilingual_global", "audio_root",
                                            "audio_map_sha256", "similarity", "asr", "align", "ctc", "mms_fa")}
         pin(args.root / "acoustic_policy.json", policy)
+        if pilot_rows:
+            from bc_realign import pilot
+            return None, pilot.compare(cfg, plan, index)
         monitor = quality.Monitor(work, plan, index, folder, args.report_every)
         report = monitor.run(lambda: run.launch(cfg, plan))
         run.check_inputs(plan)
@@ -174,12 +195,17 @@ def main(argv=None):
             else:
                 print("[四卡] 已无待推理行，无需传包")
             return info
-        info = handoff.snapshot_info(root / "snapshot")
+        if (root / "settings.json").is_file() and load(root / "settings.json").get("policy") != args.alignment_policy:
+            raise ValueError("检测到旧声学策略，请用 --reuse-from 指定旧目录，--root 指定新目录，保留原断点")
+        info = handoff.snapshot_info(args.snapshot)
+        print(f"[声学策略] {args.alignment_policy}，交接快照 {args.snapshot}，新结果 {root}", flush=True)
         print(f"[Overlap 目录索引] {args.overlap_index or '未提供，只另外统计旧标注交叠线索'}", flush=True)
         settings = _settings(args)
         pin(root / "settings.json", settings)
         first, report = _phase(args, "first", launch=args.action == "first")
         if args.action == "first":
+            if args.pilot_rows:
+                return report
             print(f"[首批完成] {root / 'reports/first/latest.md'}。四卡完成后执行 finish。")
             return report
         phases = [first] if first else []

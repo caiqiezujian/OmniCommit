@@ -200,13 +200,16 @@ def joined_batches(prepared, phases, counts):
 def final_plan(prepared, phases):
     summary = load(prepared / "summary.json")
     sources, waves = [], {}
+    policies = {plan["alignment_policy"] for _, plan in phases}
+    if len(policies) != 1:
+        raise ValueError("两批标注策略不一致")
     for work, plan in phases:
         run.check_inputs(plan)
         sources.extend(plan["sources"])
         sources.append(fingerprint(work / "plan.json"))
         sources.extend(fingerprint(work / "align" / (p["name"] + ".jsonl")) for p in plan["parts"])
         waves[work.name] = sha(dump(plan))
-    return dict(version=run.VERSION, alignment_policy=run.ALIGN_POLICY, waves=waves,
+    return dict(version=run.VERSION, alignment_policy=policies.pop(), waves=waves,
                 sources=sources, partial=False, counts=summary["counts"],
                 audio_map_sha256=summary["audio_map_sha256"],
                 multilingual_global=phases[0][1]["multilingual_global"])
