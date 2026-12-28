@@ -1,6 +1,6 @@
 # 整条对话重新切分 B 和 C
 
-**已完成切分推理**可在[合并四卡答案](resegment_share.md)后，从 Fourth 运行 `bash bc_realign/run_timestamp_day.sh`。它代办下文第 3～5 步，第 6 步换成[严格筛选](screen_sft.md)，单语核对整段，多语整段仅供参考，额外检查换语种边界。脚本默认用全新 v4 声学目录，已有 27B 切分可复用。旧版声学断点缺少边界检查，不能混用。
+**已完成切分推理**可在[合并四卡答案](resegment_share.md)后，从 Fourth 运行 `bash bc_realign/run_timestamp_day.sh --multilingual-global skip`。它执行下文第 3～5 步，第 6 步换成[严格筛选](screen_sft.md)。单语核对整段，多语省去整段参考推理，逐段识别并检查换语种边界。已有 27B 切分可复用。缺少边界检查的旧版声学断点不能混用，已有 `reference` 断点应沿用原模式续跑。
 
 顺序为 **合并 B/C → 全量切分 → 声学对齐 → 写回时间戳 → 恢复混音并合入 A**。包括原先判为 `no_split` 的行。只有第 4 步读取 WAV。前 3 步只处理文字，生成的新切点不带毫秒数。
 
@@ -118,11 +118,13 @@ head -n 3 datasets/1224/bc_resegmented_v3/failed.jsonl
 cd /data/yb/Code/OmniCommit/Fourth
 /data/yb/vens/bc_align/bin/python -u bc_realign/run.py align \
   datasets/1224/timestamp_bc_clean \
-  datasets/1224/bc_align_work_v3 \
+  datasets/1224/bc_align_work_v4 \
   --segmented datasets/1224/bc_resegmented_v3/segmented.jsonl \
   --asr-model /data/yb/models/Qwen3-ASR-1.7B \
   --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
-  --gpus 0,1,2,3,4,5,6,7 --batch-size 8 --shards 32 --workers 32
+  --gpus 0,1,2,3,4,5,6,7 --shards 256 --workers 32 \
+  --asr-batch-size 64 --align-batch-size 128 --audio-budget-seconds 1920 \
+  --batch-buffer 2 --prefetch-workers 4 --multilingual-global skip
 ```
 
 - **必须传 `--segmented` 才会用新切点。** 保留与它同目录的 `summary.json`。目录里的旧 `run.py segment` 不再执行。不要把上一步导出的 `failed.jsonl` 另行拼回。
@@ -133,19 +135,21 @@ cd /data/yb/Code/OmniCommit/Fourth
 
 #### 已有 mms-300m-1130-forced-aligner
 
-用下面这条对齐命令替代上面的第 4 步，前 3 步可以直接复用。已跑过其他对齐配置的工作目录不能混用，示例中的 `bc_align_work_v3` 需要是新目录或同配置断点。原来只安装过 Qwen 的环境先补装一次 uroman。
+用下面这条对齐命令替代上面的第 4 步，前 3 步可以直接复用。示例中的 `bc_align_work_v4` 需要是新目录或同配置断点。批量和预读可按[八卡吞吐与显存](screen_sft.md#八卡吞吐与显存)单独调整。原来只安装过 Qwen 的环境先补装一次 uroman。
 
 ```bash
 /data/yb/vens/bc_align/bin/python -m pip install uroman==1.3.1.1
 
 /data/yb/vens/bc_align/bin/python -u bc_realign/run.py align \
   datasets/1224/timestamp_bc_clean \
-  datasets/1224/bc_align_work_v3 \
+  datasets/1224/bc_align_work_v4 \
   --segmented datasets/1224/bc_resegmented_v3/segmented.jsonl \
   --asr-model /data/yb/models/Qwen3-ASR-1.7B \
   --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
   --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
-  --gpus 0,1,2,3,4,5,6,7 --batch-size 8 --shards 32 --workers 32
+  --gpus 0,1,2,3,4,5,6,7 --shards 256 --workers 32 \
+  --asr-batch-size 64 --align-batch-size 128 --audio-budget-seconds 1920 \
+  --batch-buffer 2 --prefetch-workers 4 --multilingual-global skip
 ```
 
 使用 [Hugging Face 版模型](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner/tree/main) 的目录，需包含 `config.json`、`preprocessor_config.json`、`vocab.json` 和 `model.safetensors`。模型卡标注 CC BY-NC 4.0，请先核对使用授权。启动时出现 `[CTC] 使用 MMS-300M` 表示通过配置检查。每个声学进程首次遇到相应语种时才加载权重。
@@ -156,9 +160,9 @@ cd /data/yb/Code/OmniCommit/Fourth
 
 ```bash
 python3 -u bc_realign/run.py finish \
-  datasets/1224/bc_align_work_v3 \
-  datasets/1224/bc_realigned_v3 --workers 32
-cat datasets/1224/bc_realigned_v3/report.md
+  datasets/1224/bc_align_work_v4 \
+  datasets/1224/bc_realigned_v4 --workers 32
+cat datasets/1224/bc_realigned_v4/report.md
 ```
 
 `summary.json` 的 `segment.mode` 应为 `precut`。成功行按照新短语重建 `timestamps`、`spans` 和对应标注，每片的起点取首字词起点，终点取末字词终点。`word_timestamps.jsonl` 中的 `merged_line` 可直接查回合并清单。对齐后依然超过 3000 ms 的片段、错字、切分失败或对齐不可靠等问题列在 `review/`。B/C 分组文件仍含待复核行，不直接训练。
@@ -168,11 +172,11 @@ cat datasets/1224/bc_realigned_v3/report.md
 ```bash
 python3 -u bc_realign/run.py publish \
   datasets/1224/timestamp_abc datasets/1224/timestamp_bc_clean \
-  datasets/1224/bc_realigned_v3 datasets/1224/bc_final_v3 --workers 32
-cat datasets/1224/bc_final_v3/summary.json
+  datasets/1224/bc_realigned_v4 datasets/1224/bc_final_v4 --workers 32
+cat datasets/1224/bc_final_v4/summary.json
 ```
 
-用 **`datasets/1224/bc_final_v3/timestamped.jsonl`** 继续 1 秒重铸。A 类保持原样，B/C 只取通过的行，原先加过背景音的录音恢复混音路径。未通过的原始 B/C 单独写入同目录的 `pending.jsonl`。核对 `timestamped_rows + pending_rows` 等于原 A+B+C 总行数。
+手动执行普通发布时，用 **`datasets/1224/bc_final_v4/timestamped.jsonl`** 继续 1 秒重铸。A 类保持原样，B/C 只取通过的行，原先加过背景音的录音恢复混音路径。未通过的原始 B/C 单独写入同目录的 `pending.jsonl`。核对 `timestamped_rows + pending_rows` 等于原 A+B+C 总行数。一键脚本改用严格筛选，主集位于 `datasets/1224/bc_screened_v4/timestamped.jsonl`。
 
 ### 怎样判断切得是否合适
 

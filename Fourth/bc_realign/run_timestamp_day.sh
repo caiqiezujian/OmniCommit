@@ -20,7 +20,8 @@ import sys
 
 sys.path.insert(0, str(Path.cwd()))
 from bc_realign import resegment as rs
-from bc_realign.run import dump, fingerprint, load, pin, sha
+from bc_realign.batching import BatchLimits, DEFAULT_BUDGET
+from bc_realign.run import dump, fingerprint, load, pin, positive, sha
 
 
 def options():
@@ -38,15 +39,24 @@ def options():
                           ("align-model", "/data/yb/models/Qwen3-ForcedAligner-0.6B"),
                           ("ctc-model", "/data/yb/models/mms-300m-1130-forced-aligner"),
                           ("gpus", "0,1,2,3,4,5,6,7"), ("workers", "32"), ("shards", "256"),
-                          ("batch-size", "32"), ("batch-buffer", "2"), ("prefetch-workers", "4"),
+                          ("batch-buffer", "2"), ("prefetch-workers", "4"),
                           ("max-span-ms", "2000")):
         key = name.upper().replace("-", "_")
         p.add_argument("--" + name, default=os.getenv(key, default), help=key)
+    p.add_argument("--batch-size", type=positive, default=os.getenv("BATCH_SIZE"),
+                   help="兼容旧命令，为未单独指定的 ASR 和对齐批次设置共同上限")
+    p.add_argument("--asr-batch-size", type=positive, default=os.getenv("ASR_BATCH_SIZE"),
+                   help="每卡每批 ASR 条数上限，未指定共同上限时取 64")
+    p.add_argument("--align-batch-size", type=positive, default=os.getenv("ALIGN_BATCH_SIZE"),
+                   help="每卡每批对齐条数上限，未指定共同上限时取 128")
+    p.add_argument("--audio-budget-seconds", type=positive, default=os.getenv("AUDIO_BUDGET_SECONDS", DEFAULT_BUDGET),
+                   help="每卡每批按最长音频补齐后的总秒数上限")
     p.add_argument("--multilingual-global", choices=["reference", "skip"],
                    default=os.getenv("MULTILINGUAL_GLOBAL", "reference"), help="多语整段 ASR")
     p.add_argument("--include-a", action=argparse.BooleanOptionalAction,
                    default=os.getenv("INCLUDE_A", "0") == "1", help="将结构合格 A 一并写入主集")
     a = p.parse_args()
+    a.limits = BatchLimits.from_args(a)
     base = a.data_dir or Path("datasets/1224")
     a.abc = a.abc or base / "timestamp_abc"
     a.prepared = a.prepared or base / "timestamp_bc_clean"
@@ -121,11 +131,14 @@ def main(a):
     workers = ["--workers", a.workers]
     print(f"[1/4] 恢复语义切分 {a.resegment_work} → {a.segmented_dir}")
     segmented = restore(a, workers)
-    print(f"[2/4] 逐片续跑 {a.align_work}，GPU {a.gpus}，批量 {a.batch_size}，多语整段 {a.multilingual_global}")
+    print(f"[2/4] 逐片续跑 {a.align_work}，GPU {a.gpus}，每卡 ASR 上限 {a.limits.asr}，"
+          f"对齐上限 {a.limits.align}，每批补齐预算 {a.limits.seconds} 秒，多语整段 {a.multilingual_global}")
     # 每次都由 align 核对原始清单、模型、策略和分片计划，齐全时不会启动模型。
     run("bc_realign/run.py", "align", a.prepared, a.align_work, "--segmented", segmented,
         "--asr-model", a.asr_model, "--align-model", a.align_model, "--ctc-model", a.ctc_model,
-        "--gpus", a.gpus, "--batch-size", a.batch_size, "--shards", a.shards,
+        "--gpus", a.gpus, "--shards", a.shards,
+        "--asr-batch-size", a.limits.asr, "--align-batch-size", a.limits.align,
+        "--audio-budget-seconds", a.limits.seconds,
         "--batch-buffer", a.batch_buffer, "--prefetch-workers", a.prefetch_workers,
         "--multilingual-global", a.multilingual_global, *workers)
     plan = a.align_work / "plan.json"

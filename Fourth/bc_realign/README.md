@@ -1,6 +1,6 @@
 # 重标 B/C，再按 ABC 原序合回训练主清单
 
-**已完成 27B 切分**时，先[合并两台机器的分片](resegment_share.md)，再用[八卡脚本](screen_sft.md)完成切分汇总、声学对齐、重标核验和严格筛选。从头准备可看 [B/C 全量重切](resegment.md)。下面第 2 节是旧的先对齐、再切分流程，两者不要混用。
+**已完成 27B 切分**时，先[合并两台机器的分片](resegment_share.md)。新任务从 Fourth 运行 `bash bc_realign/run_timestamp_day.sh --multilingual-global skip`，完成切分汇总、声学对齐、重标核验和严格筛选。已有断点沿用原识别模式。参见[八卡批量和显存设置](screen_sft.md#八卡吞吐与显存)。从头准备可看 [B/C 全量重切](resegment.md)。下面第 2 节是旧的先对齐、再切分流程，两者不要混用。
 
 **只做第一步的合并和分流**请先看 [partition.py 的说明和命令](partition.md)。这一阶段只读清单，用 CPU 按正文长度、内部标点、连续碎片和断词筛选候选，时间长度不参与判断。暂时不用启动下面的模型流程。
 
@@ -57,7 +57,8 @@ python3.11 -m venv /data/yb/vens/bc_align
   --asr-model /data/yb/models/Qwen3-ASR-1.7B \
   --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
   --ctc-model /data/yb/models/mms-1b-all \
-  --gpus 0,1,2,3 --batch-size 8 --shards 32
+  --gpus 0,1,2,3 --shards 32 --multilingual-global skip \
+  --asr-batch-size 64 --align-batch-size 128 --audio-budget-seconds 1920
 ```
 
 `--shards 32` 是 B 和 C 各自的分片数，独立于 GPU 数量。相对音频路径默认相对于原始全量清单的父目录，另有根目录时设置 `--audio-root`。可选 `--limit 100` 对每组前 100 条试跑，试跑请将工作目录和重标输出分别改成 `bc_work_trial`、`bc_realigned_trial`。试跑不会允许 publish，前 100 条也未必包含所有语种。

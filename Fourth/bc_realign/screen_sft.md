@@ -11,13 +11,15 @@ bash bc_realign/run_timestamp_day.sh \
   --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
   --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
   --gpus 0,1,2,3,4,5,6,7 --workers 32 --shards 256 \
-  --batch-size 32 --batch-buffer 2 --prefetch-workers 4 \
-  --multilingual-global reference
+  --asr-batch-size 64 --align-batch-size 128 --audio-budget-seconds 1920 \
+  --batch-buffer 2 --prefetch-workers 4 --multilingual-global skip
 cat datasets/1224/bc_realigned_v4/report.md
 cat datasets/1224/bc_screened_v4/summary.json
 ```
 
-以上为默认参数。运行 `bash bc_realign/run_timestamp_day.sh` 效果相同。脚本优先用 `/data/yb/vens/bc_align/bin/python`，找不到时用当前环境的 python3。可将 `--python /path/to/python` 放在首位。默认从 `datasets/1224` 读写，四步都会打印完整命令。
+新任务若沿用上述路径，直接运行 `bash bc_realign/run_timestamp_day.sh --multilingual-global skip` 即可。该选项省去多语录音的整段参考识别，仍核验每个语种区间及切换边界。省略该选项时保留原来的 `reference` 模式。**已有断点必须沿用开始时的模式**，跨模式请另指定 `--align-work`、`--realigned` 和 `--screened` 新目录，可复用已恢复的切点。
+
+脚本优先用 `/data/yb/vens/bc_align/bin/python`，找不到时用当前环境的 python3。可将 `--python /path/to/python` 放在首位。默认从 `datasets/1224` 读写，实际执行的每步都会打印完整命令。
 
 | 步骤 | 输入 | 结果 |
 |---|---|---|
@@ -26,9 +28,27 @@ cat datasets/1224/bc_screened_v4/summary.json
 | 3. 逐行核验 | 声学断点、原文、切点和路径映射 | `bc_realigned_v4` 中的重标、字词证据及复核原因 |
 | 4. 严格筛选 | `timestamp_abc`、干净音频映射和重标结果 | `bc_screened_v4` 中恢复混音路径后的分流清单 |
 
-若 v2 和 v3 都存在，明确传 `--resegment-work datasets/1224/bc_resegment_work_v2` 或实际使用的 v3 目录。旧版 27B 切分可以复用，旧版声学对齐没有切换核验，请使用新的声学工作目录。中断后原命令重跑，完整分片跳过，未完成分片从完整行续跑。显存紧张时可降为 `--batch-size 16`。同一断点可调整卡数、批量和预读，不可混用其他输入、分片规划或识别策略。
+若 v2 和 v3 都存在，明确传 `--resegment-work datasets/1224/bc_resegment_work_v2` 或实际使用的 v3 目录。旧版 27B 切分可以复用，缺少切换核验的旧版声学对齐请使用新的声学工作目录。中断后原命令重跑，完整分片跳过，未完成分片从最后一个完整行后续跑。同一断点可调整卡数、批量、音频预算和预读，不可混用其他输入、分片规划或识别策略。
 
-每卡一个进程，每组 B、C 最多各 256 片，按完成顺序动态领取。每卡预读下一批的 64 条，按音频长度组批，每次最多 32 条。预读线程数为每卡 4 个，设置 0 可关闭。全卡速度按本次新增的输入行计算，含异常行，不重复累计重试和复用行。预计时间只针对声学阶段。若希望 20 小时内处理 215 万条，需持续达到约 30 行/秒，另留时间给 CPU 汇总和筛选。
+## 八卡吞吐与显存
+
+每卡一个进程，B、C 最多各 256 片，空闲进程动态领取下一片。按长度组批时同时限制条数与音频时长。
+
+| 参数 | 每卡默认值 | 作用 |
+|---|---:|---|
+| `--asr-batch-size` | 64 | 一次 ASR 推理最多 64 条音频 |
+| `--align-batch-size` | 128 | 一次 Qwen 强制对齐最多 128 段 |
+| `--audio-budget-seconds` | 1920 | 两种推理分别用同一限额，按批内最长音频秒数乘以批内条数计算 |
+| `--batch-buffer` | 2 | 每轮准备 `max(ASR 上限 × 缓冲倍数, 对齐上限)` 条源录音，默认 128 条 |
+| `--prefetch-workers` | 4 | 每卡 4 个读音频线程，提前准备下一轮，设 0 关闭预读 |
+
+例如最长录音为 60 秒时，1920 秒预算最多容纳 32 条。若对齐窗口都在 10 秒以内，128 段最多占用 1280 秒。单条超过预算时单独处理，不截断音频。预算用于控制补齐后的输入规模，无法保证给定显存一定够用。旧命令 `--batch-size 16` 将两项上限都设为 16，追加 `--align-batch-size 32` 可单独把对齐上限调到 32。
+
+一键脚本也接受 `ASR_BATCH_SIZE`、`ALIGN_BATCH_SIZE`、`AUDIO_BUDGET_SECONDS`、`BATCH_BUFFER`、`PREFETCH_WORKERS` 和旧的 `BATCH_SIZE` 环境变量。同名命令行选项优先。只要单独指定某项上限，该项就优先于共用上限。
+
+模型推理遇到 CUDA 显存不足时，仅将失败批次对半拆开重试。进程按最长音频向上分到 1、2、4、8、16、32、64 秒等时长档。比如 GPU 3 的 ASR 在最长 25 秒的批次上显存不足，之后只降低该卡 ASR 在 32 秒档的批量上限。单条显存不足时，清理显存缓存后再试一次，仍失败的必要核验保留原行并记入 `review/oom.jsonl`，其他条目继续。多语整段参考识别失败只记入 `global_asr_issue`，不单独拦截该行。若频繁触发，可从原断点降低条数或秒数预算。模型加载失败或其他系统异常会报错停止，请修复后续跑。
+
+日志中的 `[性能 GPU ...]` 分开统计 ASR、Aligner 和 CTC 的批量均值、最大批量、处理音频秒数和耗时。各项统计覆盖上次打印以来的调用，耗时含失败尝试。显存为该进程启动以来的 PyTorch 分配峰值。全卡源音频秒/秒按本次完成的原录音时长计算，避免把多个局部窗口和重试重复计入。行速按本次新增行计算，包含异常行，不计复用行。预计时间只覆盖声学阶段。若希望 20 小时内处理 215 万条，需持续达到约 30 行/秒，另留时间给 CPU 汇总和筛选。
 
 ## 切换核验
 

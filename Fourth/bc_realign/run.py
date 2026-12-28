@@ -19,12 +19,13 @@ FOURTH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FOURTH))
 sys.path.insert(0, str(FOURTH / "Data-Scripts"))
 from merge_codeswitch_background import ordered
+from bc_realign.batching import BatchLimits, DEFAULT_BUDGET
 
 VERSION = 1
 ALIGN_POLICY = "switch_local_v1"
 ISSUES = ("text_mismatch", "language_mismatch", "switch_error", "alignment_failed", "abnormal_duration",
           "switch_edge", "switch_gap", "switch_probe_failed",
-          "long_segments", "invalid_source", "audio_error", "unsupported_language", "asr_failed",
+          "long_segments", "invalid_source", "audio_error", "unsupported_language", "asr_failed", "oom",
           "semantic_failed", "invalid_output")
 
 
@@ -289,23 +290,28 @@ class _Progress:
     def __init__(self, ctx, total, reused):
         self.total, self.reused = total, reused
         self.started = monotonic()
-        self.stats = ctx.Array("q", 2)
+        self.stats = ctx.Array("q", 3)
 
     def record(self, results):
         issues = sum(bool(r.get("issues") or r.get("error")) for r in results)
+        # Each input at most once, regardless of local ASR, alignment or retries.
+        source_ms = sum(r.get("duration_ms", 0) for r in results)
         with self.stats.get_lock():
             self.stats[0] += len(results)
             self.stats[1] += issues
+            self.stats[2] += source_ms
 
     def label(self):
-        fresh, flagged = self.stats[:]
+        fresh, flagged, source_ms = self.stats[:]
         done = self.reused + fresh
-        rate = fresh / max(monotonic() - self.started, 1e-6)
+        elapsed = max(monotonic() - self.started, 1e-6)
+        rate = fresh / elapsed
         eta = f"{max(0, self.total-done) / rate / 3600:.2f} 小时" if fresh else "待首批完成"
         if done == self.total:
             eta = "0 小时"
+        audio = f"，全卡源音频 {source_ms/1000/elapsed:.2f} 秒/秒" if source_ms else ""
         return (f"全卡进度 {done:,}/{self.total:,} 行，复用 {self.reused:,}，"
-                f"本次新增 {fresh:,}，其中异常 {flagged:,}，{rate:.2f} 行/s，预计剩余 {eta}")
+                f"本次新增 {fresh:,}，其中异常 {flagged:,}，{rate:.2f} 行/s，预计剩余 {eta}{audio}")
 
 
 def _claim(parts, counter):
@@ -362,7 +368,8 @@ def worker(args, plan, parts, devices, counter, progress):
 def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
     stage, work = args.command, args.work
     acoustic_step, precut = stage == "align", bool(plan.get("phrases"))
-    size = args.batch_size * (args.batch_buffer if acoustic_step else 1)
+    size = BatchLimits.from_args(args).buffer(args.batch_buffer) if acoustic_step else args.batch_size
+    metrics = getattr(model, "metrics", None) if acoustic_step else None
     if acoustic_step:
         from bc_realign import acoustic
 
@@ -372,6 +379,11 @@ def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
         if acoustic_step:
             ready = acoustic.prepare_rows(rows, plan["audio_root"], precut=precut, executor=readers)
         return rows, ready
+
+    def log_progress(message):
+        print(f"[{stage} {devices}] {message}，{progress.label()}", flush=True)
+        if metrics is not None:
+            print(f"[性能 GPU {devices}] {metrics.label()}", flush=True)
 
     for part in parts:
         name = part["name"] + ".jsonl"
@@ -387,7 +399,7 @@ def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
             stream.seek(start)
             done = resume(stream, writer, end)
             print(f"[{stage} {devices}] {name} 复用 {done:,} 行", flush=True)
-            tick = monotonic()
+            tick, reported = monotonic(), done
             for batch, (rows, prepared) in _prefetched(batches(stream, end, size), prepare, prefetch):
                 if acoustic_step:
                     results = acoustic.align_rows(rows, model, plan["audio_root"], args.similarity,
@@ -404,10 +416,13 @@ def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
                 progress.record(results)
                 done += len(batch)
                 if monotonic() - tick > 30:
-                    print(f"[{stage} {devices}] {name} 已写 {done:,} 行，{progress.label()}", flush=True)
-                    tick = monotonic()
+                    log_progress(f"{name} 已写 {done:,} 行")
+                    tick, reported = monotonic(), done
         partial.rename(output)
-        print(f"[{stage} {devices}] 完成 {name} {done:,} 行，{progress.label()}", flush=True)
+        if reported < done:
+            log_progress(f"完成 {name} {done:,} 行")
+        else:
+            print(f"[{stage} {devices}] 完成 {name} {done:,} 行，{progress.label()}", flush=True)
 
 
 def launch(args, plan):
@@ -424,6 +439,11 @@ def launch(args, plan):
     if not pending:
         print("[断点] 所有分片已完成")
         return
+    if args.command == "align":
+        limits = BatchLimits.from_args(args)
+        print(f"[声学配置] 每卡 ASR ≤{limits.asr}，Aligner ≤{limits.align}，"
+              f"每批补齐音频预算 {limits.seconds}s，读取 {limits.buffer(args.batch_buffer)} 条/组，"
+              f"预读 {args.prefetch_workers} 线程，多语整段 {args.multilingual_global}，CUDA OOM 自动减半", flush=True)
     print(f"[{args.command}] 动态领取剩余 {len(pending)}/{len(plan['parts'])} 片，设备 {groups}，"
           f"共 {total:,} 行，断点 {reused:,} 行", flush=True)
     ctx = mp.get_context("spawn")
@@ -733,7 +753,12 @@ def main(argv=None):
     align.add_argument("--prefetch-workers", type=nonnegative, default=4,
                        help="每卡读取音频的线程数，0 关闭下一批预读")
     align.add_argument("--batch-buffer", type=positive, default=2,
-                       help="每次准备 batch-size 的几倍录音，供按长度组批，不提高单次模型调用上限")
+                       help="准备 ASR 批量的几倍录音，至少覆盖一个 Aligner 批次")
+    align.add_argument("--batch-size", type=positive, help="兼容旧参数，为未单独指定批量的两个模型设置共同上限")
+    align.add_argument("--asr-batch-size", type=positive, help="每卡 Qwen3-ASR 每批上限，默认 64")
+    align.add_argument("--align-batch-size", type=positive, help="每卡 Qwen3-ForcedAligner 每批上限，默认 128")
+    align.add_argument("--audio-budget-seconds", type=positive, default=DEFAULT_BUDGET,
+                       help="每次调用最长音频秒数乘以批量的上限，默认 1920，超长单条独立处理")
     align.add_argument("--asr-model", type=Path, required=True)
     align.add_argument("--align-model", type=Path, required=True)
     align.add_argument("--ctc-model", type=Path)
@@ -749,9 +774,9 @@ def main(argv=None):
     method.add_argument("--model", type=Path)
     method.add_argument("--rules-only", action="store_true")
     segment.add_argument("--tp", type=positive, default=1)
-    for cmd, size in ((align, 8), (segment, 32)):
+    segment.add_argument("--batch-size", type=positive, default=32)
+    for cmd in (align, segment):
         cmd.add_argument("--gpus", default="0", help="例如 0,1,2,3 或 cpu")
-        cmd.add_argument("--batch-size", type=positive, default=size)
     check = cmds.add_parser("finish", help="汇总时间戳、重建 spans 并导出异常")
     check.add_argument("work", type=Path)
     check.add_argument("output", type=Path)

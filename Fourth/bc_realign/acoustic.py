@@ -11,9 +11,10 @@ import unicodedata
 import numpy as np
 
 from . import records, ctc
+from .batching import RATE, BatchLimits, ExhaustedOOM, Stage, audio_batches as _audio_batches
 from .boundary import LOCAL_PAD_MS, inspect_switches
+from .performance import Performance
 
-RATE = 16000
 QWEN = dict(zh="Chinese", yue="Cantonese", en="English", fr="French", de="German",
             it="Italian", ja="Japanese", ko="Korean", pt="Portuguese", ru="Russian", es="Spanish")
 NAMES = {**QWEN, **dict(ar="Arabic", th="Thai", vi="Vietnamese", id="Indonesian", tr="Turkish",
@@ -61,41 +62,6 @@ def _milliseconds(seconds):
     return round(seconds * 1000)
 
 
-def _batched(items, fn, size):
-    """Isolate malformed inputs, but surface installation, memory and engine errors."""
-    def call(part):
-        try:
-            out = fn(part)
-            if len(out) != len(part):
-                raise RuntimeError("model returned the wrong number of results")
-            return out
-        except (IndexError, ValueError, OverflowError) as exc:
-            if len(part) == 1:
-                return [ValueError(str(exc))]
-            mid = len(part) // 2
-            return call(part[:mid]) + call(part[mid:])
-
-    return [x for i in range(0, len(items), size) for x in call(items[i:i + size])]
-
-
-def _audio_batches(items, fn, size, samples, budget=960 * RATE):
-    """Bucket by actual duration and scatter back. Cap padded audio per model call."""
-    lengths = [samples(item) for item in items]
-    if not items or (len(items) <= size and max(lengths) * len(items) <= budget):
-        return _batched(items, fn, size)
-    order = sorted(range(len(items)), key=lengths.__getitem__, reverse=True)
-    out = [None] * len(items)
-    start = 0
-    while start < len(order):
-        width = max(1, min(size, budget // max(1, lengths[order[start]])))
-        ids = order[start:start + width]
-        values = _batched([items[i] for i in ids], fn, size)
-        for i, value in zip(ids, values):
-            out[i] = value
-        start += len(ids)
-    return out
-
-
 class Models:
     def __init__(self, args, device):
         import torch
@@ -106,10 +72,15 @@ class Models:
             torch.cuda.set_device(0)
         dtype = torch.float32 if device == "cpu" else (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
-        self.batch_size = args.batch_size
+        self.limits = BatchLimits.from_args(args)
+        self.budget = self.limits.seconds * RATE
+        self.metrics = Performance(device, torch)
+        self.asr_stage = Stage("ASR", self.metrics)
+        self.align_stage = Stage("Aligner", self.metrics)
+        self.ctc_stage = Stage("CTC", self.metrics)
         options = dict(dtype=dtype, device_map=device, local_files_only=True)
         self.asr = Qwen3ASRModel.from_pretrained(str(args.asr_model), **options,
-                    max_inference_batch_size=self.batch_size, max_new_tokens=2048)
+                    max_inference_batch_size=self.limits.asr, max_new_tokens=2048)
         self.fa = Qwen3ForcedAligner.from_pretrained(str(args.align_model), **options)
         self.fa.aligner_processor.fix_timestamp = _raw_times
         self.ctc = ctc.CTCAligner(str(args.ctc_model), device) if args.ctc_model else None
@@ -118,7 +89,7 @@ class Models:
         def infer(part):
             rows = self.asr.transcribe(audio=[(x, RATE) for x in part], language=None)
             return [(r.language or "", r.text or "") for r in rows]
-        return _audio_batches(wavs, infer, self.batch_size, len)
+        return _audio_batches(wavs, infer, self.limits.asr, len, self.budget, stage=self.asr_stage)
 
     def align(self, batch):
         def infer(part):
@@ -127,21 +98,29 @@ class Models:
                                  language=[QWEN[lang] for _, _, lang in part])
             return [[dict(text=w.text, start_ms=_milliseconds(w.start_time),
                           end_ms=_milliseconds(w.end_time)) for w in row.items] for row in rows]
+        def infer_ctc(part):
+            # The MMS backend is single-clip. Share OOM isolation and timing.
+            samples, text, lang = part[0]
+            try:
+                return [self.ctc.align(samples, text, lang)]
+            except (ValueError, OSError, KeyError) as exc:
+                raise ValueError(f"{lang} CTC: {exc}") from exc
+
         qids = [i for i, (_, _, lang) in enumerate(batch) if lang in QWEN]
         out = [None] * len(batch)
-        predictions = _audio_batches([batch[i] for i in qids], infer, self.batch_size,
-                                     lambda item: len(item[0]))
+        predictions = _audio_batches([batch[i] for i in qids], infer, self.limits.align,
+                                     lambda item: len(item[0]), self.budget, stage=self.align_stage)
         for i, value in zip(qids, predictions):
             out[i] = value
-        for i in sorted(set(range(len(batch))) - set(qids), key=lambda i: batch[i][2]):
-            x, text, lang = batch[i]
+        cids = sorted((i for i, (_, _, lang) in enumerate(batch) if lang not in QWEN),
+                      key=lambda i: batch[i][2])
+        for i in cids:
+            lang = batch[i][2]
             if not self.ctc or not ctc.supports(lang):
                 out[i] = ValueError(f"no local CTC aligner configured for {lang}")
                 continue
-            try:
-                out[i] = self.ctc.align(x, text, lang)
-            except (ValueError, OSError, KeyError) as exc:
-                out[i] = ValueError(f"{lang} CTC: {exc}")
+            out[i], = _audio_batches([batch[i]], infer_ctc, 1, lambda item: len(item[0]),
+                                     self.budget, stage=self.ctc_stage)
         return out
 
 
@@ -185,6 +164,8 @@ def score(expected, actual):
 
 
 def evidence(units, prediction, threshold, local):
+    if isinstance(prediction, ExhaustedOOM):
+        return dict(error=str(prediction)), "oom"
     if isinstance(prediction, ValueError):
         return dict(error=str(prediction)), "asr_failed"
     language, hypothesis = prediction
@@ -311,6 +292,9 @@ class Run:
 
     def accept(self, raw):
         self.parts = self.check = self.problem = None
+        if isinstance(raw, ExhaustedOOM):
+            self.problem = ("oom", str(raw))
+            return
         a, b = self.window
         try:
             parts = project_run(self.units, raw, a, b)
@@ -378,7 +362,7 @@ def _predict_runs(models, groups, threshold, pad, retry):
     queue, requests = [], []
     for runs in groups.values():
         for r in runs:
-            if retry and not r.problem:
+            if retry and (not r.problem or r.problem[0] == "oom"):
                 continue
             request = r.request(pad if len(runs) > 1 else None)
             if not RATE // 25 <= len(request[0]) <= 90 * RATE:
@@ -443,7 +427,7 @@ def _check_switches(models, groups, out):
         probe = dict(interval_ms=window)
         if isinstance(hyp, ValueError):
             probe.update(error=str(hyp))
-            report["issues"].append("switch_probe_failed")
+            report["issues"].append("oom" if isinstance(hyp, ExhaustedOOM) else "switch_probe_failed")
         else:
             language, text = hyp
             probe.update(language=language, text=text)
@@ -537,7 +521,8 @@ def align_rows(rows, models, root, threshold=0.80, *, precut=False, prepared=Non
     _predict_runs(models, groups, threshold, 640, False)
     retry = {}
     for i, runs in groups.items():
-        if len(runs) > 1 and any(r.problem for r in runs):
+        if len(runs) > 1 and any(r.problem for r in runs) and not any(
+                r.problem and r.problem[0] == "oom" for r in runs):
             out[i]["first_attempt"] = [r.audit() for r in runs if r.problem]
             retry[i] = runs
     _predict_runs(models, retry, threshold, 1600, True)
