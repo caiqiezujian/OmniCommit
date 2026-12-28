@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_bc_switch_policy import LOCAL, Models, finish, samples, source, word
+from test_bc_switch_policy import LOCAL, PARTS, Models, finish, samples, source, word
 from bc_realign import acoustic as ac, phrase_timing, quality, screen_sft
 
 
@@ -139,3 +139,122 @@ def test_repair_never_crosses_a_speaker_switch():
     b.accept([word("行", 399, 800)], _fix)
     ac._verify_neighbors([a, b])
     assert a.problem[0] == b.problem[0] == "switch_error"
+
+
+def test_bounded_shared_interval_preserves_real_phrase_end_and_saves_raw_observations():
+    pairs = [(53260, 53980), (53980, 54060), (54060, 54540), (54540, 54940), (54540, 55420)]
+    raw = [word(t, a, b) for t, (a, b) in zip("abcde", pairs)]
+    with pytest.raises(ValueError, match="54940 -> 54540"):
+        ac.project_run([dict(text="a b c d e.")], raw, 0, 56000, fix=_fix)
+    trace = []
+    out, = ac.project_run([dict(text="a b c d e.")], raw, 0, 56000, fix=_fix, trace=trace, bounded=True)
+    assert out[-1] == word("d e.", 54540, 55420)
+    assert "".join(w["text"] for w in out) == "a b c d e."
+    assert trace[0]["shared_pairs"] == trace[0]["joined"] == 1
+    assert trace[0]["raw"][-2:] == [["d", 54540, 54940], ["e", 54540, 55420]]
+
+
+@pytest.mark.parametrize("pairs,reason", [
+    ([(0, 480), (480, 800), (400, 880)], "large_reversal"),
+    ([(100, 800), (100, 640)], "large_reversal"),
+    ([(0, 400), (0, 1200)], "large_reversal"),
+    ([(0, 400), (0, 880), (560, 1040)], "large_reversal"),
+    ([(0, 400), (0, 880), (880, 2080)], "large_reversal"),
+    ([(7200, 7200), (7440, 7680), (7680, 8080)], "zero_isolated"),
+    ([(12210, 12210), (11890, 12130)], "no_anchor"),
+    ([(42990, 43310), (43150, 43230), (43310, 43470), (43470, 43550), (44030, 46000)],
+     "out_of_range"),
+])
+def test_v3_no_invented_boundary_or_hidden_held_word(pairs, reason):
+    trace = []
+    with pytest.raises(ValueError):
+        ac.project_run([dict(text="a"*len(pairs))], [word("a", a, b) for a, b in pairs],
+                       0, 45000, fix=_fix, trace=trace, bounded=True)
+    assert trace[0]["rejected"] == reason
+
+
+def test_v3_does_not_merge_across_phrase_even_if_native_check_accepts():
+    with pytest.raises(ValueError, match="overlap with previous phrase"):
+        ac.project_run([dict(text="a"), dict(text="bc")],
+                       [word("a", 0, 3120), word("b", 2880, 3120), word("c", 3120, 3520)],
+                       0, 3900, fix=_fix, bounded=True)
+
+
+class JointModels(Models):
+    bounded = True
+    timestamp_fix = staticmethod(_fix)
+
+    def align_joint(self, batch):
+        (wav, phrases, duration), = batch
+        assert self.clip(wav) == (0, 5000) and duration == 5000
+        assert phrases == [(p[0], lang) for p, lang in zip(PARTS, ("Chinese", "Korean", "Chinese"))]
+        return [([[word(t, a, b)] for t, a, b, *_ in PARTS], dict(valid=True))]
+
+
+def test_joint_alignment_retains_language_switch_asr_and_sft_mapping(samples):
+    row, job = source()
+    model = JointModels([LOCAL])
+    ev, = ac.align_rows([job], model, ".", precut=True, global_mode="skip")
+    assert not model.aligned and ev["issues"] == []
+    assert model.recognized == [[(20, 1830), (2020, 2980), (3340, 4930)]]
+    assert all(run["window_ms"] == (0, 5000) and run["joint"] for run in ev["runs"])
+    assert len(ev["switches"]) == 2 and "first_attempt" not in ev
+    status, out, audit, _, _ = finish(row, job, ev)
+    assert status["ok"] and screen_sft.assess("B", 1, out, audit, True, 2000) == (["ko", "zh"], None)
+    stats = quality.Stats(1, False)
+    stats.add(dict(job, original_line=11), ev)
+    assert stats.timing["joint_direct_rows"] == stats.timing["native_valid_rows"] == 1
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_joint_retry_only_the_unverified_owner_in_a_bounded_window(samples, repair):
+    _, job = source()
+    mismatch = ("Chinese", "请稍等")
+    model = JointModels([[LOCAL[0], mismatch, LOCAL[2]], [LOCAL[1] if repair else mismatch]])
+    ev, = ac.align_rows([job], model, ".", precut=True, global_mode="skip")
+    assert model.aligned == [[("ko", 1750, 3420)]]
+    assert ev["issues"] == ([] if repair else ["language_mismatch"])
+    assert ev["first_attempt"][0]["joint"]
+    assert ev["runs"][1]["uncapped_window_ms"] == (500, 4500)
+    assert "joint" not in ev["runs"][1]
+    assert ("words" in ev) is repair
+    stats = quality.Stats(1, False)
+    stats.add(dict(job, original_line=11), ev)
+    assert stats.timing["guarded_runs"] == stats.timing["retried_rows"] == 1
+    assert stats.timing["native_only_rows"] == int(not repair)
+    assert stats.timing["joint_passed_rows"] == int(repair)
+    assert stats.timing["joint_direct_rows"] == 0
+    assert "整条对齐 1 行" in quality.markdown(stats, "pilot", True)
+
+
+@pytest.mark.parametrize("tag", ["overlap", "suspected_overlap"])
+def test_v3_known_overlap_uses_local_alignment_and_rejects_cut_at_crop_edge(samples, tag):
+    _, job = source()
+    model = JointModels([[LOCAL[0], ("Chinese", "请稍等"), LOCAL[2]]])
+    predict = model.align
+
+    def touches_edge(requests):
+        result = predict(requests)
+        if len(requests) == 1:
+            result[0][0]["start_ms"] = 0
+        return result
+
+    model.align = touches_edge
+    ev, = ac.align_rows([dict(job, **{tag: True})], model, ".", precut=True, global_mode="skip")
+    assert model.aligned[0][1] == ("ko", 1460, 3540)
+    assert model.aligned[1] == [("ko", 1750, 3420)]
+    assert "joint_check" not in ev
+    assert ev["issues"] == ["switch_error"] and "words" not in ev
+
+
+def test_v3_does_not_force_unordered_or_ctc_runs_onto_one_clock():
+    def run(a, b, lang):
+        return ac.Run(0, 0, [dict(lang=lang, start_ms=a, end_ms=b)], None, 5000)
+
+    first = run(0, 2200, "zh")
+    first.window = first.search(640)
+    assert not ac._joint_eligible({}, [first, run(2100, 2900, "ko")])
+    assert not ac._joint_eligible({}, [first, run(2200, 2900, "th")])
+    assert ac._bounded_retry([first, run(2100, 2900, "ko")], 0, 1600) == first.window
+    first.duration = 90001
+    assert not ac._joint_eligible({}, [first, run(2300, 2900, "ko")])

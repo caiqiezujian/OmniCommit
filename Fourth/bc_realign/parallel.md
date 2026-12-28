@@ -541,7 +541,7 @@ cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/pilot &&
 cat comparison.md latest.md
 ```
 
-先比较同一批的声学通过数、`alignment_failed`、`switch_error`、`switch_edge` 和长短语分布。`comparison.json` 中的 `regressed_merged_lines` 列出原通过现失败的行号。报告的异常原因可重叠。建议先检查这批结果，若通过率依然很低或换语种边界出现明显问题，先保留报告排查。
+先比较同一批的声学通过数、`alignment_failed`、`switch_error`、`switch_edge` 和长短语分布。`comparison.json` 中的 `regressed_merged_lines` 列出原通过现失败的行号。报告的异常原因可重叠。若通过率依然很低或换语种边界出现明显问题，先保留结果，跳到 9.6 做同批对照，暂停 9.3 的全量命令。
 
 抽查一条校正后通过的样例，用 `raw` 对照 `applied_ms`。时间均为整条音频上的毫秒，`unit` 从该说话段的 1 开始。
 
@@ -607,7 +607,50 @@ ls -lh screened/timestamped.jsonl
 
 ### 9.5 新的时间校正规则
 
-- 双机流程的 `first` 与 `finish` 使用相同的 `qwen_phrase_v2` 策略。先核对字词是否逐个短语覆盖原文。干净结果保持原样。MMS 和旧版独立标注入口沿用严格检查。
+- 双机流程的 `first` 与 `finish` 默认使用相同的 `qwen_phrase_v2` 策略。先核对字词是否逐个短语覆盖原文。干净结果保持原样。MMS 和旧版独立标注入口沿用严格检查。
 - 仅对有异常的 Qwen 短语调用当前安装版本的 `fix_timestamp`。单个端点移动上限 160 ms，仅采纳已有时间点。相邻短语同一说话段内重叠不超过 80 ms 时，可将后一短语的起点移到前一短语终点。每个短语的结束时间保持不变。
 - 连续最多两个零时长字词可以和同一短语内距离不超过 160 ms 的有时长字词合并。不跨短语借字，不跨换人、换语种边界修补。不按字数均分时间。
 - 越界、严重倒退、整段缺少有效时间、需要插值的情况仍会被拦下。多段录音沿用原有扩大窗口重试及局部 ASR、切换边界和间隔检查。重建与 SFT 筛选继续要求最终时间严格有效。
+
+### 9.6 V2 试跑后，用同一批录音测试整条对齐
+
+在八卡宿主机更新代码，继续使用 `Subtitle_yb`。保留 `bc_parallel` 的快照与已核验短语、`bc_parallel_v2` 的试跑结果以及四卡的补跑包。无需重新切分。`--pilot-reference` 按 V2 的试跑计划和已写完的分片确定录音及对照数据，`--reuse-from` 仍指向最初持有短语的目录。只向独立的 `bc_parallel_v3` 写入。
+
+```bash
+cd /data/yb/Code/OmniCommit &&
+git switch main &&
+git pull --ff-only origin main
+```
+
+```bash
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py first \
+  --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
+  --pilot-reference /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
+  --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v3 \
+  --alignment-policy qwen_bounded_v3 \
+  --gpus 0,1,2,3,4,5,6,7 --workers 32 \
+  --asr-batch-size 64 --align-batch-size 128 --audio-budget-seconds 1920 \
+  --pilot-rows 1024
+```
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v3/reports/pilot &&
+cat comparison.md latest.md
+```
+
+这一命令只跑试验，处理完即退出。检查 `comparison.md` 里的参照目录和旧版数字是否和 9.2 的新版结果一致。按实际进入声学检查的行数计算通过率，切分或源数据异常单列。统计分为三层。
+
+1. **整条对齐。** 对不超过 90 秒、说话段按顺序排列且所有语言均支持 Qwen 的多段录音，逐短语按各自语言分词，只送一次整条音频。依原切点和词数回填说话人及语种。命中 overlap 索引、标有疑似交叠、旧说话段时间交叉或依赖 MMS 的录音继续分窗。未提供索引时只能依赖记录中已有的交叠线索。
+2. **旧 TTS 时间检查。** 另用同一次整条预测模拟旧脚本的原生 `fix_timestamp`、字词时间和短语首尾检查。单个字词允许零时长，结尾允许最多 80 ms 越界并裁回，短语必须有正时长。报告记录移动幅度和 1 秒提交轮改变。这个数字只反映时间结构，不能代替声学复核。旧脚本面向中文单人 TTS，试验使用 B/C 原语种及原短语。
+3. **最终声学检查。** 校正仍限同一归属和短语。只有孤立相邻的两个正时长词，起点有序、终点递增、重叠超过 160 ms、合计区间不超过 1 秒且不会掩盖首词滞留时，才可保留共同的观测区间。原值保存在 `timing.raw`。整条对齐结果偏离原段范围超过 1.6 秒会触发局部复核。局部 ASR、语种、句首尾和间隙继续检查。一段不合格时只重试可疑段，Qwen 重试窗口尽量止于相邻说话段的旧提示边界，绝不用提示时间填充预测。换人和换语种之间不合并字词。
+
+`comparison.json` 的 `regressed_merged_lines` 记录原来通过、这次失败的录音。`examples.jsonl` 中可按 `native_valid_but_rejected`、`native_changed_commit`、`joint_error`、`shared_interval_passed` 和 `bounded_retry_passed` 抽查。先核对短切换、交叠、时间校正和退化样例。若整条对齐本身大量报错，先查看 `joint_check.error`。真实音质与边界准确性需要抽听。
+
+当试验质量确认可以继续时，首批命令同时移除 `--pilot-reference` 和 `--pilot-rows`，保留 `--reuse-from`、`--root` 和 `--alignment-policy qwen_bounded_v3`。续跑可复用新试验断点。后续 `finish` 同样使用 V3 目录和策略，四卡回传路径保持不变。不可在同一工作目录内切换策略。
+
+测吞吐时另外选独立目录和足够多的源录音，避免复用断点或只测到模型启动。建议先在同一批录音上比较 `64 / 128 / 1920` 和 `96 / 192 / 2880`，三个值依次为 ASR 上限、Aligner 上限和填充后音频秒数预算。八卡宿主机可另开终端查看利用率。
+
+```bash
+nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total,power.draw --format=csv -l 2
+```

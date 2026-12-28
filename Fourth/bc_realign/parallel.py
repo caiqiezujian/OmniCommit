@@ -28,8 +28,11 @@ def options(argv):
             continue
         cmd.add_argument("--prepared", type=Path, help="B/C 干声目录，默认 timestamp_bc_clean")
         cmd.add_argument("--reuse-from", type=Path, help="只读复用旧任务 snapshot 和 first/phrases，输出到独立 --root")
+        cmd.add_argument("--alignment-policy", choices=(phrase_timing.POLICY, phrase_timing.BOUNDED),
+                         default=phrase_timing.POLICY, help="V3 按短语分语种编码，优先整条对齐，局部重试限制扩窗")
         if name == "first":
             cmd.add_argument("--pilot-rows", type=run.positive, help="在旧声学断点同一批录音上对照试跑后退出")
+            cmd.add_argument("--pilot-reference", type=Path, help="对照另一工作目录中已完成的同批试跑")
         cmd.add_argument("--overlap-index", type=Path, help="可选的 overlap_bc/index.tsv")
         cmd.add_argument("--report-every", type=run.positive, default=10000, help="按已写入的完整行出报告")
         cmd.add_argument("--asr-model", type=Path, default=Path("/data/yb/models/Qwen3-ASR-1.7B"))
@@ -66,8 +69,14 @@ def options(argv):
             parser.error("--reuse-from 与 --root 需要两个独立目录，如 bc_parallel 和 bc_parallel_v2")
         if getattr(args, "pilot_rows", None) and not args.reuse_from:
             parser.error("--pilot-rows 需要 --reuse-from 指向已暂停的旧任务")
+        if getattr(args, "pilot_reference", None):
+            args.pilot_reference = args.pilot_reference.resolve()
+            if not args.pilot_rows:
+                parser.error("--pilot-reference 仅与 --pilot-rows 一起使用")
+            if (args.root == args.pilot_reference or args.root in args.pilot_reference.parents
+                    or args.pilot_reference in args.root.parents):
+                parser.error("--pilot-reference 和 --root 必须指向独立目录")
         args.snapshot = (args.reuse_from or args.root) / "snapshot"
-        args.alignment_policy = phrase_timing.POLICY
         args.prepared = (args.prepared or base / "timestamp_bc_clean").resolve()
         if args.overlap_index is None:
             default = base / "overlap_bc/index.tsv"
@@ -196,7 +205,7 @@ def main(argv=None):
                 print("[四卡] 已无待推理行，无需传包")
             return info
         if (root / "settings.json").is_file() and load(root / "settings.json").get("policy") != args.alignment_policy:
-            raise ValueError("检测到旧声学策略，请用 --reuse-from 指定旧目录，--root 指定新目录，保留原断点")
+            raise ValueError("检测到旧声学策略，请核对 --alignment-policy，切换策略时用独立 --root 保留原断点")
         info = handoff.snapshot_info(args.snapshot)
         print(f"[声学策略] {args.alignment_policy}，交接快照 {args.snapshot}，新结果 {root}", flush=True)
         print(f"[Overlap 目录索引] {args.overlap_index or '未提供，只另外统计旧标注交叠线索'}", flush=True)

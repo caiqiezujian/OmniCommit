@@ -6,10 +6,12 @@ uniformly over audio or borrow timestamps across a speaker/language change.
 from __future__ import annotations
 
 POLICY = "qwen_phrase_v2"
+BOUNDED = "qwen_bounded_v3"
 MAX_MOVE_MS = 160
 MAX_JOIN_MS = 160
 MAX_BOUNDARY_OVERLAP_MS = 80
 MAX_ZERO_CHAIN = 2
+MAX_SHARED_MS = 1000
 
 
 class Rejected(ValueError):
@@ -87,7 +89,34 @@ def _correct(words, previous, fix):
     return _join_zero(fixed)
 
 
-def reconcile(groups, left, right, fix, trace):
+def _shared_intervals(words):
+    """Join an overlapping pair with ordered onsets AND ordered offsets.
+
+    Preserve its observed outer interval. Never infer the internal cut, join
+    across a phrase boundary, hide a backward onset, or conceal a held word.
+    The latter is checked by screen_sft on the first word's commit turn.
+    """
+    out = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if i + 1 < len(words):
+            n = words[i+1]
+            a, b = w["start_ms"], w["end_ms"]
+            c, d = n["start_ms"], n["end_ms"]
+            if (a <= c < b < d and b-c > MAX_MOVE_MS and d-a <= MAX_SHARED_MS
+                    and (i == 0 or words[i-1]["end_ms"] <= a)
+                    and (i+2 == len(words) or d <= words[i+2]["start_ms"])
+                    and (i > 0 or (words[-1]["end_ms"]+999)//1000 - (b+999)//1000 < 2)):
+                out.append(dict(w, text=w["text"] + n["text"], end_ms=d))
+                i += 2
+                continue
+        out.append(w)
+        i += 1
+    return out
+
+
+def reconcile(groups, left, right, fix, trace, *, bounded=False):
     """Apply a local repair only to affected phrases. Retain original values for audit."""
     previous = left
     result = []
@@ -112,7 +141,10 @@ def reconcile(groups, left, right, fix, trace):
             try:
                 if "out_of_range" in flags:
                     raise Rejected("out_of_range", f"outside search window {left}..{right} ms")
-                fixed = _correct(words, previous, fix)
+                candidates = _shared_intervals(words) if bounded else words
+                fixed = _correct(candidates, previous, fix)
+                if len(candidates) != len(words):
+                    entry["shared_pairs"] = len(words) - len(candidates)
                 cursor = previous
                 for w in fixed:
                     if not cursor <= w["start_ms"] < w["end_ms"] <= right:

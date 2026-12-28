@@ -399,6 +399,62 @@ def test_pilot_matches_eight_shard_prefixes_and_accounts_for_every_row(tmp_path,
             assert run.resume(original, checkpoint, part["end"]) == 128
             assert original.tell() < part["end"]
 
+    # Changing the live baseline cannot change the 1024 sealed V2 recordings.
+    for path in (first / "align").glob("*.partial"):
+        path.write_bytes(b"unavailable")
+    v3 = tmp_path / "bc_parallel_v3"
+    cfg = parallel.options(["first", "--reuse-from", str(old), "--root", str(v3), "--pilot-rows", "1024",
+                            "--pilot-reference", str(new), "--alignment-policy", "qwen_bounded_v3"])
+    cfg.work = v3 / "first"
+    cfg.work.mkdir(parents=True)
+    next_data = pilot.compare(cfg, dict(plan, alignment_policy=cfg.alignment_policy), dict(overlap_index=False))
+    assert next_data["before"] == data["after"]
+    assert next_data["transitions"] == dict(not_aligned=1, failed_both=1, passed_both=1022)
+    assert load(v3 / "pilot/plan.json")["parts"] == load(new / "pilot/plan.json")["parts"]
+    assert load(v3 / "pilot/plan.json")["reference"]["root"] == str(new)
+    assert run._workload(dict(plan, partial=True, prepared=str(src)), cfg.work / "align")[1:] == (1600, 1024)
+    with pytest.raises(ValueError, match="similarity"):
+        pilot.compare(cfg, dict(plan, similarity=.93), dict(overlap_index=False))
+    with (new / "pilot/align" / (parts[0]["name"] + ".jsonl")).open("ab") as f:
+        f.write(b"extra row\n")
+    with pytest.raises(ValueError, match="多余行"):
+        pilot.compare(cfg, plan, dict(overlap_index=False))
+
+
+def test_v3_reference_requires_isolated_roots_and_pilot(tmp_path):
+    old, source, new = (tmp_path / name for name in ("original", "source", "next"))
+    args = ["first", "--reuse-from", str(old), "--pilot-reference", str(source)]
+    with pytest.raises(SystemExit):
+        parallel.options([*args, "--root", str(new)])
+    for invalid in [source, source / "trial", tmp_path]:
+        with pytest.raises(SystemExit):
+            parallel.options([*args, "--root", str(invalid), "--pilot-rows", "1024"])
+
+
+def test_v3_first_resume_and_finish_with_v2_sealed_comparison(flow, tmp_path, monkeypatch):
+    from bc_realign import phrase_timing
+
+    args, root, _, _ = _setup(flow, tmp_path, monkeypatch, closed=True)
+    v2, v3 = tmp_path / "bc_parallel_v2", tmp_path / "bc_parallel_v3"
+    parallel.main(["first", *args])
+    common = [*args, "--reuse-from", str(root)]
+    v2_data = parallel.main(["first", *common, "--root", str(v2), "--pilot-rows", "1024"])
+    previous = {p: p.read_bytes() for d in (root, v2) for p in d.rglob("*") if p.is_file()}
+    target = [*common, "--root", str(v3), "--alignment-policy", phrase_timing.BOUNDED]
+    cmd = ["first", *target, "--pilot-reference", str(v2), "--pilot-rows", "1024"]
+    comparison = parallel.main(cmd)
+    assert comparison["before"] == v2_data["after"]
+    assert comparison["rows"] == 2 and comparison["transitions"] == dict(not_aligned=1, passed_both=1)
+    assert parallel.main(cmd) == comparison
+    assert flow.heard == [4500, 4500, 4500]
+    with pytest.raises(ValueError, match="alignment-policy"):
+        parallel.main(["first", *common, "--root", str(v3)])
+    parallel.main(["first", *target])
+    assert parallel.main(["finish", *target, "--abc", str(tmp_path / "abc")])["timestamped_rows"] == 1
+    assert load(v3 / "combined/plan.json")["alignment_policy"] == phrase_timing.BOUNDED
+    assert flow.heard == [4500, 4500, 4500]
+    assert previous == {p: p.read_bytes() for d in (root, v2) for p in d.rglob("*") if p.is_file()}
+
 
 def test_pilot_rejects_checkpoint_from_different_input(flow, tmp_path, monkeypatch):
     args, old, _, _ = _setup(flow, tmp_path, monkeypatch)

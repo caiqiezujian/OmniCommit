@@ -45,6 +45,9 @@ def _example(job, ev, tags):
     data = {k: job[k] for k in ("merged_line", "original_line", "grade", "grade_line", "audio")}
     data.update(tags=sorted(tags), issues=ev["issues"], detail=ev.get("detail", ""),
                 asr=ev.get("asr"), runs=ev.get("runs", []), switches=ev.get("switches", []))
+    if "joint_check" in ev:
+        data["joint_check"] = ev["joint_check"]
+        data["first_attempt"] = ev.get("first_attempt", [])
     data["phrases"] = []
     for i, unit in enumerate(units):
         phrase = dict(unit)
@@ -103,9 +106,43 @@ class Stats:
             if longest > 2000:
                 tags.add("long_phrase")
         self.issues.update(set(ev["issues"]))
-        edits = [e for r in ev.get("runs", []) for e in r.get("timing", [])]
+        runs = ev.get("runs", [])
+        edits = [e for r in runs for e in r.get("timing", [])]
+        check = ev.get("joint_check")
+        if check is not None:
+            self.timing["joint_rows"] += 1
+            if check.get("error"):
+                self.timing["joint_errors"] += 1
+            if check.get("valid"):
+                self.timing["native_valid_rows"] += 1
+                if failed:
+                    self.timing["native_only_rows"] += 1
+            if check.get("changed_turns"):
+                self.timing["native_changed_turn_rows"] += 1
+            if check.get("max_move_ms", 0) > 160:
+                self.timing["native_large_move_rows"] += 1
+            if check.get("zero_words"):
+                self.timing["native_zero_rows"] += 1
+            if not failed:
+                self.timing["joint_passed_rows"] += 1
+                if not ev.get("first_attempt"):
+                    self.timing["joint_direct_rows"] += 1
+        for r in runs:
+            if r.get("reason") == "switch_error":
+                if r.get("detail", "").startswith("overlap "):
+                    self.timing["overlap_runs"] += 1
+                elif "touches the edge" in r.get("detail", ""):
+                    self.timing["edge_runs"] += 1
+                elif "outside the local search range" in r.get("detail", ""):
+                    self.timing["joint_drift_runs"] += 1
+            if r.get("unchanged_window"):
+                self.timing["unchanged_runs"] += 1
+            elif "uncapped_window_ms" in r:
+                self.timing["guarded_runs"] += 1
         if ev.get("first_attempt"):
             self.timing["retried_rows"] += 1
+            if not failed:
+                self.timing["retry_passed_rows"] += 1
         if edits:
             self.timing["affected_rows"] += 1
             for e in edits:
@@ -113,7 +150,10 @@ class Stats:
                     self.rejected[e["rejected"]] += 1
                 else:
                     self.timing["adjusted_phrases"] += 1
-                    self.timing["joined_tokens"] += e["joined"]
+                    shared = e.get("shared_pairs", 0)
+                    self.timing["joined_tokens"] += e["joined"] - shared
+                    if shared:
+                        self.timing["shared_pairs"] += shared
             if result == "passed":
                 self.timing["adjusted_passed_rows"] += 1
         self.counts["rows"] += 1
@@ -123,8 +163,19 @@ class Stats:
         for lang in languages:
             self.languages[lang][result] += 1
         keys = ["error_" + issue for issue in ev["issues"]] if failed else ["passed"]
+        if check is not None:
+            if check.get("valid") and failed:
+                keys.append("native_valid_but_rejected")
+            if check.get("changed_turns"):
+                keys.append("native_changed_commit")
+            if check.get("error"):
+                keys.append("joint_error")
         if edits and not failed:
             keys.append("timing_adjusted")
+            if any(e.get("shared_pairs") for e in edits):
+                keys.append("shared_interval_passed")
+        if any("uncapped_window_ms" in r and not r.get("unchanged_window") for r in runs):
+            keys.append("bounded_retry_" + result)
         keys.extend("timing_" + e["rejected"] for e in edits if e.get("rejected"))
         keys.extend(f"{k}_{result}" for k in tags if k not in ("B", "C"))
         for key in keys:
@@ -150,6 +201,19 @@ class Stats:
 
 def _rate(n, total):
     return f"{n / total:.2%}" if total else "—"
+
+
+def joint_report(t):
+    if not t["joint_rows"]:
+        return []
+    return ["", "## 整条对齐与旧时间检查对照", "",
+            f"整条对齐 {t['joint_rows']:,} 行，其中无法取得完整预测 {t['joint_errors']:,} 行。"
+            f"无需重试即通过声学检查 {t['joint_direct_rows']:,} 行，含局部重试共通过 {t['joint_passed_rows']:,} 行。",
+            f"用同一次整条预测模拟旧 TTS 的时间检查，通过 {t['native_valid_rows']:,} 行，"
+            f"其中 {t['native_only_rows']:,} 行未通过最终声学检查。",
+            f"原生校正后存在零时长字词 {t['native_zero_rows']:,} 行，端点移动超过 160 ms "
+            f"{t['native_large_move_rows']:,} 行，短语结束时间跨 1 秒提交轮 {t['native_changed_turn_rows']:,} 行。",
+            "旧规则只检查时间结构，不检查语种归属、局部 ASR 和间隙。这里仅做对照，原生校正不直接写入训练集。"]
 
 
 def markdown(stats, name, complete):
@@ -185,11 +249,15 @@ def markdown(stats, name, complete):
     lines.extend(f"- {k}  共 {n:,} 行" for k, n in stats.issues.most_common())
     t = stats.timing
     lines.extend(["", "## 短语时间校正", "",
-                  f"扩大窗口重试 {t['retried_rows']:,} 行。按最后一次对齐结果统计，"
+                  f"重试 {t['retried_rows']:,} 行。按最后一次对齐结果统计，"
                   f"发现时间异常 {t['affected_rows']:,} 行，其中校正后通过全部声学检查 {t['adjusted_passed_rows']:,} 行。",
                   f"局部调整 {t['adjusted_phrases']:,} 个短语，合入相邻词的零时长字词 {t['joined_tokens']:,} 个。"
-                  "短语数含整行最终未通过的情况。以下按每段遇到的首个无法修复的原因统计。", ""])
+                  f"同短语共享观测区间 {t['shared_pairs']:,} 对。短语数含整行最终未通过的情况。",
+                  f"限制重试窗口 {t['guarded_runs']:,} 段，窗口未变化而免重试 {t['unchanged_runs']:,} 段。"
+                  f"最终触边 {t['edge_runs']:,} 段，预测重叠 {t['overlap_runs']:,} 段，重叠两侧可能各记一次。",
+                  "以下按每段遇到的首个无法修复的原因统计。", ""])
     lines.extend(f"- {k}  共 {n:,} 段" for k, n in stats.rejected.most_common())
+    lines.extend(joint_report(t))
     return "\n".join(lines) + "\n"
 
 

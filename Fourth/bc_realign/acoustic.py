@@ -10,7 +10,7 @@ import unicodedata
 
 import numpy as np
 
-from . import records, ctc, phrase_timing
+from . import records, ctc, phrase_timing, joint_qwen
 from .batching import RATE, BatchLimits, ExhaustedOOM, Stage, audio_batches as _audio_batches
 from .boundary import LOCAL_PAD_MS, inspect_switches
 from .performance import Performance
@@ -83,7 +83,9 @@ class Models:
                     max_inference_batch_size=self.limits.asr, max_new_tokens=2048)
         self.fa = Qwen3ForcedAligner.from_pretrained(str(args.align_model), **options)
         self.timestamp_fix = None
-        if getattr(args, "alignment_policy", None) == phrase_timing.POLICY:
+        policy = getattr(args, "alignment_policy", None)
+        self.bounded = policy == phrase_timing.BOUNDED
+        if policy in (phrase_timing.POLICY, phrase_timing.BOUNDED):
             self.timestamp_fix = self.fa.aligner_processor.fix_timestamp
             if not callable(self.timestamp_fix):
                 raise RuntimeError("当前 qwen-asr 缺少 fix_timestamp，无法执行短语时间校正")
@@ -95,6 +97,9 @@ class Models:
             rows = self.asr.transcribe(audio=[(x, RATE) for x in part], language=None)
             return [(r.language or "", r.text or "") for r in rows]
         return _audio_batches(wavs, infer, self.limits.asr, len, self.budget, stage=self.asr_stage)
+
+    def align_joint(self, batch):
+        return joint_qwen.align(self, batch)
 
     def align(self, batch):
         def infer(part):
@@ -237,7 +242,7 @@ def project(unit, tokens):
     return words
 
 
-def project_run(units, tokens, left, right, *, fix=None, trace=None):
+def project_run(units, tokens, left, right, *, fix=None, trace=None, bounded=False):
     if isinstance(tokens, ValueError):
         raise tokens
     seq, previous, irregular = [], left, False
@@ -267,7 +272,8 @@ def project_run(units, tokens, left, right, *, fix=None, trace=None):
     if cursor != len(seq):
         raise ValueError("unexpected trailing alignment tokens")
     if irregular:
-        parts = phrase_timing.reconcile(parts, left, right, fix, trace if trace is not None else [])
+        parts = phrase_timing.reconcile(parts, left, right, fix, trace if trace is not None else [],
+                                        bounded=bounded)
     return [project(u, group) for u, group in zip(units, parts, strict=True)]
 
 
@@ -283,6 +289,10 @@ class Run:
     window: tuple | None = None
     check: dict | None = None
     timing: list | None = None
+    retry_window: tuple | None = None
+    wide_window: tuple | None = None
+    skipped_retry: bool = False
+    joint: bool = False
 
     @property
     def lang(self):
@@ -295,13 +305,13 @@ class Run:
         return (max(0, min(u["start_ms"] for u in self.units) - pad),
                 min(self.duration, max(u["end_ms"] for u in self.units) + pad))
 
-    def request(self, pad):
-        a, b = self.window = self.search(pad)
+    def request(self, pad, *, window=None):
+        a, b = self.window = window if window is not None else self.search(pad)
         # Keep literal separators so a word cannot accidentally span two old units.
         text = " ".join(map(reading, self.units))
         return self.audio[a*16:b*16], text, self.lang
 
-    def accept(self, raw, fix=None):
+    def accept(self, raw, fix=None, *, bounded=False):
         self.parts = self.check = self.problem = None
         self.timing = []
         if isinstance(raw, ExhaustedOOM):
@@ -310,13 +320,17 @@ class Run:
         a, b = self.window
         try:
             parts = project_run(self.units, raw, a, b, fix=fix if self.lang in QWEN else None,
-                                trace=self.timing)
+                                trace=self.timing, bounded=bounded)
         except ValueError as exc:
             self.problem = ("alignment_failed", str(exc))
             return
         self.parts = parts
         start, end = self.bounds()
-        if (a and start-a < 30) or (b != self.duration and b-end < 30):
+        if self.joint:
+            lo, hi = self.search(1600)
+            if start < lo or end > hi:
+                self.problem = ("switch_error", "joint prediction outside the local search range")
+        elif (a and start-a < 30) or (b != self.duration and b-end < 30):
             self.problem = ("switch_error", "prediction touches the edge of the search window")
 
     def bounds(self):
@@ -332,6 +346,12 @@ class Run:
             result["local_asr"] = self.check
         if self.timing:
             result["timing"] = self.timing
+        if self.wide_window is not None:
+            result["uncapped_window_ms"] = self.wide_window
+        if self.skipped_retry:
+            result["unchanged_window"] = True
+        if self.joint:
+            result["joint"] = True
         if self.problem:
             result["reason"], result["detail"] = self.problem
         return result
@@ -372,28 +392,89 @@ def _verify_neighbors(runs):
                     run.problem = ("switch_edge", f"local ASR disagrees at {side} of {run.lang}")
 
 
-def _predict_runs(models, groups, threshold, pad, retry):
-    # Keep successful runs intact while widening only suspect boundaries.
-    queue, requests = [], []
-    for runs in groups.values():
+def _bounded_retry(runs, i, pad):
+    """Use neighbouring hints only to avoid importing their speech on retry.
+
+    Keep the entire current hint. If old labels overlap or are out of
+    order, keep the first search margin on that side. Never cut a word
+    at an estimated seam or turn these hints into output timestamps.
+    """
+    run = runs[i]
+    lo, hi = run.search(0)
+    a, b = run.search(pad)
+    if i:
+        prev_end = runs[i-1].search(0)[1]
+        a = max(a, prev_end if prev_end <= lo else run.window[0])
+    if i+1 < len(runs):
+        next_start = runs[i+1].search(0)[0]
+        b = min(b, next_start if next_start >= hi else run.window[1])
+    return a, b
+
+
+def _joint_eligible(row, runs):
+    """Never impose a single ordered clock on known overlap or CTC audio."""
+    return (len(runs) > 1 and runs[0].duration <= 90000
+            and not row.get("overlap") and not row.get("suspected_overlap")
+            and all(r.lang in QWEN for r in runs)
+            and all(a.search(0)[1] <= b.search(0)[0] for a, b in zip(runs, runs[1:])))
+
+
+def _joint_predictions(models, groups, reports):
+    """Encode per phrase, infer per recording, then restore the original ownership."""
+    requests = [(runs[0].audio, [(reading(u), QWEN[r.lang]) for r in runs for u in r.units],
+                 runs[0].duration) for runs in groups.values()]
+    answers = models.align_joint(requests)
+    if len(answers) != len(requests):
+        raise RuntimeError("joint alignment returned the wrong number of recordings")
+    for (i, runs), answer in zip(groups.items(), answers):
+        if isinstance(answer, ValueError):
+            reports[i]["joint_check"] = dict(error=str(answer))
+        else:
+            groups_by_phrase, reports[i]["joint_check"] = answer
+            if len(groups_by_phrase) != sum(len(r.units) for r in runs):
+                raise RuntimeError("joint alignment returned the wrong number of phrases")
         for r in runs:
-            if retry and (not r.problem or r.problem[0] == "oom"):
+            r.joint = True
+            r.window = (0, r.duration)
+            if isinstance(answer, ValueError):
+                yield r, answer
+            else:
+                # A word cannot migrate to another speaker, language or phrase.
+                parts = groups_by_phrase[r.first:r.first+len(r.units)]
+                if any(_letters(reading(u)) != "".join(_letters(t["text"]) for t in group)
+                       for u, group in zip(r.units, parts, strict=True)):
+                    yield r, ValueError("joint alignment words do not cover the reference phrase")
+                else:
+                    yield r, [t for group in parts for t in group]
+
+
+def _predict_runs(models, groups, threshold, pad, retry, *, joint=None, reports=None):
+    # Keep successful runs intact while revisiting only suspect boundaries.
+    queue, requests = [], []
+    for i, runs in groups.items():
+        if joint and i in joint:
+            continue
+        for r in runs:
+            if retry and (not r.problem or r.problem[0] == "oom" or r.skipped_retry):
                 continue
-            request = r.request(pad if len(runs) > 1 else None)
+            r.joint = False
+            request = r.request(pad if len(runs) > 1 else None, window=r.retry_window if retry else None)
             if not RATE // 25 <= len(request[0]) <= 90 * RATE:
                 r.parts = r.check = None
                 r.problem = ("abnormal_duration", "alignment window outside 40 ms to 90 s")
                 continue
             queue.append(r)
             requests.append(request)
-    if not queue:
-        return
-    predictions = models.align(requests)
+    predictions = models.align(requests) if requests else []
     if len(predictions) != len(queue):
         raise RuntimeError("forced alignment returned the wrong number of runs")
+    if joint:
+        for run, prediction in _joint_predictions(models, joint, reports):
+            queue.append(run)
+            predictions.append(prediction)
     verify, clips = [], []
     for run, raw in zip(queue, predictions):
-        run.accept(raw, getattr(models, "timestamp_fix", None))
+        run.accept(raw, getattr(models, "timestamp_fix", None), bounded=getattr(models, "bounded", False))
         if len(groups[run.row]) > 1 and run.parts and not run.problem:
             start, end = run.bounds()
             # Independent, unprompted recognition on the proposed interval, never on the transcript.
@@ -409,6 +490,13 @@ def _predict_runs(models, groups, threshold, pad, retry):
             if code:
                 run.problem = (code, "local ASR does not corroborate the reference")
     for runs in groups.values():
+        if retry:
+            # An unchanged neighbour still has its valid ASR evidence. Recheck
+            # a relational error if the other side was replaced on this pass.
+            for r in runs:
+                if (r.skipped_retry and r.parts and r.check and r.problem
+                        and r.problem[0] == "switch_error" and r.problem[1].startswith("overlap ")):
+                    r.problem = None
         _verify_neighbors(runs)
 
 
@@ -533,14 +621,31 @@ def align_rows(rows, models, root, threshold=0.80, *, precut=False, prepared=Non
         elif issue:
             report["issues"].append(issue)
             del groups[i]
-    _predict_runs(models, groups, threshold, 640, False)
-    retry = {}
+    joint = {}
+    if precut and getattr(models, "bounded", False):
+        joint = {i: runs for i, runs in groups.items() if _joint_eligible(rows[i], runs)}
+    _predict_runs(models, groups, threshold, 640, False, joint=joint, reports=out)
+    retry, margin = {}, 1600
     for i, runs in groups.items():
         if len(runs) > 1 and any(r.problem for r in runs) and not any(
                 r.problem and r.problem[0] == "oom" for r in runs):
-            out[i]["first_attempt"] = [r.audit() for r in runs if r.problem]
-            retry[i] = runs
-    _predict_runs(models, retry, threshold, 1600, True)
+            failed = []
+            for pos, r in enumerate(runs):
+                if not r.problem:
+                    continue
+                initial = r.audit()
+                if getattr(models, "bounded", False) and r.lang in QWEN:
+                    r.retry_window = _bounded_retry(runs, pos, margin)
+                    if r.retry_window != r.search(margin):
+                        r.wide_window = r.search(margin)
+                    if not r.joint and r.retry_window == r.window:
+                        r.skipped_retry = True
+                        continue
+                failed.append(initial)
+            if failed:
+                out[i]["first_attempt"] = failed
+                retry[i] = runs
+    _predict_runs(models, retry, threshold, margin, True)
     _check_switches(models, groups, out)
     for i, runs in groups.items():
         report = out[i]
