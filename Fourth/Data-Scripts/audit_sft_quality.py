@@ -182,7 +182,8 @@ def evidence(row):
     events = row.get("recast", {}).get("events", [])
     switch_deferred = {e["turn"] - 1 for e in events if e["kind"] == "switch_deferred"}
     punctuation_deferred = {e["turn"] - 1 for e in events if e["kind"] == "punctuation_deferred"}
-    deferred = switch_deferred | punctuation_deferred
+    short_deferred = {e["turn"] - 1 for e in events if e["kind"] == "short_deferred"}
+    deferred = switch_deferred | punctuation_deferred | short_deferred
     silence = any(e["kind"] == "silence_only" for e in events)
     masked = {t - 1 for t in row.get("history_intervention", {}).get("masked_turns", [])}
     group = source_group(path, silence)
@@ -194,7 +195,7 @@ def evidence(row):
                     wait_us=sum(end[i+1]-end[i] for i in range(n) if waits[i]),
                     all_wait=int(all_wait), silence=int(silence), entity=int(any(hints)),
                     hint_turns=sum(hints), mixed=int(mixed), switch_turns=sum(marked),
-                    deferred=len(deferred), switch_deferred=len(switch_deferred),
+                    deferred=len(deferred), switch_deferred=len(switch_deferred), short_deferred=len(short_deferred),
                     punctuation_deferred=len(punctuation_deferred), masked=len(masked), history=int(bool(masked)))
     found = {}
 
@@ -1037,8 +1038,9 @@ def report(c, groups, clips, partial):
         parts.append(f"| {label} | {fraction(c['paired_'+side+'_wait'], 3*paired)} | "
                      f"{fraction(c['paired_'+side+'_only'], 3*paired)} | {c['paired_'+side+'_defer']:,} |")
     parts.extend([
-        "", f"有 {c['switch_deferred']:,} 个换语种延迟事件，{c['punctuation_deferred']:,} 个标点延迟事件。"
-        "再排除这两类已记录延迟，用同样长度的普通 DIRECT 作对照。最后一列只看前三秒都是 WAIT 的位置。",
+        "", f"换语种延迟 {c['switch_deferred']:,} 次，短片段延迟 {c['short_deferred']:,} 次，"
+        f"标点延迟 {c['punctuation_deferred']:,} 次。"
+        "排除已记录延迟，用同样长度的普通 DIRECT 作对照。最后一列只看前三秒都是 WAIT 的位置。",
         "", "| 窗口中心 | 处数 | 前 3 秒 WAIT 占比 | 后 3 秒 WAIT 占比 | 前 3 秒全 WAIT 后，后 3 秒又出字 |",
         "|---|---:|---:|---:|---:|"])
     for key, label in (("clean", "带切换标记的 DIRECT"), ("control", "同段普通 DIRECT")):
@@ -1142,6 +1144,8 @@ section{margin:12px 0}input{flex:1 1 190px}a{color:#00675c}
                     note += "<small>换语种延迟</small> "
                 if "punctuation_deferred" in t.get("events", ()):
                     note += "<small>标点延迟</small> "
+                if "short_deferred" in t.get("events", ()):
+                    note += "<small>短片段延迟</small> "
                 if t.get("hint"):
                     note += "<small>" + escape(t["hint"]) + "</small><br>"
                 page.append(f"<tr class='{css}'><td>#{t['turn']}　{t['start']:g}～{t['end']:g}s</td>"

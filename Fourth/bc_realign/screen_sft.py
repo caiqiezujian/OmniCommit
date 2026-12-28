@@ -22,7 +22,8 @@ import classify_timestamps_abc as abc
 from bc_realign import publish, resegment_text, text_screen
 from bc_realign.records import normalized_language
 from bc_realign.run import dump, load, validate_switch_checks
-from fourth_asr.timestamped_source import parse_record
+from fourth_asr.timestamped_source import Unit, parse_record, synthesis_boundaries
+from recast_short_wait import MAX_GAP_MS, MAX_SPEECH_MS, short_wait_turns
 
 
 KEEP, REVIEW, STRUCTURAL = 0, 1, 2
@@ -113,14 +114,14 @@ def phrases(row, ev=None):
     return result
 
 
-def release_turns(units):
+def release_turns(units, row=None):
     """Project non-overlapping units onto the 1 s grid up to the last annotation.
 
-    Only a final, newly started language in a grid cell can be held. An opening
-    already held once is delivered even if the next cell has another switch.
+    Apply the language holds before the same short-speech decision as recast_1s.
     This projection is only used to locate splits, never to write new labels.
     """
     turns = [math.ceil(u["end_ms"] / 1000) for u in units]
+    switches = []
     start = 0
     for i, turn in enumerate(turns):
         if i+1 == len(turns) or turns[i+1] == turn:
@@ -131,11 +132,18 @@ def release_turns(units):
         if (j and units[j]["language"] != units[j-1]["language"]
                 and int(units[j]["start_ms"] // 1000)+1 == turn):
             turns[j:i+1] = [turn+1] * (i+1-j)
+            switches.append(turn)
         start = i+1
+    timed = [Unit(u["start_ms"], u["end_ms"], ((u["language"], u["speaker"], u["text"]),))
+             for u in units]
+    protected = synthesis_boundaries(row or {}, timed, Counter())
+    short = set(short_wait_turns(timed, switches, protected))
+    if short:
+        turns = [t+1 if t in short else t for t in turns]
     return turns
 
 
-def timing_issues(units, terms, max_span_ms, words=None):
+def timing_issues(units, terms, max_span_ms, words=None, *, row=None):
     """Review already observed boundaries only. Gaps before speech never count."""
     reasons = {}
     for i, u in enumerate(units):
@@ -152,7 +160,7 @@ def timing_issues(units, terms, max_span_ms, words=None):
                 reasons.setdefault("held_word", i+1)
     if "overlap" in reasons:
         return reasons
-    due = release_turns(units)
+    due = release_turns(units, row)
     offset = 0
     for (lang, _), group in groupby(units, key=text_screen.boundary):
         run = list(group)
@@ -251,7 +259,7 @@ def assess(grade, pos, raw, audit, ok, max_span_ms):
     else:
         reasons = {} if units else {"mixed_unit": True}
     reasons.update(timing_issues(units, text_screen.terms_for(row), max_span_ms,
-                                 ev["words"] if ev is not None else None))
+                                 ev["words"] if ev is not None else None, row=row))
     langs = sorted({normalized_language(u["language"]) or u["language"] for u in units})
     if reasons:
         path = row.get("_bc_audio", {}).get("background_audio") or path
@@ -372,7 +380,8 @@ def screen(abc_dir, realigned, stage, counts, flags, workers, *, include_a=False
     structural = {g: rows.count(STRUCTURAL) for g, rows in decisions.items()}
     summary = dict(review=review, review_rows=sum(review.values()), structural_only=structural,
                    structural_only_rows=sum(structural.values()), include_a=include_a,
-                   max_span_ms=max_span_ms, reasons=dict(reasons), languages=dict(languages))
+                   max_span_ms=max_span_ms, reasons=dict(reasons), languages=dict(languages),
+                   short_wait=dict(max_speech_ms=MAX_SPEECH_MS, max_gap_ms=MAX_GAP_MS, max_delay_turns=1))
     report = ["# 1 秒 SFT 主集筛选", "", "每条录音可命中多条规则。分歧只用于分流，不改写原文。",
               "", "| 复核原因 | 录音数 |", "|---|---:|"]
     report.extend(f"| {REASONS[k]} | {v:,} |" for k, v in reasons.most_common())

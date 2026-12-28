@@ -82,6 +82,17 @@ def test_do_not_call_all_wait_a_long_speech_pause():
         audit.evidence(row(["有内容"], silent=True))
 
 
+def test_short_wait_is_a_separate_intentional_delay():
+    sample = row([None, "我明天"])
+    sample["recast"]["events"].insert(0, dict(turn=1, kind="short_deferred"))
+    _, counts, *_ = audit.evidence(sample)
+    assert counts["deferred"] == counts["short_deferred"] == 1
+    assert counts["switch_deferred"] == counts["punctuation_deferred"] == 0
+    sample["recast"]["events"][0]["turn"] = 2
+    with pytest.raises(ValueError, match="final audio turn"):
+        audit.evidence(sample)
+
+
 @pytest.mark.parametrize("text", ["好啊！", "嗯，我同意。", "呃逆", "那个地方", "It is like this.",
                                 "um fünf Uhr", "The layer is 50 um thick.", "The album is out.", "uh-huh"])
 def test_ambiguous_and_lexical_never_count_as_removal(text):

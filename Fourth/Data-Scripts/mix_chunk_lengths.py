@@ -40,7 +40,7 @@ KINDS = ("all_wait", "plain", "entity")
 TURNS_PER_GROUP = 10  # 每条选中的录音允许 1 到 ceil(完整秒数 / 10) 组合并。
 RANDOM_SEED = None
 
-DEFERRED = {"switch_deferred", "punctuation_deferred"}
+DEFERRED = {"switch_deferred", "punctuation_deferred", "short_deferred"}
 STANDARD_FIELDS = {"path", "start", "end", "input_seconds"}
 EPS = 1e-8
 
@@ -68,9 +68,13 @@ def full_seconds(row):
 
 
 def protected_turns(row):
-    """换人轮、换人等待轮、旧版翻译损失屏蔽区间均独立保留。"""
-    protected = {e["turn"] for e in row.get("recast", {}).get("events", [])
-                 if e["kind"] in ("speaker_change", "switch_deferred")}
+    """换人、短片段等待及补发、旧版翻译损失屏蔽区间均独立保留。"""
+    protected = set()
+    for event in row.get("recast", {}).get("events", []):
+        if event["kind"] in ("speaker_change", "switch_deferred"):
+            protected.add(event["turn"])
+        elif event["kind"] == "short_deferred":
+            protected.update((event["turn"], event["turn"]+1))
     for turn in range(1, len(row["audios"]) + 1):
         if SPK_CHANGE in row["messages"][2 * turn]["content"]:
             protected.add(turn)
@@ -209,7 +213,7 @@ def mix_row(row, widths, profile):
             if stop > seconds:
                 raise ValueError("只允许合并连续完整的 1 秒轮")
             if any(t in protected for t in range(start + 1, stop + 1)):
-                raise ValueError("合并区间包含换人或历史屏蔽保护轮")
+                raise ValueError("合并区间包含换人、短片段等待补发或历史屏蔽保护轮")
             user = merged_user(pairs[::2], messages[0]["content"])
             bodies = []
             for assistant in pairs[1::2]:

@@ -36,7 +36,7 @@ def _check_recast(meta, path, turns):
     if not isinstance(events, list) or not events:
         raise ValueError("recast.events must include an audio_end or annotation_end event")
     previous_turn = 0
-    by_kind = {kind: set() for kind in ("speaker_change", "switch_deferred", "punctuation_deferred",
+    by_kind = {kind: set() for kind in ("speaker_change", "switch_deferred", "punctuation_deferred", "short_deferred",
                                          "audio_end", "annotation_end", "silence_only")}
     for event in events:
         if not isinstance(event, dict):
@@ -47,8 +47,12 @@ def _check_recast(meta, path, turns):
             raise ValueError("recast.events requires unique known events in audio turn order")
         previous_turn = turn
         by_kind[kind].add(turn)
-    if turns in by_kind["switch_deferred"] or turns in by_kind["punctuation_deferred"]:
+    if any(turns in by_kind[k] for k in ("switch_deferred", "punctuation_deferred", "short_deferred")):
         raise ValueError("recast.events cannot defer text beyond the final audio turn")
+    for turn in by_kind["short_deferred"]:
+        if (turn in by_kind["speaker_change"] or turn in by_kind["switch_deferred"]
+                or turn-1 in by_kind["switch_deferred"] or turn-1 in by_kind["short_deferred"]):
+            raise ValueError("short_deferred cannot delay a switch or a previously held reply")
     open_end = bool(by_kind["annotation_end"])
     if open_end:
         if by_kind["audio_end"] or by_kind["annotation_end"] != {turns} or events[-1]["kind"] != "annotation_end":

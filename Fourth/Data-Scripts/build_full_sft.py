@@ -100,7 +100,8 @@ def build(args, *, main_rows=iter, main_processor=recast_1s.process_line):
     out.mkdir(parents=True, exist_ok=False)
     print(f"[开始] 主集全量 + 单人术语全量 + 旧去人声 {len(paths):,} 条，{args.workers} 进程", flush=True)
     report = dict(chunk_ms=1000, system_prompt="FOCUSED_SPEAKER_DIGITS", kept=0, rejected=0, sources={},
-                  tail_policy=args.tail_policy, continuation_gap_ms=args.continuation_gap_ms)
+                  tail_policy=args.tail_policy, continuation_gap_ms=args.continuation_gap_ms,
+                  main_short_wait=recast_1s.short_wait_settings(args))
     train, turns = out / "train.jsonl", out / "turns.jsonl"
     pending = out / "train.jsonl.partial"
     with pending.open("xb") as dst, turns.open("xb") as index, \

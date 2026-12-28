@@ -181,6 +181,19 @@ def test_explicit_group_cannot_include_an_interior_switch(tmp_path):
         mix_row(row, [3], get_protocol("speaker"))
 
 
+def test_short_wait_and_release_remain_one_second_apart(tmp_path):
+    row = training_row(tmp_path / "meeting.wav", [WAIT, DIRECT+"开始", WAIT, DIRECT+"我明天", DIRECT+"去。"])
+    row["recast"]["events"].insert(0, {"turn": 3, "kind": "short_deferred"})
+    for widths in ([1, 2, 1, 1], [1, 1, 2, 1], [1, 1, 1, 2]):
+        with pytest.raises(ValueError, match="保护轮"):
+            mix_row(row, widths, get_protocol("speaker"))
+    mixed = mix_row(row, [2, 1, 1, 1], get_protocol("speaker"))
+    validate_row(mixed)
+    assert mixed["recast"]["events"][0] == {"turn": 2, "kind": "short_deferred"}
+    assert mixed["messages"][4]["content"] == WAIT
+    assert mixed["messages"][6]["content"] == DIRECT+"我明天"
+
+
 @pytest.mark.parametrize("with_metadata", [True, False])
 def test_all_wait_and_eos_on_legacy_and_current_silence(tmp_path, with_metadata):
     source, out = tmp_path / "source.jsonl", tmp_path / "mixed.jsonl"

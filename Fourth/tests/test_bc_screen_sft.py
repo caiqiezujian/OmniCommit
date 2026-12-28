@@ -81,7 +81,10 @@ def test_long_silence_is_not_delayed_speech_and_real_word_grid_is_respected():
 def test_short_units_and_broken_terms_are_checked_at_release_boundaries():
     assert not s.timing_issues([unit("好的。", 0, 100), unit("再见。", 200, 1200)], [], 2000)
     assert not s.timing_issues([unit("把", 500, 770), unit("会议记录", 770, 999)], [], 2000)
-    assert s.timing_issues([unit("把", 600, 900), unit("会议记录", 960, 1490)], [], 2000) == {"orphan": 1}
+    assert not s.timing_issues([unit("把", 600, 900), unit("会议记录", 960, 1490)], [], 2000)
+    assert s.timing_issues([unit("把", 600, 900), unit("会议记录", 1000, 1490)], [], 2000) == {"orphan": 1}
+    assert s.timing_issues([unit("把", 600, 900), unit("会议记录", 960, 1490)], [], 2000,
+                           row={"synthesis": {}}) == {"orphan": 1}
     assert not s.timing_issues([unit("把", 600, 900), unit("会议记录", 960, 1490, speaker="spk2")], [], 2000)
     assert s.timing_issues([unit("Ascend ", 0, 990), unit("P2", 1000, 1400)], ["Ascend P2"], 2000) == {
         "split_term": 1}
@@ -118,6 +121,8 @@ def test_changing_speaker_alone_still_requires_global_asr():
 
 
 @pytest.mark.parametrize("sequence", [
+    [("zh", 250, 590), ("zh", 720, 1200), ("en", 1250, 1740), ("en", 1750, 2120)],
+    [("zh", 100, 550), ("en", 650, 850), ("en", 930, 1150), ("en", 1250, 2190)],
     [("zh", 100, 700), ("en", 740, 990), ("en", 1020, 1700)],
     [("zh", 100, 700), ("en", 1000, 1450), ("en", 1470, 1990), ("en", 2010, 2550)],
     [("zh", 100, 700), ("zh", 1000, 1450), ("en", 1470, 1990), ("ko", 2010, 2550), ("ko", 3010, 3710)],
@@ -128,12 +133,14 @@ def test_changing_speaker_alone_still_requires_global_asr():
 def test_projection_matches_production_1s_across_language_and_speaker_switches(sequence):
     import recast_1s as rc
     from fourth_asr.timestamped_source import Unit
-    units = [unit(f"word{i}", a, b, lang, f"spk{1 if i == 0 else 2}") for i, (lang, a, b) in enumerate(sequence)]
+    units = [unit(f"word{i}", a, b, lang, "spk1" if lang == "zh" else "spk2")
+             for i, (lang, a, b) in enumerate(sequence)]
     src = [Unit(u["start_ms"], u["end_ms"], ((u["language"], u["speaker"], u["text"]),)) for u in units]
     row = rc.build_sft_row(src, Path("example.wav"), src[-1].end_ms * 16, 16000, 1000, "normalized",
                            protocol=rc.POLICY, release_completed=True, open_end=True)
     replies = row["messages"][2::2]
-    rc.defer_switches(src, replies, language_only=True)
+    switches = rc.defer_switches(src, replies, language_only=True)
+    rc.defer_short_speech(src, replies, switches, ())
     expected = [next(i for i, reply in enumerate(replies, 1) if u["text"] in reply["content"]) for u in units]
     assert expected == s.release_turns(units)
 

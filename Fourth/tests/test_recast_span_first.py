@@ -1,4 +1,4 @@
-"""The default builder schedules exact timed spans, without semantic regrouping."""
+"""The 1 s builder keeps exact timed spans and applies bounded release decisions."""
 import hashlib
 import json
 from pathlib import Path
@@ -34,10 +34,11 @@ def child(start, end, text, lang="zh", speaker="spk1"):
     return dict(start_ms=start, end_ms=end, text_plain=text, language=lang, speaker=speaker)
 
 
-def render(root, source, duration, *, tail="keep"):
+def render(root, source, duration, *, tail="keep", no_short_wait=False):
     audio(root, duration)
     before = json.dumps(source)
-    args = SimpleNamespace(tail_policy=tail, number_format="normalized", continuation_gap_ms=None)
+    args = SimpleNamespace(tail_policy=tail, number_format="normalized", continuation_gap_ms=None,
+                           no_short_wait=no_short_wait)
     sidecar = {}
     row, stats, _ = recast_record(source, root, args, sidecar=sidecar)
     assert json.dumps(source) == before
@@ -60,11 +61,120 @@ def test_every_child_end_including_one_child_and_empty_fallback(tmp_path):
         (5100, 5900, "<zh><spk1>进了", dict(spans=None)),
         (5980, 6940, "<zh><spk1>一球。"),
     )
-    replies, sidecar, stats, _ = render(tmp_path, source, 8000)
+    replies, sidecar, stats, _ = render(tmp_path, source, 8000, no_short_wait=True)
     assert replies == [D+"上半场两边都", D+"互相无法", D+"锁住彼此，", D+"接着", D+"又",
                        D+"进了", D+"一球。", W]
     assert sidecar == dict(languages=["zh"], turn_languages=["zh"] * 7 + [None])
     assert stats["timed_spans"] == 5 and stats["fallback_segments"] == 3
+    replies, sidecar, stats, _ = render(tmp_path, source, 8000)
+    assert replies == [D+"上半场两边都", W, D+"互相无法锁住彼此，", D+"接着", D+"又",
+                       D+"进了", D+"一球。", W]
+    assert sidecar["turn_languages"] == ["zh", None] + ["zh"] * 5 + [None]
+    assert stats["short_deferred_turns"] == 1
+
+
+def test_short_speech_waits_for_continuation_not_a_whole_sentence(tmp_path):
+    source = record((0, 2500, "<zh><spk1>我明天上午去北京，你呢？", dict(spans=[
+        child(0, 300, "我"), child(320, 1200, "明天上午"),
+        child(1210, 1800, "去北京，"), child(1900, 2500, "你呢？")])))
+    replies, index, stats, row = render(tmp_path, source, 2500, tail="short-open")
+    assert replies == [W, D+"我明天上午去北京，", D+"你呢？"]
+    assert index["turn_languages"] == [None, "zh", "zh"]
+    assert stats["short_deferred_turns"] == 1 and not stats["switch_deferred_turns"]
+    assert row["recast"]["events"] == [{"turn": 1, "kind": "short_deferred"},
+                                      {"turn": 3, "kind": "annotation_end"}]
+    assert [decode_chunk_ref(ref)["end"] for ref in row["audios"]] == [1, 2, 2.5]
+
+
+@pytest.mark.parametrize("code,answer,fragment,following", [
+    ("zh", "好的", "我", "去开会"), ("en-US", " YeS", " the", " meeting"),
+    ("kor", "네", "그리고", " 다음은"), ("ja", "「はい」", "そして", "次は"),
+    ("ru", "ДА", "если", " завтра"), ("de", "Nein", "wenn", " du"),
+    ("fr", "D’accord", "parce que", " je"), ("es", "SÍ", "si", " vienes"),
+    ("pt-BR", "NÃO", "no", " Brasil"), ("it", "sì", "si", " vede"),
+    ("ar", "نَـعَمْ", "إذا", " وصل"), ("th", "ใช่ค่ะ", "เพราะ", "วันนี้"),
+])
+def test_language_specific_replies_are_protected_without_rewriting(tmp_path, code, answer, fragment, following):
+    tag = f"<{code}><spk1>"
+    for body, expected in ((answer, [D+answer, D+following]), (fragment, [W, D+fragment+following])):
+        source = record((450, 800, tag+body), (920, 1300, tag+following))
+        assert render(tmp_path, source, 1600)[0] == expected
+
+
+@pytest.mark.parametrize("body", ["为什么？”", "真的，", "明日。", "等下—", "هل؟", "هنا،", "ต่อฯ", "ไป๚"])
+def test_pause_is_a_boundary_even_without_a_known_language(tmp_path, body):
+    assert render(tmp_path, record((500, 880, "<und><spk1>"+body),
+                                   (920, 1300, "后文")), 1400)[0] == [D+body, D+"后文"]
+
+
+@pytest.mark.parametrize("begin,end,onset,hold", [
+    (200, 600, 900, True), (199, 600, 900, False), (200, 600, 901, False),
+    (700, 920, 1000, False), (700, 920, 999, True), (700, 920, 919, False),
+])
+def test_speech_duration_gap_and_start_limits(tmp_path, begin, end, onset, hold):
+    replies, _, stats, _ = render(tmp_path, record((begin, end, "<zh><spk1>我"),
+                                                 (onset, 1540, "明天去")), 1600)
+    assert replies == ([W, D+"我明天去"] if hold else [D+"我", D+"明天去"])
+    assert stats["short_deferred_turns"] == int(hold)
+
+
+def test_total_speech_excludes_gaps_and_counts_all_completed_spans(tmp_path):
+    source = record((150, 350, "<zh><spk1>我"), (580, 780, "今天"), (800, 1500, "去北京"))
+    assert render(tmp_path, source, 1500)[0] == [W, D+"我今天去北京"]
+    source["timestamps"][0]["start_ms"] = 149
+    assert render(tmp_path, source, 1500)[0] == [D+"我今天", D+"去北京"]
+    source = record((0, 200, "<zh><spk1>我"), (200, 500, "今天"), (500, 900, "下午"),
+                    (920, 1500, "开会"))
+    assert render(tmp_path, source, 1500)[0] == [D+"我今天下午", D+"开会"]
+
+
+def test_no_chain_and_no_early_text_when_following_is_still_incomplete(tmp_path):
+    source = record((500, 800, "<zh><spk1>我"), (820, 2200, "明天上午去"))
+    assert render(tmp_path, source, 2250)[0] == [W, D+"我", D+"明天上午去"]
+    source = record((650, 920, "<zh><spk1>我"), (950, 1150, "们"), (1180, 2350, "一起去"))
+    assert render(tmp_path, source, 2350)[0] == [W, D+"我们", D+"一起去"]
+
+
+def test_switch_has_priority_and_the_carried_prefix_cannot_wait_again(tmp_path):
+    source = record((0, 450, "<zh><spk1>开始。"), (550, 840, "<ko><spk2>그리고"),
+                    (900, 1200, " 다음"), (1230, 2250, " 소식입니다."))
+    replies, sidecar, stats, _ = render(tmp_path, source, 2300)
+    assert replies == [D+"开始。", D+S+"그리고 다음", D+" 소식입니다."]
+    assert sidecar["turn_languages"] == ["zh", "ko", "ko"]
+    assert (stats["switch_deferred_turns"], stats["short_deferred_turns"]) == (1, 0)
+    source = record((0, 780, "<zh><spk1>开始。"), (1350, 1550, "<ko><spk2>그리고"),
+                    (1580, 2200, " 다음"), (2250, 2630, "<en><spk3>Hi"), (3100, 3570, " there"))
+    replies, _, stats, _ = render(tmp_path, source, 3700)
+    assert replies == [D+"开始。", W, D+S+"그리고 다음", D+S+"Hi there"]
+    assert (stats["switch_deferred_turns"], stats["short_deferred_turns"]) == (2, 0)
+
+
+def test_short_hold_before_switch_keeps_markers_and_original_order(tmp_path):
+    source = record((100, 400, "<zh><spk1>我"), (420, 1150, "知道"),
+                    (1200, 1400, "<en><spk2>OK"), (1500, 1740, "<ko><spk3>예"),
+                    (1900, 2380, " 맞아요"))
+    replies, index, stats, row = render(tmp_path, source, 2400)
+    assert replies == [W, D+"我知道"+S+"OK", D+S+"예 맞아요"]
+    assert index["turn_languages"] == [None, None, "ko"]
+    assert (stats["switch_deferred_turns"], stats["short_deferred_turns"]) == (1, 1)
+    assert [(e["turn"], e["kind"]) for e in row["recast"]["events"]] == [
+        (1, "short_deferred"), (2, "speaker_change"), (2, "switch_deferred"),
+        (3, "speaker_change"), (3, "audio_end")]
+
+
+@pytest.mark.parametrize("tag", ["<zh><spk2>", "<ko><spk1>"])
+def test_no_hold_across_attribution_or_on_a_new_speaker(tmp_path, tag):
+    source = record((400, 670, "<zh><spk1>我"), (710, 1150, tag+"A"), (1200, 2350, "B"))
+    assert render(tmp_path, source, 2350)[0] == [D+"我", D+S+"A", D+"B"]
+
+
+def test_respects_clip_boundaries_and_separate_punctuation(tmp_path):
+    source = record((200, 550, "<zh><spk1>我"), (700, 1250, "今天"))
+    source["synthesis"] = dict(sample_rate=1000, clips=[
+        dict(start_frame=0, end_frame=600), dict(start_frame=600, end_frame=1300)])
+    assert render(tmp_path, source, 1300)[0] == [D+"我", D+"今天"]
+    source = record((200, 550, "<zh><spk1>我"), (700, 1250, "。"))
+    assert render(tmp_path, source, 1300)[0] == [D+"我", D+"。"]
 
 
 def test_speaker_change_commits_and_language_change_waits_once(tmp_path):
@@ -180,3 +290,32 @@ def test_parallel_index_alignment_and_exact_bytes(tmp_path):
         assert meta == {"timestamp_line": meta["timestamp_line"], "train_sha256": hashlib.sha256(raw).hexdigest(),
                         "languages": ["ko", "zh"], "turn_languages": ["zh", None, "ko"]}
         assert json.loads(raw)["messages"][2]["content"] == D+"会议"+str(meta["timestamp_line"]-1)
+
+
+def test_cli_can_isolate_short_wait_without_changing_switches_or_audio(tmp_path):
+    audio(tmp_path, 3000)
+    source = tmp_path / "input.jsonl"
+    sample = record((200, 550, "<zh><spk1>我"), (600, 1230, "知道"),
+                    (1300, 1710, "<ko><spk2>네"), (1910, 2640, " 맞아요"))
+    source.write_text(json.dumps(sample)+"\n", encoding="utf-8")
+    output = []
+    for enabled in (True, False):
+        dest = tmp_path / str(enabled)
+        flags = [] if enabled else ["--no-short-wait"]
+        assert main([str(source), "--output-dir", str(dest), "--workers", "1", *flags]) == 0
+        summary = json.loads((dest / "summary.json").read_bytes())
+        assert summary["short_wait"]["enabled"] is enabled
+        stats = summary["by_chunk_ms"]["1000"]
+        assert stats["short_deferred_rows"] == stats["short_deferred_turns"] == int(enabled)
+        assert stats["switch_deferred_turns"] == 1
+        raw = (dest / "train.1000ms.jsonl").read_bytes().rstrip(b"\r\n")
+        index = json.loads((dest / "turns.jsonl").read_bytes())
+        assert index["train_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert index["turn_languages"] == [None if enabled else "zh", "zh", "ko"]
+        row = json.loads(raw)
+        validate_row(row, decode=True)
+        output.append(row)
+        assert row["messages"][6]["content"] == D+S+"네 맞아요"
+    assert output[0]["audios"] == output[1]["audios"]
+    assert output[0]["messages"][2]["content"] == W
+    assert output[1]["messages"][2]["content"] == D+"我"

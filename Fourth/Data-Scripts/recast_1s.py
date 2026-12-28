@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Fourth 1 s SFT from timed spans, deferring only fresh language switches."""
+"""Build 1 s SFT from timed spans with one-turn language and short-speech holds."""
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
@@ -13,6 +13,7 @@ import sys
 from time import monotonic
 
 from build_sft import checked_changes, json_line, normalize_source_record
+from recast_short_wait import MAX_GAP_MS, MAX_SPEECH_MS, short_wait_turns
 from fourth_asr.annotation_tail import project_open_tail
 from fourth_asr.continuation_punctuation import revise_continuation_periods
 from fourth_asr.protocol import DIRECT, SPK_CHANGE, WAIT, FourthProtocol
@@ -128,6 +129,24 @@ def defer_switches(units, replies, *, language_only=False):
     return deferred
 
 
+def defer_short_speech(units, replies, switches, protected):
+    """Switch decisions are final. Prepend each held reply to the very next audio turn."""
+    turns = short_wait_turns(units, switches, protected)
+    for turn in turns:
+        current, following = replies[turn-1], replies[turn]
+        body = POLICY.parse_reply(current["content"])
+        if not body or SPK_CHANGE in body:
+            raise ValueError("Short wait conflicts with a speaker boundary or an empty reply")
+        following["content"] = POLICY.format_text(body + POLICY.parse_reply(following["content"]))
+        current["content"] = WAIT
+    return turns
+
+
+def short_wait_settings(args):
+    return dict(enabled=not (getattr(args, "legacy", False) or getattr(args, "no_short_wait", False)),
+                max_speech_ms=MAX_SPEECH_MS, max_gap_ms=MAX_GAP_MS, max_delay_turns=1)
+
+
 def committed_languages(reference, replies):
     """Walk checked markers in final reply order, including delayed speech."""
     states = iter(lang for lang, _, text in reference if text.strip())
@@ -191,8 +210,9 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
         if short_tail:
             units, expected, stripped = project_open_tail(units, reference[-1][2], expected)
         frames = end_frame(max(u.end_ms for u in units), frames, rate)
+    use_short_wait = schedule is None and use_spans and not getattr(args, "no_short_wait", False)
+    barriers = synthesis_boundaries(record, units, stats) if args.continuation_gap_ms is not None or use_short_wait else ()
     if args.continuation_gap_ms is not None:
-        barriers = synthesis_boundaries(record, units, stats)
         revised, edits = revise_continuation_periods(units, args.continuation_gap_ms, protected=barriers)
         stats.update(edits)
         if revised is not units:
@@ -216,6 +236,7 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
         row, deferred = schedule(units, render)
     n = len(row["audios"])
     replies = row["messages"][2:2 + 2*n:2]
+    short = defer_short_speech(units, replies, deferred, barriers) if use_short_wait else []
     changes = checked_changes(expected, replies, POLICY)
     if sidecar is not None:
         sidecar.update(languages=sorted({lang for lang, _, _ in reference}),
@@ -223,6 +244,7 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     waits = sum(m["content"] == WAIT for m in replies)
     events = [{"turn": t, "kind": "speaker_change"} for t in changes]
     events.extend({"turn": t, "kind": "switch_deferred"} for t in deferred)
+    events.extend({"turn": t, "kind": "short_deferred"} for t in short)
     events.sort(key=lambda event: event["turn"])
     events.append({"turn": n, "kind": "annotation_end" if open_end else "audio_end"})
     meta = row["recast"] = dict(source_audio=str(path), chunk_ms=1000, merged_units=0, events=events)
@@ -234,7 +256,8 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     stats.update(audio_turns=n, wait_audio_turns=waits, direct_audio_turns=n-waits,
                  speaker_change_turns=len(changes), speaker_change_markers=expected.count(SPK_CHANGE),
                  open_ended_rows=int(open_end), terminal_periods_removed=int(stripped),
-                 switch_deferred_turns=len(deferred), punctuation_deferred_turns=0)
+                 switch_deferred_turns=len(deferred), punctuation_deferred_turns=0,
+                 short_deferred_turns=len(short), short_deferred_rows=int(bool(short)))
     covered = 0
     gaps = []
     stamps = record["timestamps"]
@@ -289,6 +312,8 @@ def ordered_results(source, root, args, processor=process_line):
 
 def parse_recast_args(parser, argv=None):
     """Keep production defaults identical for full, main-only and single-speaker term builds."""
+    parser.add_argument("--no-short-wait", action="store_true",
+                        help="主集关闭短片段等待，保留原有换语种等待和标点策略")
     parser.add_argument("--tail-policy", choices=("keep", "short-open", "annotated-prefix"),
                         help="默认 short-open，尾隙小于 1 秒时按标注截尾并移除普通句末句号")
     group = parser.add_mutually_exclusive_group()
@@ -316,7 +341,7 @@ def main(argv=None):
     parser.add_argument("input", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--audio-root", type=Path)
-    parser.add_argument("--workers", type=int, default=1, help="CPU processes for record conversion (default: 1)")
+    parser.add_argument("--workers", type=int, default=32, help="CPU processes for record conversion (default: 32)")
     parser.add_argument("--number-format", choices=("normalized", "verbatim"), default="normalized")
     parser.add_argument("--focused-prompt", action="store_true",
                         help="直接写入新版原语转录指令，同步计算 turns.jsonl 校验值")
@@ -363,7 +388,8 @@ def append_records(src, root, args, dst, index, errors, *, processor=process_lin
             if index is not None:
                 index.flush()
             speed = line / max(monotonic() - started, 0.001)
-            print(f"{label}Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s",
+            print(f"{label}Rows {line} | kept {kept} | rejected {bad} | {speed:.1f} rows/s"
+                  f" | 短片段等待 {stats['short_deferred_turns']:,} | 切换等待 {stats['switch_deferred_turns']:,}",
                   file=sys.stderr, flush=True)
     return kept, bad, stats, longest
 
@@ -398,6 +424,8 @@ def write_dataset(args, parser, *, processor=process_line, report_fields=None):
     if not args.legacy:
         report.update(release_on="span-or-segment", switch_delay_rule="language_only",
                       turn_index=turns.name)
+    if processor is process_line:
+        report["short_wait"] = short_wait_settings(args)
     if args.continuation_gap_ms is not None:
         report["continuation_gap_ms"] = args.continuation_gap_ms
     if args.focused_prompt:
