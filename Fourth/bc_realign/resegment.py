@@ -223,8 +223,10 @@ def infer_batch(work, parts, signature, generator, retry, backlog=None):
         changed = False
         for i, entry in enumerate(entries):
             if not existing:
+                # A compact handoff can mix fresh rows and unfinished retries.
+                # Once there is a local checkpoint it always supersedes the seed.
                 results.append(dict(error=entry["error"], attempts=0, source_error=True)
-                               if "error" in entry else dict(attempts=0))
+                               if "error" in entry else entry.get("retry_seed", dict(attempts=0)))
             if "job" not in entry:
                 stats["source"] += 1
                 continue
@@ -411,8 +413,9 @@ def infer(args):
                     child.join()
         if next(work_batches(args.work, info, signature, False, args.queue_size), None) is not None:
             raise RuntimeError("仍有推理分片未完成，请续跑")
+        following = "请打包结果回传" if "share" in info else "请运行 finish 检查并恢复原序"
         print(f"[推理完成] 本次通过 {progress[0]:,} 行，最终复核 {progress[1]:,} 行，"
-              f"实际请求 {progress[2]:,} 次。请运行 finish 检查并恢复原序")
+              f"实际请求 {progress[2]:,} 次。{following}")
 
 
 def finish_items(merged, work, info):

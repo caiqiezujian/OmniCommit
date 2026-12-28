@@ -125,7 +125,12 @@ def configure(args):
         asr_id, align_id = model_id(args.asr_model), model_id(args.align_model)
         root = args.audio_root or Path(summary.get("original", str(prep / "unused"))).parent
         source, partial = prep, bool(args.limit)
-        if args.segmented:
+        if getattr(args, "wave_phrases", None):
+            # Sparse per-wave input preserves the original grade_line. Only
+            # parallel.py can join both waves against the full clean manifest.
+            source, partial = args.wave_phrases.resolve(), True
+            refs = [fingerprint(source / "index.json"), *load(source / "index.json")["inputs"]]
+        elif args.segmented:
             from bc_realign import precut
             if (work / "plan.json").exists() and "phrases" not in load(work / "plan.json"):
                 raise ValueError("旧对齐目录未使用 27B 切分，请用新工作目录")
@@ -145,7 +150,10 @@ def configure(args):
             plan["mms_fa"] = dict(uroman=version("uroman"), files=[
                 fingerprint(args.ctc_model / name) for name in
                 ("config.json", "preprocessor_config.json", "vocab.json", "model.safetensors")])
-        if args.segmented:
+        if getattr(args, "wave_phrases", None):
+            plan["phrases"] = str(source)
+            plan["sparse_wave"] = True
+        elif args.segmented:
             plan["phrases"] = str(source)
             plan["segmented"] = str(args.segmented.resolve())
         work.mkdir(parents=True, exist_ok=True)
@@ -154,6 +162,8 @@ def configure(args):
             print("[提示] 未配置 CTC，阿语、泰语等录音将保留并列入复核，不会使用虚构时间戳")
     else:
         plan = load(work / "plan.json")
+        if plan.get("sparse_wave"):
+            raise ValueError("分批重标必须使用 parallel.py finish 核验完整覆盖")
         if plan["version"] != VERSION or plan.get("alignment_policy") != ALIGN_POLICY:
             raise ValueError("旧声学断点缺少换语种边界检查，请保留切分结果并用新工作目录运行 align")
         check_inputs(plan)
@@ -641,11 +651,13 @@ def finish_jobs(plan, work):
             yield (batch,)
 
 
-def finish(args, plan):
+def finish(args, plan, *, jobs=None):
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
         raise ValueError(f"请使用新的重标输出目录 {output}")
-    if plan.get("phrases"):
+    if jobs is not None:
+        cfg = dict(mode="precut", waves=plan["waves"])
+    elif plan.get("phrases"):
         cfg = dict(segmented=plan["segmented"], mode="precut")
     else:
         cfg = load(args.work / "segment.json")
@@ -666,7 +678,8 @@ def finish(args, plan):
             reviews = {code: writer(f"review/{code}.jsonl") for code in ISSUES}
             statuses, words = writer("status.jsonl"), writer("word_timestamps.jsonl")
             pool = stack.enter_context(ProcessPoolExecutor(args.workers)) if args.workers > 1 else None
-            for batch in ordered(pool, finish_batch, finish_jobs(plan, args.work), args.workers):
+            tasks = jobs if jobs is not None else finish_jobs(plan, args.work)
+            for batch in ordered(pool, finish_batch, tasks, args.workers):
                 for status, raw, audit, review, langs in batch:
                     g = status["grade"]
                     streams[g].write(raw)
@@ -710,7 +723,7 @@ def finish(args, plan):
                        word_timestamps_sha256=words_digest.hexdigest(), switch_stats=stats,
                        segment=cfg, audio_map_sha256=plan["audio_map_sha256"], status_sha256=digest.hexdigest())
         (stage / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-        metric = "通过的新短语" if plan.get("phrases") else "已拆分的旧单元"
+        metric = "通过的新短语" if cfg.get("mode") == "precut" else "已拆分的旧单元"
         lines = ["# B/C 重标结果", "", f"| 组别 | 录音数 | 通过 | 待复核 | {metric} |",
                  "|---|---:|---:|---:|---:|"]
         for g, s in results.items():

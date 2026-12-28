@@ -1,0 +1,262 @@
+"""Read flushed alignment rows without blocking the GPUs. Never use unsealed rows for publication."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from itertools import groupby
+import json
+from pathlib import Path
+from threading import Event, Thread
+
+from bc_realign.run import dump, sha
+
+GROUPS = {
+    "B": "B", "C": "C", "monolingual": "单语", "multilingual": "多语",
+    "overlap": "Overlap 目录命中", "suspected_overlap": "旧片段交叠线索",
+    "short_switch": "换语种后旧标注 ≤1 秒", "brief_switch": "换语种后短文本",
+}
+DURATIONS = ("gt_2000ms", "gt_3000ms", "gt_5000ms")
+
+
+def atomic(path, raw):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(path)
+
+
+def _switch_flags(units):
+    flags = set()
+    for i, (lang, group) in enumerate(groupby(units, key=lambda u: u["language"])):
+        if not i:
+            continue
+        items = list(group)
+        hints = [u.get("search_ms") for u in items]
+        if all(hints) and max(x[1] for x in hints) - min(x[0] for x in hints) <= 1000:
+            flags.add("short_switch")
+        text = "".join(u["text"] for u in items)
+        letters = sum(c.isalnum() for c in text)
+        if 0 < letters <= 4 or (lang not in {"zh", "ja", "th", "ko"} and
+                                0 < letters <= 12 and len(text.split()) <= 2):
+            flags.add("brief_switch")
+    return flags
+
+
+def _example(job, ev, tags):
+    units = job.get("units", [])
+    data = {k: job[k] for k in ("merged_line", "original_line", "grade", "grade_line", "audio")}
+    data.update(tags=sorted(tags), issues=ev["issues"], detail=ev.get("detail", ""),
+                asr=ev.get("asr"), runs=ev.get("runs", []), switches=ev.get("switches", []))
+    data["phrases"] = []
+    for i, unit in enumerate(units):
+        phrase = dict(unit)
+        if ev.get("words"):
+            words = ev["words"][i]
+            phrase["new_ms"] = [words[0]["start_ms"], words[-1]["end_ms"]]
+        data["phrases"].append(phrase)
+    return data
+
+
+class Stats:
+    def __init__(self, total, indexed):
+        self.total, self.indexed = total, indexed
+        self.counts = Counter(rows=0, passed=0, failed=0, not_aligned=0)
+        self.issues = Counter()
+        self.durations = Counter(phrases=0, gt_2000ms=0, gt_3000ms=0, gt_5000ms=0)
+        self.groups, self.languages = defaultdict(Counter), defaultdict(Counter)
+        self.examples = {}
+
+    def add(self, job, ev):
+        if job["merged_line"] != ev["merged_line"] or not isinstance(ev["issues"], list):
+            raise ValueError("阶段报告发现原文和声学证据行号不符")
+        tags = {job["grade"]}
+        if job.get("overlap"):
+            tags.add("overlap")
+        if job.get("suspected_overlap"):
+            tags.add("suspected_overlap")
+        units = job.get("units", [])
+        languages = {u["language"] for u in units}
+        if len(languages) > 1:
+            tags.add("multilingual")
+            tags.update(_switch_flags(units))
+        elif languages:
+            tags.add("monolingual")
+        failed = bool(ev["issues"])
+        if job.get("issue"):
+            if job["issue"] not in ev["issues"]:
+                raise ValueError("切分异常行未正确分流")
+            result = "not_aligned"
+        elif failed:
+            result = "failed"
+        else:
+            result = "passed"
+            if not units or len(ev.get("words", [])) != len(units):
+                raise ValueError("通过的声学行缺少短语时间戳")
+            longest = 0
+            for group in ev["words"]:
+                length = group[-1]["end_ms"] - group[0]["start_ms"]
+                if length <= 0:
+                    raise ValueError("阶段报告发现无效时间戳")
+                longest = max(longest, length)
+                self.durations["phrases"] += 1
+                for key, threshold in zip(DURATIONS, (2000, 3000, 5000)):
+                    self.durations[key] += length > threshold
+            if longest > 2000:
+                tags.add("long_phrase")
+        self.issues.update(set(ev["issues"]))
+        self.counts["rows"] += 1
+        self.counts[result] += 1
+        for key in tags:
+            self.groups[key][result] += 1
+        for lang in languages:
+            self.languages[lang][result] += 1
+        keys = ["error_" + issue for issue in ev["issues"]] if failed else ["passed"]
+        keys.extend(f"{k}_{result}" for k in tags if k not in ("B", "C"))
+        for key in keys:
+            if key not in self.examples:
+                self.examples[key] = _example(job, ev, tags)
+
+    def summary(self, complete=False):
+        return dict(total=self.total, complete=complete, overlap_index=self.indexed, counts=self.counts,
+                    groups=self.groups, languages=self.languages, issues=self.issues, durations=self.durations)
+
+    def absorb(self, data):
+        if data["overlap_index"] != self.indexed or not data["complete"]:
+            raise ValueError("阶段报告不完整或使用了不同的 Overlap 索引")
+        for key in ("counts", "issues", "durations"):
+            getattr(self, key).update(data[key])
+        for key in ("groups", "languages"):
+            for name, stats in data[key].items():
+                getattr(self, key)[name].update(stats)
+
+
+def _rate(n, total):
+    return f"{n / total:.2%}" if total else "—"
+
+
+def markdown(stats, name, complete):
+    c, d = stats.counts, stats.durations
+    checked = c["passed"] + c["failed"]
+    label = {"first": "首批", "rest": "四卡补跑批", "all": "两批合计"}[name]
+    lines = [f"# {label}声学质量{'汇总' if complete else '进度'}", "",
+             f"已读取 {c['rows']:,}/{stats.total:,} 行。切分或源数据异常 {c['not_aligned']:,} 行，"
+             f"进入声学检查 {checked:,} 行，通过 {c['passed']:,} 行，失败 {c['failed']:,} 行，"
+             f"声学通过率 {_rate(c['passed'], checked)}，全体已读行通过率 {_rate(c['passed'], c['rows'])}。",
+             "", "声学通过仍需重建和 SFT 筛选。每条多语录音计入所涉及的每种语言，分组之间可能重叠。"
+             "阶段数据按实际写盘顺序累计，不能视为全量随机抽样。", "",
+             "| 分组 | 声学检查 | 通过 | 失败 | 通过率 | 切分或源异常 |",
+             "|---|---:|---:|---:|---:|---:|"]
+    group_rows = [(title, stats.groups.get(key, Counter())) for key, title in GROUPS.items()]
+    language_rows = [("语种 " + key, stats.languages[key]) for key in sorted(stats.languages)]
+    for title, counts in group_rows + language_rows:
+        if title == GROUPS["overlap"] and not stats.indexed:
+            lines.append("| Overlap 目录命中 | 未提供索引 | — | — | — | — |")
+            continue
+        n = counts["passed"] + counts["failed"]
+        lines.append(f"| {title} | {n:,} | {counts['passed']:,} | {counts['failed']:,} "
+                     f"| {_rate(counts['passed'], n)} | {counts['not_aligned']:,} |")
+    lines.extend(["", "旧片段交叠只依据拼接区间或不同说话人的旧时间戳。换语种后按连续同语种段统计，"
+                  "短文本指最多 4 个字母或数字字符，非中日韩泰另含最多 2 个词且不超过 12 个字符的片段。",
+                  "", "## 新短语时长", "",
+                  f"仅统计声学通过的 {d['phrases']:,} 个新短语，区间来自首末字词的对齐时间。"
+                  f"其中 {stats.groups.get('long_phrase', {}).get('passed', 0):,} 条录音含超过 2 秒的短语。",
+                  "", "| 阈值 | 超过阈值 | 占比 |", "|---|---:|---:|"])
+    for sec, key in zip((2, 3, 5), DURATIONS):
+        lines.append(f"| {sec} 秒 | {d[key]:,} | {_rate(d[key], d['phrases'])} |")
+    lines.extend(["", "## 异常原因", "", "同一行可以有多个原因。", ""])
+    lines.extend(f"- {k}  共 {n:,} 行" for k, n in stats.issues.most_common())
+    return "\n".join(lines) + "\n"
+
+
+def write(folder, stats, name, *, complete=False, milestone=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    raw = dump(stats.summary(complete))
+    text = markdown(stats, name, complete).encode("utf-8")
+    if milestone:
+        prefix = f"{stats.counts['rows']:09d}"
+        # A resumed run may encounter already completed shards in a different
+        # order. Preserve the actual snapshots of the original run.
+        if not (folder / (prefix + ".json")).exists():
+            atomic(folder / (prefix + ".md"), text)
+            atomic(folder / (prefix + ".json"), raw)
+    if stats.examples:
+        atomic(folder / "examples.jsonl", b"".join(dump(dict(category=k, **v)) for k, v in stats.examples.items()))
+    atomic(folder / "latest.md", text)
+    atomic(folder / "latest.json", raw)
+    print(f"[质量 {name}] 已读 {stats.counts['rows']:,}/{stats.total:,} 行，声学通过 {stats.counts['passed']:,}，"
+          f"异常 {stats.counts['failed']:,}，切分或源异常 {stats.counts['not_aligned']:,}，{folder / 'latest.md'}",
+          flush=True)
+
+
+class Monitor:
+    """Watch atomic shard renames and incomplete final writes. Rebuild counters on resume."""
+
+    def __init__(self, work, plan, index, folder, interval):
+        self.work, self.plan, self.folder, self.interval = work, plan, folder, interval
+        self.stats = Stats(index["rows"], index["overlap_index"])
+        self.positions = {}
+        self.sealed = set()
+        self.stop, self.error = Event(), None
+
+    def poll(self, *, final=False):
+        for part in self.plan["parts"]:
+            name = part["name"]
+            if name in self.sealed:
+                continue
+            done = self.work / "align" / (name + ".jsonl")
+            sealed = done.is_file()
+            path = done if sealed else done.with_suffix(".partial")
+            if not sealed and final:
+                raise ValueError(f"声学分片尚未完成 {name}")
+            try:
+                stream = path.open("rb")
+            except FileNotFoundError:
+                if final:
+                    raise
+                continue  # Not started, or atomically renamed while polling.
+            src = Path(self.plan["phrases"]) / (part["grade"] + ".jsonl")
+            with stream, src.open("rb") as source:
+                offset, point = self.positions.get(name, (0, part["start"]))
+                stream.seek(offset)
+                source.seek(point)
+                while raw := stream.readline():
+                    if not raw.endswith(b"\n"):
+                        if sealed:
+                            raise ValueError(f"声学分片尾行截断 {name}")
+                        break
+                    original = source.readline()
+                    evidence = json.loads(raw)
+                    if not original or source.tell() > part["end"] or evidence["source_sha256"] != sha(original):
+                        raise ValueError(f"阶段统计遇到声学断点错位 {name}")
+                    self.stats.add(json.loads(original), evidence)
+                    self.positions[name] = stream.tell(), source.tell()
+                    n = self.stats.counts["rows"]
+                    if n == min(1000, self.interval) or n % self.interval == 0:
+                        write(self.folder, self.stats, self.work.name, milestone=True)
+                if sealed:
+                    if source.tell() != part["end"]:
+                        raise ValueError(f"声学分片缺少记录 {name}")
+                    self.sealed.add(name)
+        if final and self.stats.counts["rows"] != self.stats.total:
+            raise ValueError("阶段报告与应有总行数不符")
+
+    def _watch(self):
+        try:
+            while not self.stop.wait(5):
+                self.poll()
+        except Exception as exc:
+            self.error = exc
+            print(f"[质量异常] {exc}。保留声学任务，汇总前将终止检查。", flush=True)
+
+    def run(self, launch):
+        # A small first preview, then snapshots at exact row milestones.
+        thread = Thread(target=self._watch, daemon=True)
+        thread.start()
+        try:
+            launch()
+        finally:
+            self.stop.set()
+            thread.join()
+        if self.error:
+            raise self.error
+        self.poll(final=True)
+        write(self.folder, self.stats, self.work.name, complete=True)
+        return self.stats.summary(True)

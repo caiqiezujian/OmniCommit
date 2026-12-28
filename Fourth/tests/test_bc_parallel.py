@@ -1,0 +1,293 @@
+"""CPU tests for the 8+4 cutover, standalone requeue, partial reports and ordered publication."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_bc_flow import flow, read, TRANSCRIPT
+from test_bc_resegment_share import hosts, OK, ALTERNATE, FINAL, PENDING
+from test_bc_resegment_share_cli import FAKE_VLLM
+from bc_realign import handoff, parallel, partition, quality, resegment as pipe, resegment_share as share, waves
+from bc_realign.run import dump, load, sha
+
+
+def _files(folder):
+    return {p.name: p.read_bytes() for p in (folder / "answers").glob("*")}
+
+
+def test_partial_overlap_and_standalone_bundle(hosts, tmp_path):
+    eight, four, parts, child, sig, other = hosts
+    remote = tmp_path / "four copies"
+    back, snapshot = tmp_path / "back", tmp_path / "snapshot"
+    invalid = dict(error=pipe.read_part(eight, parts[-1])[0]["error"], source_error=True, attempts=0)
+    recovered = dict(pending=True, attempts=3, error="from old recovery")
+    pipe.write_result(eight, parts[-2], sig, [OK, FINAL, FINAL])
+    pipe.write_result(eight, parts[4], sig, [PENDING, recovered, OK])
+    pipe.write_result(four, child[0], other, [invalid, OK])
+    pipe.write_result(four, child[1], other, [ALTERNATE, PENDING, OK])
+    (eight / "answers/000005.tmp").write_bytes(b"half written")
+    share.pack(four, back)
+    before = _files(eight), _files(four), _files(back)
+    with pipe.exclusive(eight), pytest.raises(ValueError, match="独占"):
+        handoff.split(eight, back, snapshot, workers=1)
+    info = handoff.split(eight, back, snapshot, workers=2)
+    assert (_files(eight), _files(four), _files(back)) == before
+    assert info["counts"] == dict(ready=16, from_eight=14, from_four=2, invalid_source=1,
+                                   pending=3, unstarted=9, both=3, different_valid_cuts=1, review=0)
+    assert info["remaining"] == 12
+    conflicts = read(snapshot / "decisions" / parts[-2]["name"])
+    assert conflicts[0]["answer"] == OK and conflicts[0]["alternate"] == ALTERNATE
+    assert conflicts[1]["answer"] == PENDING and conflicts[2]["answer"] == OK
+    shutil.copytree(snapshot / "remaining", remote)
+    sub = pipe.manifest(remote)
+    todo = [x for part in sub["parts"] for x in pipe.read_part(remote, part)]
+    assert [x["meta"]["merged_line"] for x in todo] == [13, 14, *range(16, 25), 26]
+    assert [x["retry_seed"] for x in todo if "retry_seed" in x] == [PENDING, recovered, PENDING]
+    # The remote server only needs the new bundle, weights and vLLM. No repo, audios or old job.
+    fake, logs = tmp_path / "fake", tmp_path / "remote"
+    fake.mkdir()
+    logs.mkdir()
+    (fake / "vllm.py").write_text(FAKE_VLLM, encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(fake), TEST_GENERATIONS=str(logs))
+    done = tmp_path / "done"
+
+    def execute(*argv):
+        proc = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", *map(str, argv)], cwd=remote,
+                              env=env, timeout=100, encoding="utf-8", capture_output=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    execute("run_4gpu.py", "--gpu-memory", "0.78")
+    execute("run_4gpu.py")
+    assert sum(len(read(p)) for p in logs.glob("*.jsonl")) == 12
+    execute("runtime/bc_realign/resegment_share.py", "pack", ".", done)
+    first = list(handoff.decisions(snapshot, info))
+    second = list(handoff.decisions(snapshot, info, done))
+    assert all((a is None) != (b is None) for a, b in zip(first, second, strict=True))
+    assert [second[k - 1][2]["attempts"] for k in (13, 14, 16, 26)] == [2, 4, 1, 2]
+    assert (_files(eight), _files(four), _files(back)) == before
+    with pytest.raises(ValueError, match="不可按原分片"):
+        share.merge(eight, done, workers=1)
+    with pytest.raises(ValueError, match="不匹配"):
+        list(handoff.decisions(snapshot, info, back))
+    (done / "answers/000000.jsonl").unlink()
+    with pytest.raises(ValueError, match="打包清单"):
+        list(handoff.decisions(snapshot, info, done))
+
+
+def test_broken_pack_cannot_install_or_destroy_old_answers(hosts, tmp_path):
+    eight, four, parts, child, sig, other = hosts
+    back, snapshot = tmp_path / "back", tmp_path / "snapshot"
+    pipe.write_result(four, child[1], other, [OK, PENDING, FINAL])
+    share.pack(four, back)
+    old = _files(eight)
+    (back / "answers/000001.jsonl").write_bytes(b"{}\n")
+    with pytest.raises(ValueError, match="损坏"):
+        handoff.split(eight, back, snapshot, 1)
+    assert _files(eight) == old and not snapshot.exists()
+
+
+def _install(folder, info, local, verified=None):
+    folder.mkdir(exist_ok=True)
+    cfg = dict(manifest=sha(dump(info)), code=pipe.code_id(), **local, tp=2, max_model_len=8192, retries=1)
+    (folder / "manifest.json").write_bytes(dump(info))
+    (folder / "inference.json").write_bytes(dump(cfg))
+    (folder / "answers").mkdir()
+    if verified:
+        (folder / "verified.json").write_bytes(dump(dict(**local, model_hash=verified)))
+    return sha(dump(cfg))
+
+
+def _setup(flow, tmp_path, monkeypatch, *, closed=False):
+    model = tmp_path / "local_model"
+    (model / "ar").mkdir()
+    (model / "ar/config.json").write_bytes(b"{}")
+    local, digest = share.model_identity(model)
+    master, old = tmp_path / "bc_resegment_work_v3", tmp_path / "old"
+    monkeypatch.setattr(pipe, "PART_SIZE", 1)
+    partition.run(flow.prepared, tmp_path / "merged", workers=1)
+    info = pipe.prepare(tmp_path / "merged/merged.jsonl", master, workers=1)
+    sig = _install(master, info, local)
+    part0, part1 = info["parts"]
+    assert pipe.read_part(master, part0)[0]["meta"]["grade"] == "C"
+    job = pipe.read_part(master, part1)[0]["job"]
+    assert job["blocks"][0]["text"] == TRANSCRIPT
+    selected = dict(part1, name="000000.jsonl", original=part1["name"])
+    child = dict(version=1, jobs=1, invalid=0, rows=1, partial=True, parts=[selected],
+                 share=dict(parent=sig, model_hash=digest, model_dir=str(model), code=pipe.code_id(),
+                            policy=share.policy(load(master / "inference.json"))))
+    four_sig = _install(old, child, local, digest)
+    pipe.write_result(master, part0, sig, [FINAL if closed else PENDING])
+    cuts = pipe.text.validate(job, json.dumps([["请把最新的", "会议记录", "放在桌上。"]]))
+    pipe.write_result(old, selected, four_sig, [dict(cuts=cuts, attempts=1)])
+    share.pack(old, tmp_path / "bc_4gpu_snapshot")
+    # Older releases packed result-only snapshots without the inventory.
+    (tmp_path / "bc_4gpu_snapshot/packed.json").unlink()
+    args = ["--data-dir", str(tmp_path), "--workers", "1"]
+    meta = parallel.main(["split", *args])
+    assert meta["remaining"] == (0 if closed else 1)
+    assert meta["counts"]["ready"] == 1
+    overlap = tmp_path / "overlap_bc"
+    overlap.mkdir()
+    (overlap / "index.tsv").write_text("original_line\toutput_line\tline\tgrade\tgrade_line\treasons\n"
+                                       "2\t2\t2\tB\t1\tlong\n", encoding="utf-8")
+    return [*args, "--prepared", str(flow.prepared), "--gpus", "cpu", "--asr-model", str(model),
+            "--align-model", str(model), "--ctc-model", str(model), "--report-every", "1",
+            "--shards", "2", "--prefetch-workers", "0"], tmp_path / "bc_parallel", local, digest
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_two_waves_first_before_four_done_and_restore_paths(flow, tmp_path, monkeypatch, closed):
+    args, root, local, digest = _setup(flow, tmp_path, monkeypatch, closed=closed)
+    finish = ["finish", *args, "--abc", str(tmp_path / "abc")]
+    with pytest.raises(ValueError, match="尚未完成"):
+        parallel.main(finish)
+    report = parallel.main(["first", *args])
+    assert report["counts"]["passed"] == 1
+    assert report["groups"]["overlap"]["passed"] == 1
+    assert report["counts"]["not_aligned"] == int(closed)
+    assert report["durations"]["phrases"] == 3
+    assert (root / "reports/first/000000001.md").exists()
+    assert read(root / "reports/first/examples.jsonl")[0]["phrases"][0]["new_ms"] == [100, 1390]
+    first_writes = {p: p.stat().st_mtime_ns for p in (root / "first/align").glob("*")}
+    parallel.main(["first", *args])
+    assert flow.heard == [4500]
+    with pytest.raises(ValueError, match="发生变化"):
+        parallel.main([*finish, "--similarity", "0.9"])
+    if not closed:
+        with pytest.raises(FileNotFoundError):
+            parallel.main(finish)
+        assert not (root / "rest/phrases").exists()
+        remote = tmp_path / "remaining"
+        shutil.copytree(root / "snapshot/remaining", remote)
+        child = pipe.manifest(remote)
+        sig = _install(remote, child, local, digest)
+        part, = child["parts"]
+        pipe.write_result(remote, part, sig, [PENDING])
+        with pytest.raises(ValueError, match="待重试"):
+            share.pack(remote, tmp_path / "bc_4gpu_done")
+        pipe.write_result(remote, part, sig, [dict(cuts=[[6]], attempts=2)])
+        share.pack(remote, tmp_path / "bc_4gpu_done")
+    else:
+        assert not (root / "snapshot/remaining").exists()
+    result = parallel.main(finish)
+    assert result["pending_rows"] == result["structural_only_rows"] == result["timestamped_rows"] == 1
+    assert read(root / "screened/timestamped.jsonl")[0]["audios"] == flow.long["audios"]
+    assert read(root / "screened/pending.jsonl")[0]["audios"] == flow.bad["audios"]
+    assert read(root / "screened/structural_only.jsonl")[0]["audios"] == flow.keep["audios"]
+    assert load(root / "reports/all/latest.json")["counts"]["rows"] == 2
+    assert [r["merged_line"] for r in read(root / "realigned/word_timestamps.jsonl")] == [2, 1]
+    assert parallel.main(finish) == result
+    assert flow.heard == ([4500] if closed else [4500, 6000])
+    assert all(p.stat().st_mtime_ns == stamp for p, stamp in first_writes.items())
+
+
+def test_partial_monotone_reports_short_switch_and_failed_rows(tmp_path):
+    work, folder = tmp_path / "first", tmp_path / "reports"
+    (work / "align").mkdir(parents=True)
+    units = [dict(text="昨天", language="zh", search_ms=[0, 2000]),
+             dict(text="네", language="ko", search_ms=[2000, 2500])]
+    rows = [dict(merged_line=n, grade="B", grade_line=n, audio="foo.wav", original_line=n, units=units,
+                 suspected_overlap=True) for n in (1, 2)]
+    raw = list(map(dump, rows))
+    (work / "B.jsonl").write_bytes(b"".join(raw))
+    plan = dict(phrases=str(work), parts=[dict(grade="B", start=0, end=sum(map(len, raw)), name="B-0001")])
+    index = dict(rows=2, overlap_index=False)
+    watch = quality.Monitor(work, plan, index, folder, 1)
+    ev1 = dump(dict(merged_line=1, issues=[], source_sha256=sha(raw[0]),
+                    words=[[dict(start_ms=0, end_ms=5200)], [dict(start_ms=5300, end_ms=5500)]]))
+    ev2 = dump(dict(merged_line=2, issues=["alignment_failed"], source_sha256=sha(raw[1])))
+    path = work / "align/B-0001.partial"
+    path.write_bytes(ev1 + ev2[:20])
+    watch.poll()
+    assert load(folder / "latest.json")["counts"]["rows"] == 1
+    watch.poll()
+    path.write_bytes(ev1 + ev2)
+    watch.poll()
+    path.rename(path.with_suffix(".jsonl"))
+    watch.poll(final=True)
+    assert watch.stats.counts["rows"] == 2
+    assert watch.stats.durations == dict(phrases=2, gt_2000ms=1, gt_3000ms=1, gt_5000ms=1)
+    for key in ("short_switch", "brief_switch", "multilingual", "suspected_overlap"):
+        assert watch.stats.groups[key] == dict(passed=1, failed=1)
+    assert "未提供索引" in (folder / "latest.md").read_text(encoding="utf-8")
+    replay = quality.Monitor(work, plan, index, folder, 1)
+    assert replay.run(lambda: None) == watch.stats.summary(True)
+    path.with_suffix(".jsonl").write_bytes(ev1 + ev1)
+    with pytest.raises(ValueError, match="错位"):
+        quality.Monitor(work, plan, index, folder, 1).poll(final=True)
+
+
+def test_interleaved_grade_join_rejects_gaps_and_duplicate_ownership(tmp_path):
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    (prepared / "B.jsonl").write_bytes(b"1\n2\n3\n4\n")
+    (prepared / "C.jsonl").write_bytes(b"")
+
+    def phase(name, positions):
+        work = tmp_path / name
+        (work / "align").mkdir(parents=True)
+        (work / "C.jsonl").write_bytes(b"")
+        jobs = b"".join(dump(dict(grade="B", grade_line=n)) for n in positions)
+        (work / "B.jsonl").write_bytes(jobs)
+        (work / "align/block.jsonl").write_bytes(b"".join(dump(dict(id=n)) for n in positions))
+        return work, dict(phrases=str(work), parts=[dict(name="block", grade="B", start=0, end=len(jobs))])
+
+    first = phase("first", [1, 3])
+    counts = dict(B=4, C=0)
+    batches = waves.joined_batches(prepared, [first, phase("rest", [2, 4])], counts)
+    assert [(pos, int(original), json.loads(ev)["id"]) for (batch,) in batches
+            for _, pos, original, ev, _, _ in batch] == [(n, n, n) for n in range(1, 5)]
+    for name, positions in (("missing", [2]), ("duplicate", [1, 2, 4])):
+        with pytest.raises(ValueError, match="重复|合计行数"):
+            list(waves.joined_batches(prepared, [first, phase(name, positions)], counts))
+
+
+def test_tampered_returned_cuts_and_wrong_overlap_never_reach_model(flow, tmp_path, monkeypatch):
+    args, root, local, digest = _setup(flow, tmp_path, monkeypatch)
+    bad = tmp_path / "bad.tsv"
+    bad.write_text("original_line\tline\tgrade\tgrade_line\n2\t2\tC\t1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Overlap 索引"):
+        waves.prepare(flow.prepared, root / "snapshot", tmp_path / "invalid", 1, bad)
+    assert not (tmp_path / "invalid").exists()
+    parallel.main(["first", *args])
+    remote = tmp_path / "remaining"
+    shutil.copytree(root / "snapshot/remaining", remote)
+    child = pipe.manifest(remote)
+    sig = _install(remote, child, local, digest)
+    part, = child["parts"]
+    pipe.write_result(remote, part, sig, [dict(cuts=[[500]], attempts=2)])
+    share.pack(remote, tmp_path / "bc_4gpu_done")
+    with pytest.raises(ValueError):
+        parallel.main(["finish", *args])
+    assert flow.heard == [4500]
+    assert not (root / "rest/phrases").exists()
+    assert not (root / "screened").exists()
+
+
+def test_pending_seed_carries_reason_round_and_attempts_only_once(hosts, tmp_path):
+    eight, four, parts, child, sig, other = hosts
+    snapshot = tmp_path / "snapshot"
+    pipe.write_result(eight, parts[4], sig, [OK, PENDING, OK])
+    pipe.write_result(four, child[1], other, [OK, OK, OK])
+    share.pack(four, tmp_path / "packed")
+    handoff.split(eight, tmp_path / "packed", snapshot, workers=1)
+    remote = tmp_path / "compact"
+    shutil.copytree(snapshot / "remaining", remote)
+    (remote / "answers").mkdir()
+    part = pipe.manifest(remote)["parts"][0]
+
+    class Generator:
+        def generate(self, jobs, reasons, rounds):
+            assert reasons == ["retry", "", ""]
+            assert rounds == [1, 0, 0]
+            return [OK] * 3
+
+    stats = pipe.infer_batch(remote, [part], "test", Generator(), False, backlog=[])
+    assert stats["sent"] == 3 and stats["passed"] == 3
+    assert pipe.read_result(remote, part, "test") == [dict(OK, attempts=2), OK, OK]
+    assert pipe.infer_batch(remote, [part], "test", Generator(), False, backlog=[])["sent"] == 0

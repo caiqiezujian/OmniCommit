@@ -145,6 +145,13 @@ def run(args):
     share = info["share"]
     if share["code"] != pipe.code_id():
         raise ValueError("请使用随导出目录携带的推理代码")
+    compact = share.get("kind") == "remaining"
+    if compact:
+        if load(work / "assignment.json") != dict(manifest=sha(dump(info))):
+            raise ValueError("补跑包清单已改变，请重新传输")
+        for part in info["parts"]:
+            if sha((work / "inputs" / part["name"]).read_bytes()) != part["digest"]:
+                raise ValueError(f"补跑输入损坏，请重新传输 {part['name']}")
     default = share["model_dir"]
     if (work / "inference.json").is_file():
         default = Path(load(work / "inference.json")["model"][0]).parent
@@ -154,12 +161,18 @@ def run(args):
         raise ValueError("两台机器的模型或分词器内容不同，请核对 --model")
     pin(work / "verified.json", dict(**local, model_hash=digest))
     settings = share["policy"]
-    print(f"[四卡] 共 {len(info['parts'])} 片，原分片倒序 "
-          f"{info['parts'][0]['original']} → {info['parts'][-1]['original']}", flush=True)
+    if compact:
+        print(f"[四卡补跑] 共 {len(info['parts'])} 片，{info['rows']:,} 行，"
+              f"其中 {share['pending']:,} 行承接旧重试状态", flush=True)
+    else:
+        print(f"[四卡] 共 {len(info['parts'])} 片，原分片倒序 "
+              f"{info['parts'][0]['original']} → {info['parts'][-1]['original']}", flush=True)
     pipe.main(["infer", str(work), "--model", str(model), "--gpus", args.gpus,
                "--tp", str(settings["tp"]), "--max-model-len", str(settings["max_model_len"]),
                "--retries", str(settings["retries"]), "--batch-size", str(args.batch_size),
                "--queue-size", str(args.queue_size), "--gpu-memory", str(args.gpu_memory)])
+    if compact:
+        print("[四卡补跑完成] 请用本目录 runtime/bc_realign/resegment_share.py pack 打包回传")
 
 
 def helper(work):
@@ -176,7 +189,8 @@ def pack(work, output):
     """Take a result-only snapshot, safe even if a helper is still running."""
     separate(work, output)
     info, signature = helper(work)
-    saved = 0
+    compact = info["share"].get("kind") == "remaining"
+    saved = []
     with pipe.new_dir(output) as stage:
         (stage / "answers").mkdir()
         for name in ("manifest.json", "inference.json", "verified.json"):
@@ -184,15 +198,22 @@ def pack(work, output):
         for part in info["parts"]:
             if (work / "answers" / part["name"]).is_file():
                 results = pipe.read_result(work, part, signature)
+                if compact and any(r.get("pending") for r in results):
+                    raise ValueError(f"{part['name']} 仍有待重试行，请先续跑四卡补跑任务")
                 pipe.write_result(stage, part, signature, results)
-                saved += 1
+                saved.append(part["name"])
+        if compact and len(saved) != len(info["parts"]):
+            raise ValueError("四卡补跑尚未完成，请先续跑再打包")
         if not saved:
             raise ValueError("四卡尚未写出结果")
-    print(f"[打包] 已保存 {saved}/{len(info['parts'])} 个断点，带回整个 {output}")
+        (stage / "packed.json").write_bytes(dump(dict(manifest=sha(dump(info)), parts=saved)))
+    print(f"[打包] 已保存 {len(saved)}/{len(info['parts'])} 个断点，带回整个 {output}")
 
 
 def paired(info, cfg, parent, other):
     remote, sig = helper(other)
+    if remote["share"].get("kind") == "remaining":
+        raise ValueError("逐行补跑包请交给 parallel.py finish，不可按原分片合并")
     if remote["share"]["parent"] != parent or remote["share"]["policy"] != policy(cfg):
         raise ValueError("回传包不属于本次八卡推理")
     by_name = {p["name"]: p for p in info["parts"]}
@@ -209,15 +230,20 @@ def paired(info, cfg, parent, other):
     return matches, sig
 
 
-def validate(part, entries, results, retries):
+def validate(part, entries, results, retries, *, check_cuts=True):
     for i, (x, y) in enumerate(zip(entries, results, strict=True), 1):
+        # Recovery can legitimately schedule a fresh first pass without
+        # retry_round. An explicit saved round is always a real retry.
+        valid_round = ("retry_round" not in y or
+                       type(y["retry_round"]) is int and 1 <= y["retry_round"] <= retries)
         if ("job" not in x and y != dict(error=x["error"], attempts=0, source_error=True)
                 or "job" in x and y.get("source_error")
                 or ("cuts" in y) == ("error" in y)
                 or type(y["attempts"]) is not int or y["attempts"] < 0
-                or y.get("pending") and ("error" not in y or not 1 <= y["retry_round"] <= retries)):
+                or type(y.get("pending", False)) is not bool
+                or y.get("pending") and ("error" not in y or not valid_round)):
             raise ValueError(f"{part['name']} 第 {i} 行结果状态异常")
-        if "cuts" in y:
+        if check_cuts and "cuts" in y:
             job = x["job"]
             for j, (block, ends) in enumerate(zip(job["blocks"], y["cuts"], strict=True), 1):
                 pipe.text._check(block, job["terms"], ends, j)
