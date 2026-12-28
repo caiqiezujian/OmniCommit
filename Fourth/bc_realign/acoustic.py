@@ -11,6 +11,7 @@ import unicodedata
 import numpy as np
 
 from . import records, ctc
+from .boundary import LOCAL_PAD_MS, inspect_switches
 
 RATE = 16000
 QWEN = dict(zh="Chinese", yue="Cantonese", en="English", fr="French", de="German",
@@ -35,12 +36,14 @@ def read_audio(row, root):
         data = stream.read(dtype="float32", always_2d=True)
     if len(data) != frames or not np.isfinite(data).all():
         raise ValueError(f"truncated or non-finite audio: {path}")
-    x = data.mean(axis=1)
+    x = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
     if sr != RATE:
         from math import gcd
         from scipy.signal import resample_poly
         g = gcd(sr, RATE)
         x = resample_poly(x, RATE // g, sr // g)
+    if len(x) < RATE // 25:
+        raise ValueError("recording shorter than 40 ms")
     if not np.any(x):
         raise ValueError("zero signal")
     return x, round(frames * 1000 / sr)
@@ -75,6 +78,24 @@ def _batched(items, fn, size):
     return [x for i in range(0, len(items), size) for x in call(items[i:i + size])]
 
 
+def _audio_batches(items, fn, size, samples, budget=960 * RATE):
+    """Bucket by actual duration and scatter back. Cap padded audio per model call."""
+    lengths = [samples(item) for item in items]
+    if not items or (len(items) <= size and max(lengths) * len(items) <= budget):
+        return _batched(items, fn, size)
+    order = sorted(range(len(items)), key=lengths.__getitem__, reverse=True)
+    out = [None] * len(items)
+    start = 0
+    while start < len(order):
+        width = max(1, min(size, budget // max(1, lengths[order[start]])))
+        ids = order[start:start + width]
+        values = _batched([items[i] for i in ids], fn, size)
+        for i, value in zip(ids, values):
+            out[i] = value
+        start += len(ids)
+    return out
+
+
 class Models:
     def __init__(self, args, device):
         import torch
@@ -97,7 +118,7 @@ class Models:
         def infer(part):
             rows = self.asr.transcribe(audio=[(x, RATE) for x in part], language=None)
             return [(r.language or "", r.text or "") for r in rows]
-        return _batched(wavs, infer, self.batch_size)
+        return _audio_batches(wavs, infer, self.batch_size, len)
 
     def align(self, batch):
         def infer(part):
@@ -108,7 +129,9 @@ class Models:
                           end_ms=_milliseconds(w.end_time)) for w in row.items] for row in rows]
         qids = [i for i, (_, _, lang) in enumerate(batch) if lang in QWEN]
         out = [None] * len(batch)
-        for i, value in zip(qids, _batched([batch[i] for i in qids], infer, self.batch_size)):
+        predictions = _audio_batches([batch[i] for i in qids], infer, self.batch_size,
+                                     lambda item: len(item[0]))
+        for i, value in zip(qids, predictions):
             out[i] = value
         for i in sorted(set(range(len(batch))) - set(qids), key=lambda i: batch[i][2]):
             x, text, lang = batch[i]
@@ -273,13 +296,15 @@ class Run:
     def lang(self):
         return self.units[0]["lang"]
 
-    def request(self, pad):
+    def search(self, pad):
         if pad is None:
-            a, b = 0, self.duration
-        else:
-            a = max(0, self.units[0]["start_ms"] - pad)
-            b = min(self.duration, self.units[-1]["end_ms"] + pad)
-        self.window = (a, b)
+            return 0, self.duration
+        # Old hints can be out of order, especially in grade C.
+        return (max(0, min(u["start_ms"] for u in self.units) - pad),
+                min(self.duration, max(u["end_ms"] for u in self.units) + pad))
+
+    def request(self, pad):
+        a, b = self.window = self.search(pad)
         # Keep literal separators so a word cannot accidentally span two old units.
         text = " ".join(map(reading, self.units))
         return self.audio[a*16:b*16], text, self.lang
@@ -333,6 +358,19 @@ def _verify_neighbors(runs):
             why = ("switch_error", f"overlap {prev.bounds()[1]} > {cur.bounds()[0]} ms")
             prev.problem = prev.problem or why
             cur.problem = cur.problem or why
+        if prev.lang != cur.lang:
+            # A long run can easily meet the similarity threshold after losing
+            # its opening or closing words. Require the actual switch edges too.
+            for run, side in ((prev, "end"), (cur, "start")):
+                if run.problem or not run.check:
+                    continue
+                actual = key(run.check["text"])
+                targets = (key("".join(u["text"] for u in run.units)),
+                           key("".join(map(reading, run.units))))
+                matches = (any(actual.startswith(t[:4]) for t in targets if t)
+                           if side == "start" else any(actual.endswith(t[-4:]) for t in targets if t))
+                if not matches:
+                    run.problem = ("switch_edge", f"local ASR disagrees at {side} of {run.lang}")
 
 
 def _predict_runs(models, groups, threshold, pad, retry):
@@ -342,8 +380,13 @@ def _predict_runs(models, groups, threshold, pad, retry):
         for r in runs:
             if retry and not r.problem:
                 continue
+            request = r.request(pad if len(runs) > 1 else None)
+            if not RATE // 25 <= len(request[0]) <= 90 * RATE:
+                r.parts = r.check = None
+                r.problem = ("abnormal_duration", "alignment window outside 40 ms to 90 s")
+                continue
             queue.append(r)
-            requests.append(r.request(pad if len(runs) > 1 else None))
+            requests.append(request)
     if not queue:
         return
     predictions = models.align(requests)
@@ -355,7 +398,8 @@ def _predict_runs(models, groups, threshold, pad, retry):
         if len(groups[run.row]) > 1 and run.parts and not run.problem:
             start, end = run.bounds()
             # Independent, unprompted recognition on the proposed interval, never on the transcript.
-            clips.append(run.audio[max(0, start-80)*16:(end+80)*16])
+            clip = run.audio[max(0, start-LOCAL_PAD_MS)*16:(end+LOCAL_PAD_MS)*16]
+            clips.append(clip)
             verify.append(run)
     if clips:
         predictions = models.transcribe(clips)
@@ -369,21 +413,62 @@ def _predict_runs(models, groups, threshold, pad, retry):
         _verify_neighbors(runs)
 
 
-def align_rows(rows, models, root, threshold=0.80, *, precut=False):
-    """One result per input row, including failures. No model hypothesis replaces a label."""
+def _check_switches(models, groups, out):
+    """Look beyond both local ASR crops. Only suspicious gaps consume extra GPU time."""
+    probes, targets = [], []
+    for i, runs in groups.items():
+        report = out[i]
+        if len(report["languages"]) < 2 or any(r.problem for r in runs):
+            continue
+        checks = report["switches"] = inspect_switches(runs)
+        expected = [(j, j+1) for j, (a, b) in enumerate(zip(runs, runs[1:]), 1) if a.lang != b.lang]
+        if not expected or [(c["left_run"], c["right_run"]) for c in checks] != expected:
+            raise RuntimeError("missing language boundary check")
+        for check in checks:
+            if not check["risk"]:
+                continue
+            windows = check.get("probe_chunks_ms") or [check["probe_ms"]]
+            check["probes"] = []
+            for a, b in windows:
+                if not 0 <= a < b <= runs[0].duration:
+                    raise ValueError("invalid switch probe interval")
+                probes.append(runs[0].audio[a*16:b*16])
+                targets.append((report, check, [a, b]))
+    if not probes:
+        return
+    predictions = models.transcribe(probes)
+    if len(predictions) != len(targets):
+        raise RuntimeError("switch ASR returned the wrong number of results")
+    for (report, check, window), hyp in zip(targets, predictions):
+        probe = dict(interval_ms=window)
+        if isinstance(hyp, ValueError):
+            probe.update(error=str(hyp))
+            report["issues"].append("switch_probe_failed")
+        else:
+            language, text = hyp
+            probe.update(language=language, text=text)
+            # A gap transcript may be a hallucination. Preserve the evidence for
+            # review, never insert it into the source or infer its timestamps.
+            if key(text) or check.get("strong"):
+                report["issues"].append("switch_gap")
+        check["probes"].append(probe)
+
+
+def prepare_rows(rows, root, precut=False, executor=None):
+    """CPU only. Preparations can overlap inference on the preceding batch."""
     out = [dict(issues=[]) for _ in rows]
-    ready = {}
-    for i, row in enumerate(rows):
+    def prepare(i):
+        row = rows[i]
         if precut:
             out[i]["merged_line"] = row["merged_line"]
             if row.get("issue"):
                 out[i].update(issues=[row["issue"]], detail=row["detail"])
-                continue
+                return None
         try:
             samples, duration = read_audio(row, root)
         except (TypeError, OSError, ValueError, RuntimeError, AttributeError) as exc:
             out[i].update(issues=["audio_error"], detail=str(exc))
-            continue
+            return None
         try:
             if precut:
                 from bc_realign.precut import acoustic_units
@@ -403,34 +488,52 @@ def align_rows(rows, models, root, threshold=0.80, *, precut=False):
                     out[i]["whole_recording_search"] = True
         except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError) as exc:
             out[i].update(issues=["invalid_source"], detail=str(exc))
-            continue
+            return None
         out[i].update(duration_ms=duration, languages=sorted({u["lang"] for u in units}))
-        ready[i] = (samples, units)
+        return samples, units
+
+    mapper = executor.map if executor else map
+    ready = {i: pair for i, pair in enumerate(mapper(prepare, range(len(rows)))) if pair is not None}
+    return out, ready
+
+
+def align_rows(rows, models, root, threshold=0.80, *, precut=False, prepared=None, global_mode="reference"):
+    """Only a single-language recording is gated on global recognition."""
+    if global_mode not in ("reference", "skip"):
+        raise ValueError("unknown multilingual global ASR mode")
+    out, ready = prepared if prepared is not None else prepare_rows(rows, root, precut)
     if not ready:
         return out
-    full = models.transcribe([samples for samples, _ in ready.values()])
-    if len(full) != len(ready):
-        raise RuntimeError("global ASR returned the wrong number of recordings")
     groups = {}
-    for (i, (samples, units)), hyp in zip(ready.items(), full):
+    for i, (samples, units) in ready.items():
         report = out[i]
+        multi = len(report["languages"]) > 1
+        report["global_role"] = global_mode if multi else "required"
         regions = [(0, units)] if report.get("whole_recording_search") else ranges(units)
         runs = [Run(i, first, parts, samples, report["duration_ms"]) for first, parts in regions]
-        report["asr"], issue = evidence(units, hyp, threshold, len(runs) == 1)
-        if issue:
-            report["issues"].append(issue)
-            if len(runs) == 1:
-                continue
         if any(r.lang not in QWEN and (not ctc.supports(r.lang) or (precut and models.ctc is None))
                for r in runs):
             report.update(detail="no configured forced aligner for this language")
             report["issues"].append("unsupported_language")
             continue
-        if any(r.units[-1]["end_ms"] - r.units[0]["start_ms"] > 90000 for r in runs):
+        if any(b-a > 90000 or b-a < 40 for a, b in
+               (r.search(640 if len(runs) > 1 else None) for r in runs)):
             report["issues"].append("abnormal_duration")
-            report["detail"] = "single unit exceeds 90 s alignment budget"
+            report["detail"] = "alignment window outside 40 ms to 90 s"
             continue
         groups[i] = runs
+    global_ids = [i for i in groups if out[i]["global_role"] != "skip"]
+    full = models.transcribe([ready[i][0] for i in global_ids]) if global_ids else []
+    if len(full) != len(global_ids):
+        raise RuntimeError("global ASR returned the wrong number of recordings")
+    for i, prediction in zip(global_ids, full):
+        report = out[i]
+        report["asr"], issue = evidence(ready[i][1], prediction, threshold, len(groups[i]) == 1)
+        if issue and report["global_role"] == "reference":
+            report["global_asr_issue"] = issue
+        elif issue:
+            report["issues"].append(issue)
+            del groups[i]
     _predict_runs(models, groups, threshold, 640, False)
     retry = {}
     for i, runs in groups.items():
@@ -438,6 +541,7 @@ def align_rows(rows, models, root, threshold=0.80, *, precut=False):
             out[i]["first_attempt"] = [r.audit() for r in runs if r.problem]
             retry[i] = runs
     _predict_runs(models, retry, threshold, 1600, True)
+    _check_switches(models, groups, out)
     for i, runs in groups.items():
         report = out[i]
         report["runs"] = [r.audit() for r in runs]

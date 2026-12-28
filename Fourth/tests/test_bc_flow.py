@@ -172,6 +172,24 @@ def test_failed_cut_is_not_heard_or_published_as_old_timing(flow):
     assert read(flow.output / "pending.jsonl") == [flow.bad]
 
 
+def test_screen_uses_existing_precut_evidence_and_preserves_mixed_paths(flow):
+    from bc_realign import screen_sft
+
+    cut_before_alignment(flow)
+    run.main(flow.align)
+    run.main(flow.finish)
+    heard = flow.heard.copy()
+    screen_sft.main(flow.publish[1:])
+    assert flow.heard == heard
+    assert read(flow.output / "pending.jsonl") == [flow.bad]
+    assert read(flow.output / "structural_only.jsonl") == [flow.keep]
+    assert not read(flow.output / "review.jsonl")
+    selected, = read(flow.output / "timestamped.jsonl")
+    assert selected["audios"] == flow.long["audios"]
+    assert selected["timestamps"] == read(flow.realigned / "B.jsonl")[0]["timestamps"]
+    assert selected["messages"] == flow.long["messages"]
+
+
 def test_short_text_trial_never_publishes(flow):
     cut_before_alignment(flow, limit=1)
     run.main(flow.align)

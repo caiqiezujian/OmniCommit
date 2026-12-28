@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import json
@@ -21,7 +21,9 @@ sys.path.insert(0, str(FOURTH / "Data-Scripts"))
 from merge_codeswitch_background import ordered
 
 VERSION = 1
+ALIGN_POLICY = "switch_local_v1"
 ISSUES = ("text_mismatch", "language_mismatch", "switch_error", "alignment_failed", "abnormal_duration",
+          "switch_edge", "switch_gap", "switch_probe_failed",
           "long_segments", "invalid_source", "audio_error", "unsupported_language", "asr_failed",
           "semantic_failed", "invalid_output")
 
@@ -132,6 +134,7 @@ def configure(args):
             refs = [fingerprint(prep / name) for name in ("summary.json", "audio_map.jsonl")]
         files, parts = index(source, args.shards, args.limit)
         plan = dict(version=VERSION, prepared=str(prep), sources=files + refs, parts=parts,
+                    alignment_policy=ALIGN_POLICY, multilingual_global=args.multilingual_global,
                     partial=partial, counts=summary["counts"], audio_root=str(root.resolve()),
                     audio_map_sha256=summary["audio_map_sha256"], similarity=args.similarity,
                     asr=asr_id, align=align_id,
@@ -150,8 +153,8 @@ def configure(args):
             print("[提示] 未配置 CTC，阿语、泰语等录音将保留并列入复核，不会使用虚构时间戳")
     else:
         plan = load(work / "plan.json")
-        if plan["version"] != VERSION:
-            raise ValueError("工作目录版本不兼容")
+        if plan["version"] != VERSION or plan.get("alignment_policy") != ALIGN_POLICY:
+            raise ValueError("旧声学断点缺少换语种边界检查，请保留切分结果并用新工作目录运行 align")
         check_inputs(plan)
         for part in plan["parts"]:
             if not (work / "align" / (part["name"] + ".jsonl")).is_file():
@@ -219,20 +222,157 @@ def divide(rows, model):
     return outputs
 
 
-def worker(args, plan, parts, devices):
+def _line_count(stream, size, *, partial=False):
+    """Count an exact source range, or only flushed newline-terminated checkpoint rows."""
+    count, last = 0, b""
+    while size:
+        block = stream.read(min(size, 4 * 1024 * 1024))
+        if not block:
+            raise ValueError(f"进度统计时文件意外结束 {stream.name}")
+        count += block.count(b"\n")
+        last = block[-1:]
+        size -= len(block)
+    return count + int(not partial and last not in (b"", b"\n"))
+
+
+def _input_rows(plan, parts):
+    """Each alignment and division result has exactly one corresponding source line."""
+    root = Path(plan.get("phrases", plan["prepared"]))
+    total = 0
+    with ExitStack() as stack:
+        streams = {}
+        for part in parts:
+            grade = part["grade"]
+            if grade not in streams:
+                streams[grade] = stack.enter_context((root / f"{grade}.jsonl").open("rb"))
+            src = streams[grade]
+            src.seek(part["start"])
+            total += _line_count(src, part["end"] - part["start"])
+    return total
+
+
+def _workload(plan, folder):
+    """Fast path for a fresh full run. On resume count the smaller side by source bytes."""
+    complete, waiting = [], []
+    for part in plan["parts"]:
+        path = folder / (part["name"] + ".jsonl")
+        (complete if path.is_file() else waiting).append(part)
+    if not waiting:
+        return [], 0, 0
+    if plan["partial"]:
+        # prepare --limit and align --limit can reduce different parts of B/C.
+        reused = _input_rows(plan, complete)
+        total = reused + _input_rows(plan, waiting)
+    else:
+        total = sum(plan["counts"].get(g, 0) for g in "BC")
+        if sum(p["end"] - p["start"] for p in complete) <= sum(p["end"] - p["start"] for p in waiting):
+            reused = _input_rows(plan, complete)
+        else:
+            reused = total - _input_rows(plan, waiting)
+    partials = set()
+    for part in waiting:
+        path = folder / (part["name"] + ".partial")
+        if path.is_file():
+            partials.add(part["name"])
+            with path.open("rb") as fp:
+                reused += _line_count(fp, path.stat().st_size, partial=True)
+    if not 0 <= reused <= total:
+        raise ValueError("分片断点行数与原始 B/C 清单不一致")
+    # Resume work first. A deterministic largest-first queue limits tail idle time.
+    waiting.sort(key=lambda p: (p["name"] not in partials, p["start"] - p["end"]))
+    return waiting, total, reused
+
+
+class _Progress:
+    """All-device source-row throughput. Neither restored nor retried items inflate it."""
+
+    def __init__(self, ctx, total, reused):
+        self.total, self.reused = total, reused
+        self.started = monotonic()
+        self.stats = ctx.Array("q", 2)
+
+    def record(self, results):
+        issues = sum(bool(r.get("issues") or r.get("error")) for r in results)
+        with self.stats.get_lock():
+            self.stats[0] += len(results)
+            self.stats[1] += issues
+
+    def label(self):
+        fresh, flagged = self.stats[:]
+        done = self.reused + fresh
+        rate = fresh / max(monotonic() - self.started, 1e-6)
+        eta = f"{max(0, self.total-done) / rate / 3600:.2f} 小时" if fresh else "待首批完成"
+        if done == self.total:
+            eta = "0 小时"
+        return (f"全卡进度 {done:,}/{self.total:,} 行，复用 {self.reused:,}，"
+                f"本次新增 {fresh:,}，其中异常 {flagged:,}，{rate:.2f} 行/s，预计剩余 {eta}")
+
+
+def _claim(parts, counter):
+    while True:
+        with counter.get_lock():
+            index = counter.value
+            if index >= len(parts):
+                return
+            counter.value += 1
+        yield parts[index]
+
+
+def _prefetched(source, prepare, prefetch):
+    """Keep at most one future input batch ahead of inference, preserving file order."""
+    if prefetch is None:
+        for batch in source:
+            yield batch, prepare(batch)
+        return
+    pending = None
+    for batch in source:
+        if pending is not None:
+            previous, future = pending
+            pending = batch, prefetch.submit(prepare, batch)
+            yield previous, future.result()
+            del previous, future
+        else:
+            pending = batch, prefetch.submit(prepare, batch)
+    if pending is not None:
+        yield pending[0], pending[1].result()
+
+
+def worker(args, plan, parts, devices, counter, progress):
     cpu = devices == "cpu"
     if not cpu:
         os.environ["CUDA_VISIBLE_DEVICES"] = devices
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false",
                       VLLM_WORKER_MULTIPROC_METHOD="spawn", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
-    stage, work = args.command, args.work
-    acoustic_step = stage == "align"
+    acoustic_step = args.command == "align"
     if acoustic_step:
         from bc_realign import acoustic
         model = acoustic.Models(args, "cpu" if cpu else "cuda:0")
     else:
         from bc_realign.semantic import Segmenter
         model = Segmenter(args.model, args.tp, args.batch_size)
+    with ExitStack() as stack:
+        readers = prefetch = None
+        if acoustic_step and args.prefetch_workers:
+            # The coordinator waits for reader.map(), so it must not occupy a reader.
+            readers = stack.enter_context(ThreadPoolExecutor(max_workers=args.prefetch_workers))
+            prefetch = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        _run_parts(args, plan, _claim(parts, counter), devices, model, progress, readers, prefetch)
+
+
+def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
+    stage, work = args.command, args.work
+    acoustic_step, precut = stage == "align", bool(plan.get("phrases"))
+    size = args.batch_size * (args.batch_buffer if acoustic_step else 1)
+    if acoustic_step:
+        from bc_realign import acoustic
+
+    def prepare(batch):
+        rows = [json.loads(raw) for raw in batch]
+        ready = None
+        if acoustic_step:
+            ready = acoustic.prepare_rows(rows, plan["audio_root"], precut=precut, executor=readers)
+        return rows, ready
+
     for part in parts:
         name = part["name"] + ".jsonl"
         output = work / stage / name
@@ -248,25 +388,26 @@ def worker(args, plan, parts, devices):
             done = resume(stream, writer, end)
             print(f"[{stage} {devices}] {name} 复用 {done:,} 行", flush=True)
             tick = monotonic()
-            for batch in batches(stream, end, args.batch_size):
-                rows = [json.loads(raw) for raw in batch]
+            for batch, (rows, prepared) in _prefetched(batches(stream, end, size), prepare, prefetch):
                 if acoustic_step:
                     results = acoustic.align_rows(rows, model, plan["audio_root"], args.similarity,
-                                                  precut=bool(plan.get("phrases")))
+                                                  precut=precut, prepared=prepared,
+                                                  global_mode=args.multilingual_global)
                 else:
                     results = divide(rows, model)
+                del prepared
                 if len(results) != len(batch):
                     raise RuntimeError("处理结果行数异常")
                 for raw, result in zip(batch, results):
                     writer.write(dump(dict(result, source_sha256=sha(raw))))
                 writer.flush()
+                progress.record(results)
                 done += len(batch)
                 if monotonic() - tick > 30:
-                    print(f"[{stage} {devices}] {name} {done:,} 行，分片进度 "
-                          f"{(stream.tell()-start)/(end-start):.1%}", flush=True)
+                    print(f"[{stage} {devices}] {name} 已写 {done:,} 行，{progress.label()}", flush=True)
                     tick = monotonic()
         partial.rename(output)
-        print(f"[{stage} {devices}] 完成 {name} {done:,} 行", flush=True)
+        print(f"[{stage} {devices}] 完成 {name} {done:,} 行，{progress.label()}", flush=True)
 
 
 def launch(args, plan):
@@ -279,19 +420,31 @@ def launch(args, plan):
     groups = [",".join(ids[i:i+tp]) for i in range(0, len(ids), tp)]
     folder = args.work / args.command
     folder.mkdir(exist_ok=True)
-    pending = [p for p in plan["parts"] if not (folder / (p["name"] + ".jsonl")).exists()]
+    pending, total, reused = _workload(plan, folder)
     if not pending:
         print("[断点] 所有分片已完成")
         return
-    print(f"[{args.command}] 剩余 {len(pending)}/{len(plan['parts'])} 片，设备 {groups}", flush=True)
-    if groups == ["cpu"]:
-        worker(args, plan, pending, "cpu")
-        return
+    print(f"[{args.command}] 动态领取剩余 {len(pending)}/{len(plan['parts'])} 片，设备 {groups}，"
+          f"共 {total:,} 行，断点 {reused:,} 行", flush=True)
     ctx = mp.get_context("spawn")
+    counter = ctx.Value("i", 0)
+    progress = _Progress(ctx, total, reused)
+    if groups == ["cpu"]:
+        worker(args, plan, pending, "cpu", counter, progress)
+    else:
+        _spawn_workers(ctx, args, plan, pending, groups, counter, progress)
+    check_inputs(plan)
+    if (progress.stats[0] + reused != total
+            or not all((folder / (part["name"] + ".jsonl")).is_file() for part in plan["parts"])):
+        raise ValueError("完成分片或处理总行数不符，请检查断点")
+    print(f"[{args.command} 完成] {progress.label()}", flush=True)
+
+
+def _spawn_workers(ctx, args, plan, pending, groups, counter, progress):
     procs = []
     try:
-        for i, group in enumerate(groups[:len(pending)]):
-            proc = ctx.Process(target=worker, args=(args, plan, pending[i::len(groups)], group))
+        for group in groups[:len(pending)]:
+            proc = ctx.Process(target=worker, args=(args, plan, pending, group, counter, progress))
             proc.start()
             procs.append(proc)
         from multiprocessing.connection import wait
@@ -307,7 +460,6 @@ def launch(args, plan):
             if p.is_alive():
                 p.terminate()
             p.join()
-    check_inputs(plan)
 
 
 def combine(row, evidence, decision):
@@ -338,13 +490,50 @@ def combine(row, evidence, decision):
     return updated, quality, sum(len(g) > 1 for g in groups)
 
 
+def validate_switch_checks(ev):
+    """Every passing switch needs two local recognitions and a complete gap check."""
+    runs = ev.get("runs", [])
+    pairs = [(i, i+1) for i, (a, b) in enumerate(zip(runs, runs[1:]), 1) if a["lang"] != b["lang"]]
+    if not pairs and len(ev.get("languages", ())) < 2:
+        return
+    checks = ev.get("switches", [])
+    if (not pairs or ev.get("global_role") not in ("reference", "skip")
+            or [(c["left_run"], c["right_run"]) for c in checks] != pairs):
+        raise ValueError("缺少换语种边界核验或检查顺序异常")
+    for run in runs:
+        if run.get("reason") or not run.get("local_asr", {}).get("text"):
+            raise ValueError("多语录音缺少局部识别证据")
+    for c in checks:
+        a = runs[c["left_run"]-1]["aligned_ms"][1]
+        b = runs[c["right_run"]-1]["aligned_ms"][0]
+        if a > b or c["probe_ms"] != [a, b] or c["gap_ms"] != b-a or c["strong"]:
+            raise ValueError("换语种间隙异常或存在未解决的强活动")
+        if not c["risk"]:
+            if c.get("probes") or c.get("probe_chunks_ms"):
+                raise ValueError("换语种间隙核验状态不符")
+            continue
+        probes = c.get("probes", [])
+        windows = c["probe_chunks_ms"]
+        if not windows or [p["interval_ms"] for p in probes] != windows:
+            raise ValueError("可疑换语种间隙缺少补识别")
+        last = a
+        for (start, end), p in zip(windows, probes):
+            if (not a <= start <= last < end <= b or "error" in p
+                    or not isinstance(p.get("text"), str) or any(ch.isalnum() for ch in p["text"])):
+                raise ValueError("换语种间隙补识别有缺口、错误或额外正文")
+            last = end
+        if last != b:
+            raise ValueError("换语种间隙未核验到结束")
+
+
 def finish_batch(batch):
     out = []
     for g, n, original, aligned, divided, precut in batch:
-        first, second = (divided, aligned) if precut else (aligned, divided)
-        if sha(original) != load_hash(first) or sha(first) != load_hash(second):
-            raise ValueError(f"{g} 第 {n} 行的原文、对齐或切分文件不配套")
         row, ev, dec = json.loads(original), json.loads(aligned), json.loads(divided)
+        first, second = (dec, ev) if precut else (ev, dec)
+        if (sha(original) != first["source_sha256"]
+                or sha(divided if precut else aligned) != second["source_sha256"]):
+            raise ValueError(f"{g} 第 {n} 行的原文、对齐或切分文件不配套")
         if precut and (dec["grade"], dec["grade_line"], dec["merged_line"]) != (g, n, ev["merged_line"]):
             raise ValueError(f"{g} 第 {n} 行的原文、对齐或切分行号不一致")
         issues, changed, after, raw = list(ev["issues"]), 0, None, original
@@ -353,6 +542,7 @@ def finish_batch(batch):
             ev["detail"] = dec["error"]
         if not issues:
             try:
+                validate_switch_checks(ev)
                 if precut:
                     from bc_realign.precut import rebuild
                     from classify_timestamps_abc import classify
@@ -376,6 +566,11 @@ def finish_batch(batch):
                 ev["detail"] = str(exc)
         status = dict(grade=g, grade_line=n, ok=not issues, sha256=sha(raw), issues=issues,
                       new_grade=after, split_units=changed if not issues else 0)
+        if len(ev.get("languages", [])) > 1:
+            checks = ev.get("switches", [])
+            status.update(switches=len(checks), probed_gaps=sum(bool(c.get("probes")) for c in checks),
+                          probes=sum(len(c.get("probes", [])) for c in checks),
+                          global_asr_issue=ev.get("global_asr_issue"))
         ev.update(grade=g, grade_line=n, issues=issues, audio=row.get("audios", row.get("audio")),
                   original_line=row.get("_bc_audio", {}).get("original_line"))
         audit = dump(ev)
@@ -443,6 +638,7 @@ def finish(args, plan):
         (stage / "review").mkdir(parents=True)
         results = {g: Counter(rows=0, passed=0, pending=0, split_units=0) for g in "BC"}
         errors, languages, grades, digest, count = Counter(), {}, Counter(), hashlib.sha256(), 0
+        words_digest, stats = hashlib.sha256(), Counter()
         with ExitStack() as stack:
             def writer(name):
                 return stack.enter_context((stage / name).open("wb"))
@@ -458,6 +654,19 @@ def finish(args, plan):
                     statuses.write(line)
                     digest.update(line)
                     words.write(audit)
+                    words_digest.update(audit)
+                    if len(langs) > 1:
+                        stats["multilingual"] += 1
+                        stats["multilingual_passed"] += int(status["ok"])
+                        for field in ("switches", "probed_gaps", "probes"):
+                            stats[field] += status[field]
+                        if status["global_asr_issue"]:
+                            stats["reference_disagreements"] += 1
+                            stats["reference_disagreements_passed"] += int(status["ok"])
+                    elif langs:
+                        stats["monolingual"] += 1
+                    else:
+                        stats["undetermined"] += 1
                     for reason in status["issues"]:
                         reviews[reason].write(review)
                         errors[reason] += 1
@@ -476,6 +685,9 @@ def finish(args, plan):
                         print(f"[核验] {count:,} 条，待复核 {sum(s['pending'] for s in results.values()):,}", flush=True)
         check_inputs(plan)
         summary = dict(results=results, issues=errors, languages=languages, grades=grades, partial=plan["partial"],
+                       plan_sha256=sha((args.work / "plan.json").read_bytes()),
+                       alignment_policy=plan["alignment_policy"], multilingual_global=plan["multilingual_global"],
+                       word_timestamps_sha256=words_digest.hexdigest(), switch_stats=stats,
                        segment=cfg, audio_map_sha256=plan["audio_map_sha256"], status_sha256=digest.hexdigest())
         (stage / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
         metric = "通过的新短语" if plan.get("phrases") else "已拆分的旧单元"
@@ -483,6 +695,12 @@ def finish(args, plan):
                  "|---|---:|---:|---:|---:|"]
         for g, s in results.items():
             lines.append(f"| {g} | {s['rows']:,} | {s['passed']:,} | {s['pending']:,} | {s['split_units']:,} |")
+        lines.extend(["", "## 换语种核验", "",
+                      f"单语 {stats['monolingual']:,} 条，多语 {stats['multilingual']:,} 条，语种未确定 {stats['undetermined']:,} 条。",
+                      f"多语通过 {stats['multilingual_passed']:,} 条。局部核验通过后共检查 {stats['switches']:,} 处切换，"
+                      f"其中 {stats['probed_gaps']:,} 处间隙补识别，共 {stats['probes']:,} 次。",
+                      f"多语整段识别模式为 {plan['multilingual_global']}。整段未达阈值或失败 {stats['reference_disagreements']:,} 条，"
+                      f"其中 {stats['reference_disagreements_passed']:,} 条通过本阶段。"])
         lines.extend(["", "## 待复核原因", "", "同一条录音可能有多个原因。未通过行保留旧标注，发布时单列。", ""])
         lines.extend(f"- [{k}](review/{k}.jsonl) 共 {v:,} 条" for k, v in errors.most_common())
         lines.extend(["", "## 语种统计", "", "多语录音分别计入各语种。", ""])
@@ -498,6 +716,12 @@ def positive(value):
     return int(value)
 
 
+def nonnegative(value):
+    if int(value) < 0:
+        raise argparse.ArgumentTypeError("不能为负数")
+    return int(value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest="command", required=True)
@@ -506,6 +730,10 @@ def main(argv=None):
     align.add_argument("work", type=Path)
     align.add_argument("--segmented", type=Path, help="用 resegment.py finish 生成的 segmented.jsonl 打时间戳")
     align.add_argument("--workers", type=positive, default=32, help="关联 27B 切分的 CPU 进程数")
+    align.add_argument("--prefetch-workers", type=nonnegative, default=4,
+                       help="每卡读取音频的线程数，0 关闭下一批预读")
+    align.add_argument("--batch-buffer", type=positive, default=2,
+                       help="每次准备 batch-size 的几倍录音，供按长度组批，不提高单次模型调用上限")
     align.add_argument("--asr-model", type=Path, required=True)
     align.add_argument("--align-model", type=Path, required=True)
     align.add_argument("--ctc-model", type=Path)
@@ -513,6 +741,8 @@ def main(argv=None):
     align.add_argument("--shards", type=positive, default=32, help="每组分片数，与 GPU 数相互独立")
     align.add_argument("--limit", type=positive, help="每组前 N 条试跑，不能 publish")
     align.add_argument("--similarity", type=float, default=0.8)
+    align.add_argument("--multilingual-global", choices=("reference", "skip"), default="reference",
+                       help="多语录音整段 ASR 仅作参考，skip 跳过这次推理。逐段和换语种检查始终执行")
     segment = cmds.add_parser("segment", help="根据真实字词边界拆分长段")
     segment.add_argument("work", type=Path)
     method = segment.add_mutually_exclusive_group(required=True)

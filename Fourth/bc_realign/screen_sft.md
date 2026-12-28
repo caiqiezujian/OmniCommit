@@ -1,0 +1,91 @@
+# 在 1 秒重铸前筛选本轮时间戳
+
+## 八卡全流程
+
+在八卡主机[汇总两机答案](resegment_share.md)后运行。只用到已有切分和声学环境，不再加载 27B。若需创建独立声学环境，按 [README](README.md) 的第 1 节安装。模型目录见下方，使用本地权重。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+bash bc_realign/run_timestamp_day.sh \
+  --asr-model /data/yb/models/Qwen3-ASR-1.7B \
+  --align-model /data/yb/models/Qwen3-ForcedAligner-0.6B \
+  --ctc-model /data/yb/models/mms-300m-1130-forced-aligner \
+  --gpus 0,1,2,3,4,5,6,7 --workers 32 --shards 256 \
+  --batch-size 32 --batch-buffer 2 --prefetch-workers 4 \
+  --multilingual-global reference
+cat datasets/1224/bc_realigned_v4/report.md
+cat datasets/1224/bc_screened_v4/summary.json
+```
+
+以上为默认参数。运行 `bash bc_realign/run_timestamp_day.sh` 效果相同。脚本优先用 `/data/yb/vens/bc_align/bin/python`，找不到时用当前环境的 python3。可将 `--python /path/to/python` 放在首位。默认从 `datasets/1224` 读写，四步都会打印完整命令。
+
+| 步骤 | 输入 | 结果 |
+|---|---|---|
+| 1. 切分汇总 | `bc_partition_text_v2/merged.jsonl` 和 `bc_resegment_work_v3`，缺少 v3 清单时选 v2 | `bc_resegmented_v3/segmented.jsonl`，保留失败位置 |
+| 2. 声学重标 | 新切点和 `timestamp_bc_clean`，读混音前的 WAV | `bc_align_work_v4/align` 中的断点 |
+| 3. 逐行核验 | 声学断点、原文、切点和路径映射 | `bc_realigned_v4` 中的重标、字词证据及复核原因 |
+| 4. 严格筛选 | `timestamp_abc`、干净音频映射和重标结果 | `bc_screened_v4` 中恢复混音路径后的分流清单 |
+
+若 v2 和 v3 都存在，明确传 `--resegment-work datasets/1224/bc_resegment_work_v2` 或实际使用的 v3 目录。旧版 27B 切分可以复用，旧版声学对齐没有切换核验，请使用新的声学工作目录。中断后原命令重跑，完整分片跳过，未完成分片从完整行续跑。显存紧张时可降为 `--batch-size 16`。同一断点可调整卡数、批量和预读，不可混用其他输入、分片规划或识别策略。
+
+每卡一个进程，每组 B、C 最多各 256 片，按完成顺序动态领取。每卡预读下一批的 64 条，按音频长度组批，每次最多 32 条。预读线程数为每卡 4 个，设置 0 可关闭。全卡速度按本次新增的输入行计算，含异常行，不重复累计重试和复用行。预计时间只针对声学阶段。若希望 20 小时内处理 215 万条，需持续达到约 30 行/秒，另留时间给 CPU 汇总和筛选。
+
+## 切换核验
+
+- 单语录音先核对整段。即使说话人不同，只要是同一语种仍要求整段通过。多区间还要逐段识别。
+- 多语录音的 `global_role=reference` 仅记录整段识别、相似度和未达标原因。整段翻译、漏字、单条识别失败都不影响局部判定。若只需要局部证据，首次运行可用 `--multilingual-global skip` 节省这次推理。两种策略都保留逐段、边界和间隙检查。模型或设备运行异常仍会停止并保留断点。
+- 同一语种、同一说话人的连续短语可联合对齐，沿用原来的语言和说话人归属。旧时间仅用于搜索。Qwen 对齐其支持的语种，阿语、泰语等走本地 CTC。再让 ASR 独立识别每个区间。对换语种处，额外比对前段末尾和后段开头各最多 4 个标准化字母或数字。贴窗、重叠、漏字等情况只把可疑窗口从两侧各 640 ms 扩到各 1600 ms 重试一次。
+- 每段局部识别左右各带 80 ms。若两个区间之间还有未覆盖的音频，按 20 ms 帧检查持续活动，参考两侧音量、背景和旧边界收缩量。只对可疑间隙补识别。超长间隙分成最多 10 秒的重叠窗口。出现额外正文或持续强活动、识别失败，均整条转复核，不把推测的文字写进标签。弱人声可能被背景覆盖，能量不能证明是否有人说话。
+- `bc_realigned_v4/word_timestamps.jsonl` 保存逐段识别、`first_attempt` 和已检查的 `switches`。局部未通过的行直接隔离。`review/switch_edge.jsonl` 查首尾，`review/switch_error.jsonl` 查重叠或贴窗，`review/switch_gap.jsonl` 查间隙，`review/switch_probe_failed.jsonl` 查补识别失败。严重漏字和语种不符也可见于 `text_mismatch`、`language_mismatch`。汇总文件 `summary.json` 的 `switch_stats` 记录声学阶段的数量。
+
+## 单独运行最后一步
+
+已手动完成 [B/C 切分与重标](resegment.md) 第 1～5 步时，以下命令替代第 6 步。包含路径恢复和按原行序合并。已经做过普通 `publish` 也可以跑，输入依然是本版 `finish` 的目录。只选择一种发布方式。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u bc_realign/screen_sft.py \
+  datasets/1224/timestamp_abc datasets/1224/timestamp_bc_clean \
+  datasets/1224/bc_realigned_v4 datasets/1224/bc_screened_v4 \
+  --workers 32
+cat datasets/1224/bc_screened_v4/report.md
+head -n 3 datasets/1224/bc_screened_v4/review_reasons.jsonl
+```
+
+最后一个路径必须是新目录。程序只用 CPU，读取现成的清单和识别记录，不访问 WAV，不加载模型。它不改变正在进行的切分或对齐任务，也不改写已有输出。临时空间需要容纳一份换回音频路径的 B/C 和最终各份清单。核对完成后才生成正式目录。
+
+## 先看保留了哪些数据
+
+| 文件 | 内容 |
+|---|---|
+| `timestamped.jsonl` | 默认只放原重标通过、正文核对一致、通过本轮时间检查的 B/C，已换回训练用音频路径。 |
+| `structural_only.jsonl` | A 中结构检查通过的录音。没有本轮独立识别结果，默认另存。 |
+| `review.jsonl` | 本轮新增复核，保持原文和标注。 |
+| `pending.jsonl` | 之前在切分、对齐或重标时未通过的录音。 |
+| `review_reasons.jsonl` | 与 `review.jsonl` 逐行对应。含原 ABC 行号、组内行号、路径和原因，文本差异展示标准化后的局部片段。 |
+| `summary.json`、`report.md` | 各组数量、各语种保留情况及原因统计。 |
+
+前四个清单互斥，行数之和等于 A+B+C 原始总行数。原来的 `publish` 命令照旧可用。想把结构合格的 A 和严格筛选的 B/C 按原顺序合在一起，可以在上面的筛选命令中加 `--include-a`，选择新目录。此时 `structural_only.jsonl` 为空，`summary.json` 的 `published.A` 记录这部分数量。
+
+## 各项检查的含义
+
+- B/C 使用 `word_timestamps.jsonl`，逐行核对录音、字词拼回的原文、时间、语种、说话人。文件错配会中止。按语种和说话人分成多段的录音还要核对每个区间保存的局部识别，整段高相似度不能抵消局部漏字。
+- 比对时做 Unicode NFKC、大小写折叠和常规标点处理，保留数字间的小数点等符号。相邻独立识别区间之间允许多一个空格。词内拼写、数字读法、空格和标注有分歧时会进入复核。例如 `9点` 和 `九点` 也可能被挑出。识别结果不会覆盖原文，分歧不代表原标注必然有错。
+- A、B、C 都按最细的 `spans` 检查。没有子标注时看父段。默认超过 2000 ms 的单个区间先单列，`--max-span-ms` 可调。这个值是本轮筛选参数，不代表 2 秒以上就一定有错。也会检查时间重叠、多句塞进同一标注和归属不清的区间。
+- 例如第一个已对齐字词在 900 ms 结束，同一短语到 2500 ms 才结束。短语横跨第 1 和第 3 轮，记为 `held_word`。只算有字词依据的时间，不按录音开头的空白推算等待，不按字数均分时间。该标记提示可能压字，不能证明当时已经可以独立提交。
+- 判断术语是否跨轮、虚词是否独占一轮时考虑换语种延后一轮。同语种换人不额外等。后续若裁掉音频、改动时间戳、清理口水词或合并 chunk，仍需以最终生成的训练标签为准。
+
+先看各语言保留量和 `review_reasons.jsonl`。多语录音会在每个涉及的语种里各计一次。严格筛选可能偏向易识别的录音。已有识别和原标签也可能犯同一种错，尤其是恢复到混音路径后，混音本身的可听性尚未核验。
+
+## 继续构建
+
+用 `bc_screened_v4/timestamped.jsonl` 作为原有主集输入。它仍是时间戳清单。单独构建主集的 1 秒版本可以运行下面的命令。若原流程还要处理标点、单人 TTS、实体提示或静音，则在原构建流程中仅替换主集输入，不要再拼入相同录音。
+
+```bash
+python3 -u Data-Scripts/recast_1s.py \
+  datasets/1224/bc_screened_v4/timestamped.jsonl \
+  --output-dir datasets/1224/bc_screened_1s_v4 --focused-prompt --workers 32
+cat datasets/1224/bc_screened_1s_v4/summary.json
+```
+
+这一步才访问实际音频，生成 `train.1000ms.jsonl` 和配套的 `turns.jsonl`。若有相对音频路径，用 `--audio-root` 指定原音频根目录。不要沿用旧训练集的缓存。

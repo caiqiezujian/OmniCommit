@@ -38,7 +38,7 @@ def _verify(realigned, counts, expected_digest):
     return flags
 
 
-def _merge(abc, prepared, restored, stage, counts, flags):
+def _merge(abc, prepared, restored, stage, counts, flags, routes=None):
     seen = dict.fromkeys("ABC", 0)
     published = dict.fromkeys("ABC", 0)
     with ExitStack() as stack:
@@ -48,6 +48,7 @@ def _merge(abc, prepared, restored, stage, counts, flags):
         mapping = stack.enter_context((prepared / audio.MAP).open("rb"))
         main = stack.enter_context((stage / "timestamped.jsonl").open("wb"))
         pending = stack.enter_context((stage / "pending.jsonl").open("wb"))
+        route = routes.writer(stage, stack, main) if routes is not None else None
         if index.readline().rstrip("\r\n") != "line\tgrade\tgrade_line\treasons":
             raise ValueError("index.tsv 表头不符")
         for line, fields in enumerate(index, 1):
@@ -72,19 +73,24 @@ def _merge(abc, prepared, restored, stage, counts, flags):
                 if audio.audio(json.loads(raw)) != (entry["background_audio"] or entry["clean_audio"]):
                     raise ValueError(f"{grade} 第 {pos} 行恢复后的音频路径与原顺序不符")
                 ok = flags[grade][pos - 1]
-            (main if ok else pending).write(raw if raw.endswith(b"\n") else raw + b"\n")
-            published[grade] += ok
+            sink = main if ok else pending
+            if ok and route is not None:
+                sink = route(line, grade, pos)
+            sink.write(raw if raw.endswith(b"\n") else raw + b"\n")
+            published[grade] += int(sink is main)
         if seen != counts or mapping.readline() or any(reader.readline() for reader in readers.values()):
             raise ValueError("index.tsv、分组清单、映射与 prepare 行数不符")
     return published
 
 
-def publish(abc: Path, prepared: Path, realigned: Path, output: Path, workers: int):
+def publish(abc: Path, prepared: Path, realigned: Path, output: Path, workers: int, *, screen=None):
     """Verify all clean rows before path restoration. Publish by one directory rename."""
     if output.exists() or output.is_symlink() or workers < 1:
         raise ValueError("请指定新输出目录和正整数 workers")
     inputs = [abc / "index.tsv", abc / "A.jsonl", prepared / "summary.json", prepared / audio.MAP,
               realigned / "summary.json", realigned / "status.jsonl", realigned / "B.jsonl", realigned / "C.jsonl"]
+    if screen is not None:
+        inputs.append(realigned / "word_timestamps.jsonl")
     before = [audio.version(p) for p in inputs]
     source = json.loads((prepared / "summary.json").read_bytes())
     run = json.loads((realigned / "summary.json").read_bytes())
@@ -97,14 +103,17 @@ def publish(abc: Path, prepared: Path, realigned: Path, output: Path, workers: i
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".bc_publish_") as tmp:
         restored, stage = Path(tmp) / "restored", Path(tmp) / "result"
+        stage.mkdir()
+        routes = screen(abc, realigned, stage, counts, flags, workers) if screen is not None else None
         audio.run(SimpleNamespace(command="restore", prepared=prepared, aligned=realigned,
                                   output=restored, workers=workers))
-        stage.mkdir()
-        published = _merge(abc, prepared, restored, stage, counts, flags)
-        pending = {g: counts[g] - published[g] for g in counts}
+        published = _merge(abc, prepared, restored, stage, counts, flags, routes)
+        pending = {"A": 0, **{g: flags[g].count(0) for g in "BC"}}
         summary = dict(counts=counts, published=published, pending=pending,
                        timestamped_rows=sum(published.values()), pending_rows=sum(pending.values()),
                        audio_map_sha256=run["audio_map_sha256"], status_sha256=run["status_sha256"])
+        if routes is not None:
+            routes.complete(summary)
         (stage / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if before != [audio.version(p) for p in inputs]:
             raise ValueError("发布期间输入发生变化")
