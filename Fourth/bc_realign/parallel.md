@@ -25,7 +25,7 @@
 | 八卡新工作目录 | `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel` |
 | 八卡声学环境 | 已有 Docker 容器 `Subtitle_yb` 内的 `python3` |
 
-**八卡命令都从宿主机发起。** 第 3、6 步通过 `docker exec` 直接使用 `Subtitle_yb`，无需新建虚拟环境或重装 Qwen。第 2 步的 `split`、三次传输和查看报告仍在宿主机执行。四卡继续使用原来的 27B vLLM 环境。
+**八卡命令都从宿主机发起。** 第 3、6、9 节的声学标注统一通过 `docker exec` 使用已有的 `Subtitle_yb` 容器。无需新建虚拟环境或重装 Qwen。第 2 步的 `split`、三次传输和查看报告仍在宿主机执行。四卡继续使用原来的 27B vLLM 环境。
 
 各代码块按所在机器分开运行。出现报错先检查本步输出。保存两台机器的旧目录，新包使用独立目录。两机同名分片可能对应不同原片，不能直接互相覆盖 `answers/`。本流程无需再执行旧版 `merge`、`recover` 或 `run_timestamp_day.sh`。
 
@@ -500,19 +500,26 @@ PY
 
 ## 9. 八卡已停、四卡仍在补跑时，升级旧任务
 
-本节沿用八卡原命令的 `/data/yb/vens/bc_align/bin/python`。不需要重建环境。旧任务在 `bc_parallel`，新标注在同级的 `bc_parallel_v2`。保留整个旧目录和四卡任务。第一批直接读取旧的 `snapshot` 和 `first/phrases`，旧的 `first/align` 只用于比较。
+**以下命令在八卡宿主机执行。** 试跑、全量标注和回传补标都使用已有的 `Subtitle_yb` 容器内的 `python3`。四卡保持运行，八卡无需重跑 `split`。保留整个 `bc_parallel` 旧目录，第一批直接读取旧的 `snapshot` 和 `first/phrases`，旧的 `first/align` 只用于比较。新结果写入同级的 `bc_parallel_v2`。
 
-### 9.1 八卡更新代码
+### 9.1 八卡更新代码，核对容器和旧断点
 
 ```bash
 cd /data/yb/Code/OmniCommit &&
 git switch main &&
 git pull --ff-only origin main &&
-cd Fourth &&
-ls -lh datasets/1224/bc_parallel/snapshot/summary.json \
-       datasets/1224/bc_parallel/first/phrases/index.json \
-       datasets/1224/bc_parallel/first/plan.json &&
-/data/yb/vens/bc_align/bin/python bc_realign/parallel.py first --help
+docker inspect -f '状态 {{.State.Status}}{{range .Mounts}}{{println}}{{.Source}} -> {{.Destination}} 可写 {{.RW}}{{end}}' Subtitle_yb
+```
+
+若容器已停止，先执行 `docker start Subtitle_yb`。确认容器和宿主机共享同一份仓库、模型、干声以及 `datasets/1224` 目录，容器可以在该目录下写入 `bc_parallel_v2`。旧计划记录了绝对路径，请保持路径一致。首次在容器中标注可按[第 3.2 节](#first)检查八卡、依赖和 WAV 挂载。
+
+```bash
+docker exec -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  ls -lh datasets/1224/bc_parallel/snapshot/summary.json \
+         datasets/1224/bc_parallel/first/phrases/index.json \
+         datasets/1224/bc_parallel/first/plan.json &&
+docker exec -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 bc_realign/parallel.py first --help
 ```
 
 帮助中应有 `--reuse-from` 和 `--pilot-rows`。下列命令使用与首轮相同的默认配置。干声目录是 `datasets/1224/timestamp_bc_clean`。三套模型分别在 `/data/yb/models/` 下的 `Qwen3-ASR-1.7B`、`Qwen3-ForcedAligner-0.6B` 和 `mms-300m-1130-forced-aligner`。每个等级 256 片，ASR 和 Aligner 批量上限 64 和 128，音频预算 1,920 秒，缓冲 2，预读 4，ASR 相似度 0.80，多语整段识别 `skip`，每 10,000 行报告一次。原任务若改过路径或参数，请在试跑、首批和补标时同步指定。
@@ -520,8 +527,8 @@ ls -lh datasets/1224/bc_parallel/snapshot/summary.json \
 ### 9.2 用旧断点里的同一批录音做对照
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py first \
   --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
   --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
   --gpus 0,1,2,3,4,5,6,7 --workers 32 --pilot-rows 1024
@@ -539,7 +546,7 @@ cat comparison.md latest.md
 抽查一条校正后通过的样例，用 `raw` 对照 `applied_ms`。时间均为整条音频上的毫秒，`unit` 从该说话段的 1 开始。
 
 ```bash
-python3 - <<'PY'
+docker exec -i -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb python3 - <<'PY'
 import json
 path = "/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/pilot/examples.jsonl"
 with open(path, encoding="utf-8") as stream:
@@ -563,8 +570,8 @@ PY
 去掉 `--pilot-rows`。试跑已核对的新结果作为分片前缀续用。旧声学异常不会直接带入新任务。
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py first \
   --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
   --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
   --gpus 0,1,2,3,4,5,6,7 --workers 32
@@ -581,8 +588,8 @@ cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2/reports/first/l
 四卡补跑结束后仍按[第 5 节](#return)打包、回传和校验。确认 9.3 完成后执行下面的命令。不要再用 6.2 的旧输出路径。
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py finish \
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py finish \
   --reuse-from /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
   --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel_v2 \
   --returned /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done \
