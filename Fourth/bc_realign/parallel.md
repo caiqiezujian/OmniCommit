@@ -21,7 +21,9 @@
 | 八卡仓库 | `/data/yb/Code/OmniCommit`，分支 `main` |
 | 八卡旧推理目录 | `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_resegment_work_v3` |
 | 八卡新工作目录 | `/data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel` |
-| 八卡声学环境 | `/data/yb/vens/bc_align/bin/python` |
+| 八卡声学环境 | 已有 Docker 容器 `Subtitle_yb` 内的 `python3` |
+
+**八卡命令都从宿主机发起。** 第 3、6 步通过 `docker exec` 直接使用 `Subtitle_yb`，无需新建虚拟环境或重装 Qwen。第 2 步的 `split`、三次传输和查看报告仍在宿主机执行。四卡继续使用原来的 27B vLLM 环境。
 
 各代码块按所在机器分开运行。出现报错先检查本步输出。保存两台机器的旧目录，新包使用独立目录。两机同名分片可能对应不同原片，不能直接互相覆盖 `answers/`。本流程无需再执行旧版 `merge`、`recover` 或 `run_timestamp_day.sh`。
 
@@ -143,53 +145,88 @@ PY
 
 ## 3. 八卡终端 1 · 首批时间戳标注
 
-### 3.1 准备声学环境
+### 3.1 检查八卡已有容器
 
-已有可用环境时跳到 3.2。首次使用可在等待传输时预先安装。八卡声学环境与四卡 27B 的 vLLM 环境相互独立。
+在八卡宿主机运行，查看容器状态、挂载路径以及是否可写。
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-python3.11 -m venv /data/yb/vens/bc_align &&
-/data/yb/vens/bc_align/bin/python -m pip install -r bc_realign/requirements-align.txt
+docker inspect -f '状态 {{.State.Status}}{{range .Mounts}}{{println}}{{.Source}} -> {{.Destination}} 可写 {{.RW}}{{end}}' Subtitle_yb
 ```
 
-旧环境如果只缺少 MMS 共用词表所需的 `uroman`，单独补装即可。
+显示 `running` 时直接进入 3.2。仅当容器已停止时执行下面的启动命令。
 
 ```bash
-/data/yb/vens/bc_align/bin/python -m pip install uroman==1.3.1.1
+docker start Subtitle_yb
 ```
 
-### 3.2 检查 CUDA、依赖和三个模型目录
+确保容器能读取同一份仓库、模型、ABC 分级文件和干声清单，且能读写宿主机的 `bc_parallel`。清单里的 WAV 绝对路径也需要在容器内可读，包括仓库外的原声和 shorten 音频。建议保持宿主机和容器内的路径一致。若容器里的 Qwen 环境使用其他解释器，把下文 `Subtitle_yb` 后的 `python3` 统一换成该解释器的绝对路径。
+
+### 3.2 在容器内检查八卡、模型和音频挂载
+
+以下命令在第 2 步成功后运行。它检查导入、目录和交接快照，抽查 B、C 各一条录音，不加载模型权重。
 
 ```bash
-/data/yb/vens/bc_align/bin/python - <<'PY'
+docker exec -i -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb python3 - <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
 import torch
-import qwen_asr
 import soundfile
-import scipy
-import uroman
+from scipy.signal import resample_poly
+from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
+from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+from bc_realign import handoff, mms_fa
 
-print("PyTorch", torch.__version__)
-print("CUDA 可用", torch.cuda.is_available())
+print("Python", sys.executable, "PyTorch", torch.__version__)
 print("可见 GPU 数量", torch.cuda.device_count())
-for i in range(torch.cuda.device_count()):
-    print(i, torch.cuda.get_device_name(i))
+if not torch.cuda.is_available() or torch.cuda.device_count() < 8:
+    raise SystemExit("容器内需要能看到 GPU 0 至 7，请检查 GPU 映射")
+
+models = Path("/data/yb/models")
+for name in ("Qwen3-ASR-1.7B", "Qwen3-ForcedAligner-0.6B"):
+    if not (models / name / "config.json").is_file():
+        raise SystemExit(f"容器内找不到 {models / name}/config.json")
+if not mms_fa.vocabulary(models / "mms-300m-1130-forced-aligner"):
+    raise SystemExit("请核对 MMS-300M 强制对齐模型目录和词表")
+mms_fa.check_dependency()
+from uroman import Uroman
+
+base = Path("datasets/1224")
+work = base / "bc_parallel"
+prep = base / "timestamp_bc_clean"
+print("交接快照行数", handoff.snapshot_info(work / "snapshot")["rows"])
+if not os.access(work, os.W_OK):
+    raise SystemExit(f"容器不能写入 {work.resolve()}")
+for path in (prep / "audio_map.jsonl", base / "timestamp_abc/index.tsv", base / "timestamp_abc/A.jsonl"):
+    if not path.is_file():
+        raise SystemExit(f"缺少 {path.resolve()}")
+summary = json.loads((prep / "summary.json").read_bytes())
+root = Path(summary.get("original", str(prep / "unused"))).parent
+for grade in "BC":
+    with (prep / f"{grade}.jsonl").open("rb") as f:
+        line = f.readline()
+    if line:
+        row = json.loads(line)
+        path = root / (row.get("audios") or [row.get("audio")])[0]
+        print(grade, path, soundfile.info(str(path)).duration, "秒")
+print("容器抽查通过")
 PY
 ```
 
+仅当上面提示缺少 `uroman` 时，在已有容器内补装这一个包，再重跑 3.2。
+
 ```bash
-ls -lh /data/yb/models/Qwen3-ASR-1.7B/ \
-       /data/yb/models/Qwen3-ForcedAligner-0.6B/ \
-       /data/yb/models/mms-300m-1130-forced-aligner/
+docker exec Subtitle_yb python3 -m pip install uroman==1.3.1.1
 ```
 
-按下方配置应能看到 GPU 0 至 7。MMS 使用完整的 Hugging Face 模型目录。若实际模型或干声目录不同，第 3 步和第 6 步要同步修改。
+本流程对阿语、泰语等使用 MMS 和 `uroman`。MMS 需要完整的 Hugging Face 模型目录。模型或干声目录与示例不同时，请同步修改 3.2、3.3 和 6.2。若抽查报 WAV 路径不可读，先核对挂载，避免整批出现 `audio_error`。
 
 ### 3.3 启动 first
 
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py first \
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py first \
   --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
   --prepared /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_bc_clean \
   --asr-model /data/yb/models/Qwen3-ASR-1.7B \
@@ -326,9 +363,11 @@ echo "首批时间戳已完成"
 
 ### 6.2 启动 finish
 
+仍在八卡宿主机执行。使用与 3.3 相同的容器、模型和目录。若有补跑任务，确保回传的 `bc_4gpu_done` 在容器内可读。
+
 ```bash
-cd /data/yb/Code/OmniCommit/Fourth &&
-/data/yb/vens/bc_align/bin/python -u bc_realign/parallel.py finish \
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u bc_realign/parallel.py finish \
   --root /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_parallel \
   --prepared /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_bc_clean \
   --returned /data/yb/Code/OmniCommit/Fourth/datasets/1224/bc_4gpu_done \
