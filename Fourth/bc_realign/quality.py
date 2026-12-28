@@ -50,6 +50,10 @@ def _example(job, ev, tags):
         data["first_attempt"] = ev.get("first_attempt", [])
     if "native_check" in ev:
         data["native_check"] = ev["native_check"]
+    if "switch_check" in ev:
+        data["switch_check"] = ev["switch_check"]
+        if ev.get("retained_row"):
+            units = []  # The 27B cuts do not belong to the original clock.
     data["phrases"] = []
     for i, unit in enumerate(units):
         phrase = dict(unit)
@@ -74,19 +78,23 @@ class Stats:
         if job["merged_line"] != ev["merged_line"] or not isinstance(ev["issues"], list):
             raise ValueError("阶段报告发现原文和声学证据行号不符")
         tags = {job["grade"]}
-        if job.get("overlap"):
+        if "switch_check" in ev:
+            from . import precut, switch_report
+            switch_report.record(self.timing, ev, tags)
+            job = dict(job, units=precut.resolved_units(job, ev))
+        if job.get("overlap") or ev.get("switch_check", {}).get("overlap"):
             tags.add("overlap")
         if job.get("suspected_overlap"):
             tags.add("suspected_overlap")
         units = job.get("units", [])
-        languages = {u["language"] for u in units}
+        languages = set(ev["languages"]) if ev.get("retained_row") else {u["language"] for u in units}
         if len(languages) > 1:
             tags.add("multilingual")
             tags.update(_switch_flags(units))
         elif languages:
             tags.add("monolingual")
         failed = bool(ev["issues"])
-        if job.get("issue"):
+        if job.get("issue") and not ev.get("retained_row"):
             if job["issue"] not in ev["issues"]:
                 raise ValueError("切分异常行未正确分流")
             result = "not_aligned"
@@ -94,11 +102,14 @@ class Stats:
             result = "failed"
         else:
             result = "passed"
-            if not units or len(ev.get("words", [])) != len(units):
+            if ev.get("retained_row"):
+                lengths = ev["old_lengths"]
+            elif not units or len(ev.get("words", [])) != len(units):
                 raise ValueError("通过的声学行缺少短语时间戳")
+            else:
+                lengths = [g[-1]["end_ms"] - g[0]["start_ms"] for g in ev["words"]]
             longest = 0
-            for group in ev["words"]:
-                length = group[-1]["end_ms"] - group[0]["start_ms"]
+            for length in lengths:
                 if length <= 0:
                     raise ValueError("阶段报告发现无效时间戳")
                 longest = max(longest, length)
@@ -223,14 +234,26 @@ def _rate(n, total):
 def native_flags(job, ev):
     """Non-blocking review signals on rows with valid phrase intervals."""
     clock = ev["native_check"]
-    return dict(zero_word=bool(clock["zero_words"]), large_move=clock["max_move_ms"] > 160,
+    flags = dict(zero_word=bool(clock["zero_words"]), large_move=clock["max_move_ms"] > 160,
                 changed_turn=bool(clock["turn_edits"]), long_switch_gap=bool(clock.get("long_switch_gaps")),
                 overlap_hint=bool(job.get("overlap") or job.get("suspected_overlap")),
-                over_3s=any(g[-1]["end_ms"] - g[0]["start_ms"] > 3000 for g in ev["words"]))
+                over_3s=any(g[-1]["end_ms"] - g[0]["start_ms"] > 3000 for g in ev.get("words", []))
+                        or any(x > 3000 for x in ev.get("old_lengths", [])))
+    if "switch_check" in ev:
+        check = ev["switch_check"]
+        flags["overlap_hint"] = bool(flags["overlap_hint"] or check.get("overlap"))
+        flags.update(original_timing=check["outcome"] != "new", overlap_kept=bool(check.get("overlap_starts")),
+                     weak_anchor=any(r["mode"] in ("sequential", "joint") for r in ev.get("runs", [])),
+                     donor_missing=any("donor_unavailable" in p["notes"] for p in check.get("regions", [])))
+    return flags
 
 
 def native_report(t):
-    return ["", "## 原生时间戳", "",
+    extra = []
+    if t.get("switch_rows"):
+        from .switch_report import report
+        extra = report(t)
+    return extra + ["", "## 原生时间戳", "",
             f"整条输入 {t['native_whole_rows']:,} 行，分窗输入 {t['native_local_rows']:,} 行。"
             f"其中使用 CTC 的录音 {t['ctc_rows']:,} 行。未运行 ASR 复听。",
             "下列数字只统计时间结构通过的录音，各项可重叠，供后续复核。",
@@ -277,10 +300,12 @@ def markdown(stats, name, complete):
         n = counts["passed"] + counts["failed"]
         lines.append(f"| {title} | {n:,} | {counts['passed']:,} | {counts['failed']:,} "
                      f"| {_rate(counts['passed'], n)} | {counts['not_aligned']:,} |")
+    phrasing = ("输出片段，含复用的原始时间" if stats.timing.get("switch_rows")
+                else "新短语，区间来自首末字词的对齐时间")
     lines.extend(["", "旧片段交叠只依据拼接区间或不同说话人的旧时间戳。换语种后按连续同语种段统计，"
                   "短文本指最多 4 个字母或数字字符，非中日韩泰另含最多 2 个词且不超过 12 个字符的片段。",
-                  "", "## 新短语时长", "",
-                  f"仅统计{metric}通过的 {d['phrases']:,} 个新短语，区间来自首末字词的对齐时间。"
+                  "", "## 输出片段时长" if stats.timing.get("switch_rows") else "## 新短语时长", "",
+                  f"仅统计{metric}通过的 {d['phrases']:,} 个{phrasing}。"
                   f"其中 {stats.groups.get('long_phrase', {}).get('passed', 0):,} 条录音含超过 2 秒的短语。",
                   "", "| 阈值 | 超过阈值 | 占比 |", "|---|---:|---:|"])
     for sec, key in zip((2, 3, 5), DURATIONS):

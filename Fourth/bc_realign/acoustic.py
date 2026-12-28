@@ -23,7 +23,7 @@ NAMES = {**QWEN, **dict(ar="Arabic", th="Thai", vi="Vietnamese", id="Indonesian"
                           hu="Hungarian", mk="Macedonian", ro="Romanian")}
 
 
-def read_audio(row, root):
+def read_audio(row, root, *, with_clock=False):
     import soundfile as sf
 
     paths = row.get("audios") or [row.get("audio")]
@@ -47,7 +47,8 @@ def read_audio(row, root):
         raise ValueError("recording shorter than 40 ms")
     if not np.any(x):
         raise ValueError("zero signal")
-    return x, round(frames * 1000 / sr)
+    duration = round(frames * 1000 / sr)
+    return (x, duration, frames, sr) if with_clock else (x, duration)
 
 
 def _raw_times(data):
@@ -75,7 +76,7 @@ class Models:
         self.limits = BatchLimits.from_args(args)
         self.budget = self.limits.seconds * RATE
         policy = getattr(args, "alignment_policy", None)
-        self.native = policy == phrase_timing.NATIVE
+        self.native = phrase_timing.is_native(policy)
         self.metrics = Performance(device, torch, asr=not self.native)
         self.align_stage = Stage("Aligner", self.metrics)
         self.ctc_stage = Stage("CTC", self.metrics)

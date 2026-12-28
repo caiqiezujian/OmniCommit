@@ -12,7 +12,7 @@ from bc_realign import phrase_timing, quality, run
 
 def _compare_keys(plan):
     keys = ("phrases", "audio_root", "audio_map_sha256", "align", "ctc", "mms_fa")
-    if plan.get("alignment_policy") != phrase_timing.NATIVE:
+    if not phrase_timing.is_native(plan.get("alignment_policy")):
         keys += ("asr", "multilingual_global", "similarity")
     return keys
 
@@ -120,7 +120,11 @@ def compare(args, plan, index):
     before, after = (quality.Stats(count, index["overlap_index"]) for _ in range(2))
     transitions = Counter()
     regressions = []
-    native = plan.get("alignment_policy") == phrase_timing.NATIVE
+    native = phrase_timing.is_native(plan.get("alignment_policy"))
+    actions = None
+    if plan.get("alignment_policy") == phrase_timing.SWITCH:
+        from .switch_report import Pilot
+        actions = Pilot(plan)
     preview, paired = [], Counter()
     for part, path in selected:
         target = trial.work / "align" / (part["name"] + ".jsonl")
@@ -134,20 +138,24 @@ def compare(args, plan, index):
                     raise ValueError(f"试跑输入、旧结果、新结果错位 {path}")
                 before.add(job, prev)
                 after.add(job, curr)
+                if actions is not None:
+                    actions.add(job, curr)
                 if native and not job.get("issue"):
                     if "joint_check" in prev:
                         old_ok = bool(prev["joint_check"].get("valid"))
-                        if curr["issues"]:
+                        if curr["issues"] or (actions and curr["switch_check"]["outcome"] != "new"):
                             paired["previous_only" if old_ok else "neither"] += 1
                         else:
                             paired["both" if old_ok else "current_only"] += 1
-                    if not curr["issues"] and len(preview) < 64:
+                    if not curr["issues"] and not curr.get("retained_row") and len(preview) < 64:
                         from bc_realign.precut import timestamps
                         sample = {k: job[k] for k in ("merged_line", "grade", "grade_line", "original_line", "audio")}
                         sample.update(timestamps=timestamps(job, curr, annotated=True),
                                       native_check=curr["native_check"])
+                        if actions:
+                            sample.update(switch_check=curr["switch_check"], runs=curr["runs"])
                         preview.append(run.dump(sample))
-                if job.get("issue"):
+                if job.get("issue") and not (actions and curr.get("retained_row")):
                     transitions["not_aligned"] += 1
                 elif prev["issues"] and not curr["issues"]:
                     transitions["recovered"] += 1
@@ -172,12 +180,27 @@ def compare(args, plan, index):
     if native:
         comparison["paired_native"] = paired
         quality.atomic(folder / "preview.jsonl", b"".join(preview))
+    if actions:
+        comparison["recast"] = actions.stats
+        quality.atomic(folder / "action_changes.jsonl", b"".join(actions.changes))
     quality.atomic(folder / "comparison.json", run.dump(comparison))
     lines = ["# 同批短语时间对照" if native else "# 旧版与新版同一批录音对照", "",
              f"参照目录 `{reference or args.reuse_from}`，本次策略 `{plan.get('alignment_policy', '未标明')}`。", "",
-             f"共 {count:,} 行，切分或源数据异常 {transitions['not_aligned']:,} 行。"
+             f"共 {count:,} 行，切分或源数据异常且未恢复 {transitions['not_aligned']:,} 行。"
              "这些是旧断点里的分片前缀，不能当成全量随机样本。", ""]
-    if native:
+    if actions:
+        t = after.timing
+        lines.extend([f"参照流程最终通过 {before.counts['passed']:,} 行。本次全部重标 {t['switch_new']:,} 行，"
+                      f"含回退可用 {after.counts['passed']:,} 行，待复核 {t['switch_pending']:,} 行。",
+                      "回退保留的行不计为全部重标。时间结构通过不代表已经确认真实语音边界。"])
+        if paired:
+            lines.extend(["", f"参照有整条预测的 {sum(paired.values()):,} 行中，旧原生时间规则通过 "
+                          f"{paired['both']+paired['previous_only']:,} 行，本次完全重标 "
+                          f"{paired['both']+paired['current_only']:,} 行，二者均满足 {paired['both']:,} 行。"])
+        lines.extend(quality.native_report(t))
+        lines.extend(actions.lines())
+        lines.extend(["", f"preview.jsonl 保留 {len(preview)} 条有新时间的示例。完整统计见 latest.md。"])
+    elif native:
         checked = count-transitions["not_aligned"]
         lines.extend(["以下单独比较原生时间规则，不能据此推断语音识别准确率。", "",
                       f"参照流程最终通过 {before.counts['passed']:,} 行。本次进入对齐 {checked:,} 行，"
@@ -206,6 +229,8 @@ def compare(args, plan, index):
             with (trial.work / "align" / sealed.name).open("rb") as src, prefix.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
     follow = "确认后运行 align_only.py first。" if native else "确认质量后移除试跑参数，保留 --alignment-policy。"
+    if actions:
+        follow = "检查后运行 align_switch.py first，保留当前工作目录。"
     print(report + f"[试跑完成] {folder / 'comparison.md'}。{follow}", flush=True)
     return comparison
 

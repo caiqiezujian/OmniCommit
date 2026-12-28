@@ -13,10 +13,13 @@ from bc_realign import handoff, phrase_timing, quality, resegment as pipe, run, 
 from bc_realign.run import dump, fingerprint, load, pin, sha
 
 
-def options(argv, *, native=False):
+def options(argv, *, native=False, switch=False):
+    native = native or switch
     parser = argparse.ArgumentParser(description="复用 27B 短语，原生时间戳对齐，不加载 ASR。" if native else __doc__)
     subs = parser.add_subparsers(dest="action", required=True)
     folder = "bc_parallel_native" if native else "bc_parallel"
+    if switch:
+        folder = "bc_parallel_switch"
     for name, label in (("split", "合并两机断点，打包未完成行"), ("first", "仅重标已完成的切分"),
                         ("finish", "接收补跑结果，补标、核验并恢复混音")):
         if native and name == "split":
@@ -32,7 +35,8 @@ def options(argv, *, native=False):
         cmd.add_argument("--prepared", type=Path, help="B/C 干声目录，默认 timestamp_bc_clean")
         cmd.add_argument("--reuse-from", type=Path, help="只读复用旧任务 snapshot 和 first/phrases，输出到独立 --root")
         if native:
-            cmd.set_defaults(alignment_policy=phrase_timing.NATIVE, asr_model=None, similarity=None,
+            cmd.set_defaults(alignment_policy=phrase_timing.SWITCH if switch else phrase_timing.NATIVE,
+                             asr_model=None, similarity=None,
                              multilingual_global="off")
         else:
             cmd.add_argument("--alignment-policy", choices=(phrase_timing.POLICY, phrase_timing.BOUNDED),
@@ -137,13 +141,21 @@ def _phase(args, name, *, launch=True):
     folder = args.root / "reports" / name
     if not launch and not (work / "complete.json").exists():
         program = "align_only.py" if args.alignment_policy == phrase_timing.NATIVE else "parallel.py"
+        if args.alignment_policy == phrase_timing.SWITCH:
+            program = "align_switch.py"
         raise ValueError(f"首批时间戳尚未完成，请先续跑 {program} first")
     phrases = (args.reuse_from / "first/phrases" if name == "first" and args.reuse_from
                else work / "phrases")
     if name == "first" and args.reuse_from and not (phrases / "index.json").is_file():
         raise ValueError(f"旧任务缺少已核验的短语清单 {phrases}，无法复用")
+    # A new folder index can supplement a pre-existing unindexed first wave.
+    # Never rewrite its phrase files, even when the pilot uses an older plan.
+    supplemental = (name == "first" and args.alignment_policy == phrase_timing.SWITCH and args.overlap_index
+                    and not load(phrases / "index.json")["overlap_index"])
     index = waves.prepare(args.prepared, args.snapshot, phrases, args.workers,
-                          args.overlap_index, args.returned if name == "rest" else None)
+                          None if supplemental else args.overlap_index, args.returned if name == "rest" else None)
+    if supplemental:
+        index = dict(index, overlap_index=True)
     pilot_rows = getattr(args, "pilot_rows", None)
     if pilot_rows and (not index["rows"] or (work / "complete.json").exists()):
         raise ValueError("首批为空或已完成，无需再试跑")
@@ -155,7 +167,7 @@ def _phase(args, name, *, launch=True):
     phase, sources, plan = None, [], None
     if index["rows"]:
         cfg = argparse.Namespace(**vars(args), command="align", work=work, segmented=None, limit=None,
-                                 wave_phrases=phrases)
+                                 wave_phrases=phrases, supplemental_overlap=args.overlap_index if supplemental else None)
         plan = run.configure(cfg)
         policy = {k: plan.get(k) for k in ("version", "alignment_policy", "multilingual_global", "audio_root",
                                            "audio_map_sha256", "similarity", "asr", "align", "ctc", "mms_fa")}
@@ -207,8 +219,9 @@ def _verify_and_publish(args, phases):
     return result
 
 
-def main(argv=None, *, native=False):
-    args = options(argv, native=True) if native else options(argv)
+def main(argv=None, *, native=False, switch=False):
+    native = native or switch
+    args = options(argv, native=True, switch=switch) if native else options(argv)
     root = args.root
     root.mkdir(parents=True, exist_ok=True)
     with pipe.exclusive(root):

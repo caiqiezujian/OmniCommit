@@ -121,7 +121,7 @@ def configure(args):
                 raise ValueError(f"CTC 目录下没有可用的分语种模型、MMS 适配器或 MMS-FA 权重 {ctc}")
             if missing:
                 print("[提示] 缺少以下语种的 CTC 权重，相关录音将单列复核", *missing)
-        if getattr(args, "alignment_policy", None) == phrase_timing.NATIVE:
+        if phrase_timing.is_native(getattr(args, "alignment_policy", None)):
             if args.asr_model or args.similarity is not None or not getattr(args, "wave_phrases", None):
                 raise ValueError("原生短语对齐仅用于已核验的 27B 批次，不接受 ASR 配置")
         elif not 0 < args.similarity <= 1:
@@ -158,6 +158,11 @@ def configure(args):
         if getattr(args, "wave_phrases", None):
             plan["phrases"] = str(source)
             plan["sparse_wave"] = True
+            if plan["alignment_policy"] == phrase_timing.SWITCH:
+                from bc_realign import switch_source
+                plan["source_index"] = switch_source.prepare_index(prep, args.root, args.workers, summary)
+                if getattr(args, "supplemental_overlap", None):
+                    plan["overlap_overlay"] = switch_source.overlay(prep, args.root, args.supplemental_overlap, summary)
         elif args.segmented:
             plan["phrases"] = str(source)
             plan["segmented"] = str(args.segmented.resolve())
@@ -302,11 +307,12 @@ def _workload(plan, folder):
 class _Progress:
     """All-device source-row throughput. Neither restored nor retried items inflate it."""
 
-    def __init__(self, ctx, total, reused, *, native=False):
+    def __init__(self, ctx, total, reused, *, native=False, switch=False):
         self.total, self.reused = total, reused
         self.started = monotonic()
         self.native = native
-        self.stats = ctx.Array("q", 4)
+        self.switch = switch
+        self.stats = ctx.Array("q", 7 if switch else 4)
 
     def record(self, results):
         issues = sum(bool(r.get("issues") or r.get("error")) for r in results)
@@ -318,9 +324,14 @@ class _Progress:
             self.stats[2] += source_ms
             if self.native:
                 self.stats[3] += sum(bool(r.get("source_issue")) for r in results)
+            if self.switch:
+                states = Counter(r["switch_check"]["outcome"] for r in results)
+                self.stats[4] += states["new"]
+                self.stats[5] += states["partial"]
+                self.stats[6] += states["original"] + states["recovered_cuts"]
 
     def label(self):
-        fresh, flagged, source_ms, excluded = self.stats[:]
+        fresh, flagged, source_ms, excluded, *extra = self.stats[:]
         done = self.reused + fresh
         elapsed = max(monotonic() - self.started, 1e-6)
         rate = fresh / elapsed
@@ -330,6 +341,9 @@ class _Progress:
         audio = f"，全卡源音频 {source_ms/1000/elapsed:.2f} 秒/秒" if source_ms else ""
         counts = (f"时间通过 {fresh-flagged:,}，对齐异常 {flagged-excluded:,}，切分或源异常 {excluded:,}"
                   if self.native else f"其中异常 {flagged:,}")
+        if self.switch:
+            counts = (f"全新时间 {extra[0]:,}，局部回退 {extra[1]:,}，全部用旧时间 {extra[2]:,}，"
+                      f"待复核 {flagged:,}")
         return (f"全卡进度 {done:,}/{self.total:,} 行，复用 {self.reused:,}，"
                 f"本次新增 {fresh:,}，{counts}，{rate:.2f} 行/s，预计剩余 {eta}{audio}")
 
@@ -388,16 +402,22 @@ def worker(args, plan, parts, devices, counter, progress):
 def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
     stage, work = args.command, args.work
     acoustic_step, precut = stage == "align", bool(plan.get("phrases"))
-    native = acoustic_step and plan.get("alignment_policy") == phrase_timing.NATIVE
+    native = acoustic_step and phrase_timing.is_native(plan.get("alignment_policy"))
+    switch = acoustic_step and plan.get("alignment_policy") == phrase_timing.SWITCH
     size = _buffer_size(args, native) if acoustic_step else args.batch_size
     metrics = getattr(model, "metrics", None) if acoustic_step else None
     if acoustic_step:
         from bc_realign import acoustic
+    if switch:
+        from bc_realign import switch_align, switch_source
+        originals = switch_source.Originals(plan)
 
     def prepare(batch):
         rows = [json.loads(raw) for raw in batch]
         ready = None
-        if native:
+        if switch:
+            ready = switch_align.prepare_rows(rows, plan["audio_root"], originals, readers)
+        elif native:
             ready = acoustic.prepare_rows(rows, plan["audio_root"], precut=True, executor=readers, native=True)
         elif acoustic_step:
             ready = acoustic.prepare_rows(rows, plan["audio_root"], precut=precut, executor=readers)
@@ -424,7 +444,9 @@ def _run_parts(args, plan, parts, devices, model, progress, readers, prefetch):
             print(f"[{stage} {devices}] {name} 复用 {done:,} 行", flush=True)
             tick, reported = monotonic(), done
             for batch, (rows, prepared) in _prefetched(batches(stream, end, size), prepare, prefetch):
-                if native:
+                if switch:
+                    results = switch_align.align_rows(rows, model, prepared)
+                elif native:
                     from bc_realign import native_align
                     results = native_align.align_rows(rows, model, prepared)
                 elif acoustic_step:
@@ -470,11 +492,13 @@ def launch(args, plan):
     if not pending:
         print("[断点] 所有分片已完成")
         return
-    native = args.command == "align" and plan.get("alignment_policy") == phrase_timing.NATIVE
+    native = args.command == "align" and phrase_timing.is_native(plan.get("alignment_policy"))
     if args.command == "align":
         limits = BatchLimits.from_args(args)
         label = "不加载 ASR" if native else f"每卡 ASR ≤{limits.asr}"
         mode = "原生短语时间" if native else f"多语整段 {args.multilingual_global}"
+        if plan.get("alignment_policy") == phrase_timing.SWITCH:
+            mode = "按语种顺序独立对齐，失败按原标注回退"
         print(f"[声学配置] {label}，Aligner ≤{limits.align}，"
               f"每批补齐音频预算 {limits.seconds}s，读取 {_buffer_size(args, native)} 条/组，"
               f"预读 {args.prefetch_workers} 线程，{mode}，CUDA OOM 自动减半", flush=True)
@@ -482,7 +506,8 @@ def launch(args, plan):
           f"共 {total:,} 行，断点 {reused:,} 行", flush=True)
     ctx = mp.get_context("spawn")
     counter = ctx.Value("i", 0)
-    progress = _Progress(ctx, total, reused, native=native)
+    progress = _Progress(ctx, total, reused, native=native,
+                         switch=plan.get("alignment_policy") == phrase_timing.SWITCH)
     if groups == ["cpu"]:
         worker(args, plan, pending, "cpu", counter, progress)
     else:

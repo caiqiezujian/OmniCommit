@@ -45,11 +45,17 @@ def _rebuild(batch):
         issues = list(ev["issues"])
         detail = ev.get("detail", "")
         flags = []
+        switch = ev.get("switch_check")
         if not issues:
-            if job.get("issue") or not ev.get("native_check", {}).get("valid"):
+            retained = switch and switch["outcome"] == "original" and ev.get("retained_row")
+            if (job.get("issue") and not retained) or not ev.get("native_check", {}).get("valid"):
                 raise ValueError(f"合并第 {n} 行缺少有效的原生时间记录")
             try:
-                row = precut.rebuild(row, job, ev)
+                if retained:
+                    from .switch_source import validate_original
+                    validate_original(row, ev["recording_ms"])
+                else:
+                    row = precut.rebuild(row, job, ev)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
                 issues.append("invalid_output")
                 detail = str(exc)
@@ -62,7 +68,11 @@ def _rebuild(batch):
         if issues or flags:
             review = dump(dict(entry, merged_line=n, issues=issues, detail=detail,
                                flags=flags, timing=ev.get("native_check")))
-        out.append((entry["line"], entry["grade"], entry["grade_line"], dump(row), issues, flags, review))
+        origin = None
+        if switch:
+            origin = dict(entry, merged_line=n, outcome="pending" if issues else switch["outcome"],
+                          runs=ev.get("runs", []), check=switch)
+        out.append((entry["line"], entry["grade"], entry["grade_line"], dump(row), issues, flags, review, origin))
     return out
 
 
@@ -84,7 +94,7 @@ def _with_a(abc, counts, results):
                 raw = a.readline()
                 if not raw.strip():
                     raise ValueError(f"A 第 {seen[grade]} 条为空或缺失")
-                yield line, grade, seen[grade], raw if raw.endswith(b"\n") else raw+b"\n", [], [], None
+                yield line, grade, seen[grade], raw if raw.endswith(b"\n") else raw+b"\n", [], [], None, None
             else:
                 item = next(results, None)
                 if not item or item[:3] != (line, grade, seen[grade]):
@@ -98,8 +108,9 @@ def _with_a(abc, counts, results):
 def export(args, phases, expected, *, final):
     dest = args.root / ("final" if final else "first_export")
     source = load(args.prepared / "summary.json")
-    if any(plan["alignment_policy"] != phrase_timing.NATIVE for _, plan in phases):
+    if any(not phrase_timing.is_native(plan["alignment_policy"]) for _, plan in phases):
         raise ValueError("只可导出原生时间戳批次")
+    switch = args.alignment_policy == phrase_timing.SWITCH
     plan = waves.final_plan(args.prepared, phases) if phases else dict(sources=[])
     if final:
         if source.get("abc") and Path(source["abc"]).exists() and not args.abc.samefile(source["abc"]):
@@ -107,6 +118,8 @@ def export(args, phases, expected, *, final):
         plan["sources"].extend(fingerprint(args.abc / f) for f in ("A.jsonl", "index.tsv"))
     identity = sha(dump(dict(plan=plan, expected=expected, final=final)))
     names = ("timestamped.jsonl", "pending.jsonl", "pending_reasons.jsonl", "risks.jsonl")
+    if switch:
+        names += ("provenance.jsonl",)
     if dest.exists():
         result = load(dest / "summary.json")
         if (result["identity"] != identity or
@@ -118,14 +131,17 @@ def export(args, phases, expected, *, final):
     total = expected + (source["counts"].get("A", 0) if final else 0)
     counts, published, reasons, flags = (Counter() for _ in range(4))
     num = pending = risks = 0
+    outcomes = Counter()
     print(f"[导出] 共 {total:,} 条，{args.workers} 进程恢复语种、说话人和混音路径", flush=True)
     with pipe.new_dir(dest) as stage:
         with ExitStack() as stack:
-            main, rejected, details, warnings = [stack.enter_context((stage / f).open("wb")) for f in names]
+            main, rejected, details, warnings = [stack.enter_context((stage / f).open("wb")) for f in names[:4]]
+            if switch:
+                origins = stack.enter_context((stage / names[4]).open("wb"))
             jobs = pipe.chunks(_paired(args.prepared, source, phases, final), size=24)
             batches = partition.abc.audit.parallel(_rebuild, jobs, args.workers)
             items = (item for batch in batches for item in batch)
-            for num, (_, grade, _, raw, issues, markers, review) in enumerate(
+            for num, (_, grade, _, raw, issues, markers, review, origin) in enumerate(
                     _with_a(args.abc, source["counts"], items) if final else items, 1):
                 counts[grade] += 1
                 if issues:
@@ -140,6 +156,12 @@ def export(args, phases, expected, *, final):
                         warnings.write(review)
                         risks += 1
                         flags.update(markers)
+                if switch and grade != "A":
+                    if not origin:
+                        raise ValueError("分语种结果缺少来源，不能混用其他策略的断点")
+                    outcomes[origin["outcome"]] += 1
+                    origin["pending_line" if issues else "timestamped_line"] = pending if issues else num-pending
+                    origins.write(dump(origin))
                 if num % 50000 == 0:
                     print(f"[导出] {num:,}/{total:,} 条，待复核 {pending:,} 条", flush=True)
         if num != total or counts["B"]+counts["C"] != expected:
@@ -148,6 +170,10 @@ def export(args, phases, expected, *, final):
         result = dict(identity=identity, final=final, counts=dict(counts), published=dict(published),
                       timestamped_rows=num-pending, pending_rows=pending, issues=dict(reasons),
                       risk_rows=risks, flags=dict(flags), files={f: fingerprint(stage / f)[1:] for f in names})
+        if switch:
+            if sum(outcomes.values()) != expected or outcomes["pending"] != pending:
+                raise ValueError("分语种标注来源与导出条数不符")
+            result["bc_outcomes"] = dict(outcomes)
         (stage / "summary.json").write_bytes(dump(result))
     print(f"[完成] 时间戳 {num-pending:,} 条，其中带风险提示 {risks:,} 条。另存待复核 {pending:,} 条。见 {dest}",
           flush=True)

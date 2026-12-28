@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import ExitStack
-from itertools import islice
+from itertools import groupby, islice
 import json
 import math
 
@@ -179,25 +179,44 @@ def acoustic_units(job, duration, *, native=False):
     return units
 
 
+def resolved_units(job, evidence):
+    """Fallback may replace cuts inside a block, never its text or attribution."""
+    units = job.get("units", [])
+    if "resolved_units" not in evidence:
+        return units
+    def owners(items):
+        for key, group in groupby(items, key=lambda u: (u["block"], u["language"], u["speaker"])):
+            yield key, "".join(u["text"] for u in group)
+    replacement = evidence["resolved_units"]
+    if not evidence.get("switch_check") or list(owners(units)) != list(owners(replacement)):
+        raise ValueError("局部回退改变了正文或说话人、语种归属")
+    return replacement
+
+
 def timestamps(job, evidence, *, annotated):
-    """One new parent and span per Qwen phrase. Actual times come only from the aligner."""
-    words, units = evidence["words"], job["units"]
+    """One parent and child per timed phrase, respecting documented cross-speaker overlaps."""
+    words, units = evidence["words"], resolved_units(job, evidence)
     if not units or len(words) != len(units):
         raise ValueError("声学结果与新短语数量不同")
     backends = [run["backend"] for run in evidence["runs"] for _ in range(run["unit_count"])]
     if len(backends) != len(units):
         raise ValueError("新短语与声学窗口数量不一致")
-    times, previous = [], 0
+    overlap = set(evidence.get("switch_check", {}).get("overlap_starts", []))
+    times, previous, last_start = [], 0, 0
     for i, (unit, group) in enumerate(zip(units, words), 1):
         body, lang, speaker = unit["text"], unit["language"], unit["speaker"]
         if not group or "".join(w["text"] for w in group) != body:
             raise ValueError(f"第 {i} 片字词未覆盖原文")
-        for word in group:
+        for j, word in enumerate(group):
             left, right = word["start_ms"], word["end_ms"]
-            if (type(left) is not int or type(right) is not int
-                    or not previous <= left < right <= evidence["duration_ms"]):
+            old = backends[i-1] in ("original_span", "original_segment") and "switch_check" in evidence
+            types = (int, float) if old else (int,)
+            bound = evidence.get("recording_ms", evidence["duration_ms"]) if old else evidence["duration_ms"]
+            simultaneous = (not j and i > 1 and i in overlap and units[i-2]["speaker"] != speaker)
+            if (type(left) not in types or type(right) not in types
+                    or not (last_start if simultaneous else previous) <= left < right <= bound):
                 raise ValueError(f"第 {i} 片声学时间无效")
-            previous = right
+            last_start, previous = left, right
         start, end = group[0]["start_ms"], group[-1]["end_ms"]
         marked = f"<{lang}><{speaker}>{body}" if annotated else body
         span = dict(text=marked, text_plain=body, language=lang, speaker=speaker,
