@@ -13,14 +13,17 @@ from bc_realign import handoff, phrase_timing, quality, resegment as pipe, run, 
 from bc_realign.run import dump, fingerprint, load, pin, sha
 
 
-def options(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+def options(argv, *, native=False):
+    parser = argparse.ArgumentParser(description="复用 27B 短语，原生时间戳对齐，不加载 ASR。" if native else __doc__)
     subs = parser.add_subparsers(dest="action", required=True)
+    folder = "bc_parallel_native" if native else "bc_parallel"
     for name, label in (("split", "合并两机断点，打包未完成行"), ("first", "仅重标已完成的切分"),
                         ("finish", "接收补跑结果，补标、核验并恢复混音")):
+        if native and name == "split":
+            continue
         cmd = subs.add_parser(name, help=label, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
         cmd.add_argument("--data-dir", type=Path, default=FOURTH / "datasets/1224", help="数据根目录")
-        cmd.add_argument("--root", type=Path, help="独立工作目录，默认数据根目录下 bc_parallel")
+        cmd.add_argument("--root", type=Path, help=f"独立工作目录，默认数据根目录下 {folder}")
         cmd.add_argument("--workers", type=run.positive, default=32, help="CPU 进程数")
         if name == "split":
             cmd.add_argument("--work", type=Path, help="八卡旧工作目录，自动找 v3，回退 v2")
@@ -28,41 +31,51 @@ def options(argv):
             continue
         cmd.add_argument("--prepared", type=Path, help="B/C 干声目录，默认 timestamp_bc_clean")
         cmd.add_argument("--reuse-from", type=Path, help="只读复用旧任务 snapshot 和 first/phrases，输出到独立 --root")
-        cmd.add_argument("--alignment-policy", choices=(phrase_timing.POLICY, phrase_timing.BOUNDED),
-                         default=phrase_timing.POLICY, help="V3 按短语分语种编码，优先整条对齐，局部重试限制扩窗")
+        if native:
+            cmd.set_defaults(alignment_policy=phrase_timing.NATIVE, asr_model=None, similarity=None,
+                             multilingual_global="off")
+        else:
+            cmd.add_argument("--alignment-policy", choices=(phrase_timing.POLICY, phrase_timing.BOUNDED),
+                             default=phrase_timing.POLICY, help="V3 按短语分语种编码，优先整条对齐，局部重试限制扩窗")
+            cmd.add_argument("--asr-model", type=Path, default=Path("/data/yb/models/Qwen3-ASR-1.7B"))
+            cmd.add_argument("--asr-batch-size", type=run.positive, default=64)
+            cmd.add_argument("--similarity", type=float, default=.80)
+            cmd.add_argument("--multilingual-global", choices=("reference", "skip"), default="skip",
+                             help="多语整段 ASR，局部识别和切换检查始终执行")
         if name == "first":
-            cmd.add_argument("--pilot-rows", type=run.positive, help="在旧声学断点同一批录音上对照试跑后退出")
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument("--pilot-rows", type=run.positive, help="在旧声学断点同一批录音上对照试跑后退出")
+            if native:
+                mode.add_argument("--export", action="store_true", help="额外导出首批 B/C，包含标签和原混音路径")
             cmd.add_argument("--pilot-reference", type=Path, help="对照另一工作目录中已完成的同批试跑")
         cmd.add_argument("--overlap-index", type=Path, help="可选的 overlap_bc/index.tsv")
         cmd.add_argument("--report-every", type=run.positive, default=10000, help="按已写入的完整行出报告")
-        cmd.add_argument("--asr-model", type=Path, default=Path("/data/yb/models/Qwen3-ASR-1.7B"))
         cmd.add_argument("--align-model", type=Path, default=Path("/data/yb/models/Qwen3-ForcedAligner-0.6B"))
         cmd.add_argument("--ctc-model", type=Path, default=Path("/data/yb/models/mms-300m-1130-forced-aligner"))
         cmd.add_argument("--audio-root", type=Path)
-        cmd.add_argument("--similarity", type=float, default=.80)
-        cmd.add_argument("--multilingual-global", choices=("reference", "skip"), default="skip",
-                         help="多语整段 ASR，局部识别和切换检查始终执行")
         cmd.add_argument("--gpus", default="0,1,2,3,4,5,6,7", help="执行声学标注的设备")
         cmd.add_argument("--shards", type=run.positive, default=256, help="每个等级分片数")
         cmd.add_argument("--prefetch-workers", type=run.nonnegative, default=4, help="每张卡音频预读线程")
         cmd.add_argument("--batch-buffer", type=run.positive, default=2)
-        cmd.add_argument("--asr-batch-size", type=run.positive, default=64)
-        cmd.add_argument("--align-batch-size", type=run.positive, default=128)
-        cmd.add_argument("--audio-budget-seconds", type=run.positive, default=run.DEFAULT_BUDGET)
+        cmd.add_argument("--align-batch-size", type=run.positive, default=192 if native else 128)
+        cmd.add_argument("--audio-budget-seconds", type=run.positive, default=3840 if native else run.DEFAULT_BUDGET)
         if name == "finish":
             cmd.add_argument("--returned", type=Path, help="四卡补跑 pack，默认 bc_4gpu_done")
             cmd.add_argument("--abc", type=Path, help="原始分级目录，默认 timestamp_abc")
-            cmd.add_argument("--include-a", action="store_true", help="结构通过的 A 也合入主集")
-            cmd.add_argument("--max-span-ms", type=run.positive, default=2000, help="SFT 主集最细标注上限")
+            if not native:
+                cmd.add_argument("--include-a", action="store_true", help="结构通过的 A 也合入主集")
+                cmd.add_argument("--max-span-ms", type=run.positive, default=2000, help="SFT 主集最细标注上限")
     args = parser.parse_args(argv)
     base = args.data_dir.resolve()
-    args.root = (args.root or base / "bc_parallel").resolve()
+    args.root = (args.root or base / folder).resolve()
     if args.action == "split":
         v3 = base / "bc_resegment_work_v3"
         args.work = (args.work or (v3 if (v3 / "manifest.json").exists()
                                    else base / "bc_resegment_work_v2")).resolve()
         args.snapshot = (args.snapshot or base / "bc_4gpu_snapshot").resolve()
     else:
+        if native and not args.reuse_from:
+            args.reuse_from = base / "bc_parallel"
         args.reuse_from = args.reuse_from.resolve() if args.reuse_from else None
         if args.reuse_from and (args.reuse_from == args.root or args.reuse_from in args.root.parents
                                 or args.root in args.reuse_from.parents):
@@ -90,6 +103,8 @@ def options(argv):
 def _settings(args):
     model_files = []
     for model in (args.asr_model, args.align_model, args.ctc_model):
+        if model is None:
+            continue
         for path in sorted(model.iterdir()):
             if path.is_file() and path.suffix in (".json", ".bin", ".safetensors", ".model", ".txt"):
                 model_files.append(fingerprint(path))
@@ -121,7 +136,8 @@ def _phase(args, name, *, launch=True):
     work.mkdir(exist_ok=True)
     folder = args.root / "reports" / name
     if not launch and not (work / "complete.json").exists():
-        raise ValueError("首批时间戳尚未完成，请先续跑 parallel.py first")
+        program = "align_only.py" if args.alignment_policy == phrase_timing.NATIVE else "parallel.py"
+        raise ValueError(f"首批时间戳尚未完成，请先续跑 {program} first")
     phrases = (args.reuse_from / "first/phrases" if name == "first" and args.reuse_from
                else work / "phrases")
     if name == "first" and args.reuse_from and not (phrases / "index.json").is_file():
@@ -191,8 +207,8 @@ def _verify_and_publish(args, phases):
     return result
 
 
-def main(argv=None):
-    args = options(argv)
+def main(argv=None, *, native=False):
+    args = options(argv, native=True) if native else options(argv)
     root = args.root
     root.mkdir(parents=True, exist_ok=True)
     with pipe.exclusive(root):
@@ -216,6 +232,9 @@ def main(argv=None):
             if args.pilot_rows:
                 return report
             print(f"[首批完成] {root / 'reports/first/latest.md'}。四卡完成后执行 finish。")
+            if native and args.export:
+                from bc_realign import native_export
+                return native_export.export(args, [first] if first else [], report["counts"]["rows"], final=False)
             return report
         phases = [first] if first else []
         stats = quality.Stats(info["rows"], bool(args.overlap_index))
@@ -227,6 +246,9 @@ def main(argv=None):
         if stats.counts["rows"] != info["rows"] or _settings(args) != settings:
             raise ValueError("两批合计与原始 B/C 总数不符，或标注期间配置改变")
         quality.write(root / "reports/all", stats, "all", complete=True)
+        if native:
+            from bc_realign import native_export
+            return native_export.export(args, phases, info["rows"], final=True)
         return _verify_and_publish(args, phases)
 
 

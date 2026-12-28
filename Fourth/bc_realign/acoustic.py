@@ -65,7 +65,7 @@ def _milliseconds(seconds):
 class Models:
     def __init__(self, args, device):
         import torch
-        from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
+        from qwen_asr import Qwen3ForcedAligner
         if device != "cpu" and not torch.cuda.is_available():
             raise RuntimeError("当前进程无法使用 CUDA，请检查 --gpus 和 PyTorch")
         if device != "cpu":
@@ -74,22 +74,29 @@ class Models:
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
         self.limits = BatchLimits.from_args(args)
         self.budget = self.limits.seconds * RATE
-        self.metrics = Performance(device, torch)
-        self.asr_stage = Stage("ASR", self.metrics)
+        policy = getattr(args, "alignment_policy", None)
+        self.native = policy == phrase_timing.NATIVE
+        self.metrics = Performance(device, torch, asr=not self.native)
         self.align_stage = Stage("Aligner", self.metrics)
         self.ctc_stage = Stage("CTC", self.metrics)
         options = dict(dtype=dtype, device_map=device, local_files_only=True)
-        self.asr = Qwen3ASRModel.from_pretrained(str(args.asr_model), **options,
-                    max_inference_batch_size=self.limits.asr, max_new_tokens=2048)
+        if not self.native:
+            from qwen_asr import Qwen3ASRModel
+            self.asr_stage = Stage("ASR", self.metrics)
+            self.asr = Qwen3ASRModel.from_pretrained(str(args.asr_model), **options,
+                        max_inference_batch_size=self.limits.asr, max_new_tokens=2048)
         self.fa = Qwen3ForcedAligner.from_pretrained(str(args.align_model), **options)
         self.timestamp_fix = None
-        policy = getattr(args, "alignment_policy", None)
         self.bounded = policy == phrase_timing.BOUNDED
         if policy in (phrase_timing.POLICY, phrase_timing.BOUNDED):
             self.timestamp_fix = self.fa.aligner_processor.fix_timestamp
             if not callable(self.timestamp_fix):
                 raise RuntimeError("当前 qwen-asr 缺少 fix_timestamp，无法执行短语时间校正")
-        self.fa.aligner_processor.fix_timestamp = _raw_times
+        if self.native:
+            if not callable(getattr(self.fa.aligner_processor, "parse_timestamp", None)):
+                raise RuntimeError("当前 qwen-asr 缺少原生 parse_timestamp")
+        else:
+            self.fa.aligner_processor.fix_timestamp = _raw_times
         self.ctc = ctc.CTCAligner(str(args.ctc_model), device) if args.ctc_model else None
 
     def transcribe(self, wavs):
@@ -99,7 +106,7 @@ class Models:
         return _audio_batches(wavs, infer, self.limits.asr, len, self.budget, stage=self.asr_stage)
 
     def align_joint(self, batch):
-        return joint_qwen.align(self, batch)
+        return joint_qwen.align(self, batch, native=self.native)
 
     def align(self, batch):
         def infer(part):
@@ -541,7 +548,7 @@ def _check_switches(models, groups, out):
         check["probes"].append(probe)
 
 
-def prepare_rows(rows, root, precut=False, executor=None):
+def prepare_rows(rows, root, precut=False, executor=None, *, native=False):
     """CPU only. Preparations can overlap inference on the preceding batch."""
     out = [dict(issues=[]) for _ in rows]
     def prepare(i):
@@ -559,7 +566,7 @@ def prepare_rows(rows, root, precut=False, executor=None):
         try:
             if precut:
                 from bc_realign.precut import acoustic_units
-                units = acoustic_units(row, duration)
+                units = acoustic_units(row, duration, native=native)
             else:
                 try:
                     units = records.extract(row)

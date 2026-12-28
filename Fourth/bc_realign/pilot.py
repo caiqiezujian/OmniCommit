@@ -7,7 +7,14 @@ import json
 from pathlib import Path
 import shutil
 
-from bc_realign import quality, run
+from bc_realign import phrase_timing, quality, run
+
+
+def _compare_keys(plan):
+    keys = ("phrases", "audio_root", "audio_map_sha256", "align", "ctc", "mms_fa")
+    if plan.get("alignment_policy") != phrase_timing.NATIVE:
+        keys += ("asr", "multilingual_global", "similarity")
+    return keys
 
 
 def _reference(args, plan):
@@ -19,8 +26,7 @@ def _reference(args, plan):
     if (not report["after"]["complete"] or previous["pilot_rows"] != args.pilot_rows or
             report["rows"] != report["after"]["counts"]["rows"] or not 0 < report["rows"] <= args.pilot_rows):
         raise ValueError("参照试跑未完成或 --pilot-rows 与原试跑不符")
-    for key in ("sources", "phrases", "prepared", "audio_root", "audio_map_sha256", "asr", "align",
-                "ctc", "mms_fa", "multilingual_global", "similarity"):
+    for key in ("sources", "prepared", *_compare_keys(plan)):
         if previous.get(key) != plan.get(key):
             raise ValueError(f"参照试跑的 {key} 与本次不一致")
     full = {p["name"]: p for p in plan["parts"]}
@@ -52,8 +58,7 @@ def _prefixes(args, plan):
     old = args.reuse_from / "first"
     previous = run.load(old / "plan.json")
     run.check_inputs(previous)
-    for key in ("parts", "phrases", "audio_root", "audio_map_sha256", "asr", "align", "ctc", "mms_fa",
-                "multilingual_global", "similarity"):
+    for key in ("parts", *_compare_keys(plan)):
         if previous.get(key) != plan.get(key):
             raise ValueError(f"试跑需要和旧任务使用相同的 {key}，请核对路径、分片数和参数")
 
@@ -115,6 +120,8 @@ def compare(args, plan, index):
     before, after = (quality.Stats(count, index["overlap_index"]) for _ in range(2))
     transitions = Counter()
     regressions = []
+    native = plan.get("alignment_policy") == phrase_timing.NATIVE
+    preview, paired = [], Counter()
     for part, path in selected:
         target = trial.work / "align" / (part["name"] + ".jsonl")
         with path.open("rb") as old, target.open("rb") as new, _phrases(plan, part) as src:
@@ -127,6 +134,19 @@ def compare(args, plan, index):
                     raise ValueError(f"试跑输入、旧结果、新结果错位 {path}")
                 before.add(job, prev)
                 after.add(job, curr)
+                if native and not job.get("issue"):
+                    if "joint_check" in prev:
+                        old_ok = bool(prev["joint_check"].get("valid"))
+                        if curr["issues"]:
+                            paired["previous_only" if old_ok else "neither"] += 1
+                        else:
+                            paired["both" if old_ok else "current_only"] += 1
+                    if not curr["issues"] and len(preview) < 64:
+                        from bc_realign.precut import timestamps
+                        sample = {k: job[k] for k in ("merged_line", "grade", "grade_line", "original_line", "audio")}
+                        sample.update(timestamps=timestamps(job, curr, annotated=True),
+                                      native_check=curr["native_check"])
+                        preview.append(run.dump(sample))
                 if job.get("issue"):
                     transitions["not_aligned"] += 1
                 elif prev["issues"] and not curr["issues"]:
@@ -149,14 +169,51 @@ def compare(args, plan, index):
     quality.write(folder, after, "pilot", complete=True)
     comparison = dict(rows=count, before=before.summary(True), after=after.summary(True),
                       transitions=transitions, regressed_merged_lines=regressions)
+    if native:
+        comparison["paired_native"] = paired
+        quality.atomic(folder / "preview.jsonl", b"".join(preview))
     quality.atomic(folder / "comparison.json", run.dump(comparison))
-    lines = ["# 旧版与新版同一批录音对照", "",
+    lines = ["# 同批短语时间对照" if native else "# 旧版与新版同一批录音对照", "",
              f"参照目录 `{reference or args.reuse_from}`，本次策略 `{plan.get('alignment_policy', '未标明')}`。", "",
              f"共 {count:,} 行，切分或源数据异常 {transitions['not_aligned']:,} 行。"
-             "这些是旧断点里的分片前缀，不能当成全量随机样本。", "",
-             "| 指标 | 旧版 | 新版 |", "|---|---:|---:|",
-             f"| 声学通过 | {before.counts['passed']:,} | {after.counts['passed']:,} |",
-             f"| 声学未通过 | {before.counts['failed']:,} | {after.counts['failed']:,} |"]
+             "这些是旧断点里的分片前缀，不能当成全量随机样本。", ""]
+    if native:
+        checked = count-transitions["not_aligned"]
+        lines.extend(["以下单独比较原生时间规则，不能据此推断语音识别准确率。", "",
+                      f"参照流程最终通过 {before.counts['passed']:,} 行。本次进入对齐 {checked:,} 行，"
+                      f"时间结构通过 {after.counts['passed']:,} 行，对齐异常 {after.counts['failed']:,} 行，"
+                      f"通过率 {quality._rate(after.counts['passed'], checked)}。"])
+        if paired:
+            lines.extend(["", f"旧版有整条预测对照的 {sum(paired.values()):,} 行中，旧版原生时间规则通过 "
+                          f"{paired['both']+paired['previous_only']:,} 行。两次均通过 {paired['both']:,} 行，"
+                          f"仅旧版通过 {paired['previous_only']:,} 行，仅本次通过 {paired['current_only']:,} 行，"
+                          f"均未通过 {paired['neither']:,} 行。"])
+        lines.extend(quality.native_report(after.timing))
+        lines.extend(["", f"preview.jsonl 保留了 {len(preview)} 条通过示例。完整统计见 latest.md。"])
+    else:
+        _strict_report(lines, before, after, transitions)
+    report = "\n".join(lines) + "\n"
+    quality.atomic(folder / "comparison.md", report.encode())
+
+    # Copy only verified NEW prefixes. No hard links, no truncation of later
+    # progress, no sealed full shards. Normal resume checks each line again.
+    align = args.work / "align"
+    align.mkdir(exist_ok=True)
+    for part, _ in selected:
+        sealed = align / (part["name"] + ".jsonl")
+        prefix = sealed.with_suffix(".partial")
+        if not sealed.exists() and not prefix.exists():
+            with (trial.work / "align" / sealed.name).open("rb") as src, prefix.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+    follow = "确认后运行 align_only.py first。" if native else "确认质量后移除试跑参数，保留 --alignment-policy。"
+    print(report + f"[试跑完成] {folder / 'comparison.md'}。{follow}", flush=True)
+    return comparison
+
+
+def _strict_report(lines, before, after, transitions):
+    lines.extend(["| 指标 | 旧版 | 新版 |", "|---|---:|---:|",
+                  f"| 声学通过 | {before.counts['passed']:,} | {after.counts['passed']:,} |",
+                  f"| 声学未通过 | {before.counts['failed']:,} | {after.counts['failed']:,} |"])
     for key in sorted(set(before.issues) | set(after.issues)):
         lines.append(f"| {key} | {before.issues[key]:,} | {after.issues[key]:,} |")
     lines.extend(["", "## 重试及失败明细", "", "一条录音可包含多个说话段。重叠两侧可能各记一次。", "",
@@ -173,18 +230,3 @@ def compare(args, plan, index):
                   f"两版都通过 {transitions['passed_both']:,} 行，两版都失败 {transitions['failed_both']:,} 行。",
                   "异常原因可重叠。复核原通过现失败的行号见 comparison.json 中的 regressed_merged_lines。",
                   "时间校正、长短语和分语种统计见 latest.md。声学通过后还要重建并筛选。"])
-    report = "\n".join(lines) + "\n"
-    quality.atomic(folder / "comparison.md", report.encode())
-
-    # Copy only verified NEW prefixes. No hard links, no truncation of later
-    # progress, no sealed full shards. Normal resume checks each line again.
-    align = args.work / "align"
-    align.mkdir(exist_ok=True)
-    for part, _ in selected:
-        sealed = align / (part["name"] + ".jsonl")
-        prefix = sealed.with_suffix(".partial")
-        if not sealed.exists() and not prefix.exists():
-            with (trial.work / "align" / sealed.name).open("rb") as src, prefix.open("xb") as dst:
-                shutil.copyfileobj(src, dst)
-    print(report + f"[试跑完成] {folder / 'comparison.md'}。确认质量后移除试跑参数，保留 --alignment-policy。", flush=True)
-    return comparison

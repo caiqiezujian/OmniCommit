@@ -48,6 +48,8 @@ def _example(job, ev, tags):
     if "joint_check" in ev:
         data["joint_check"] = ev["joint_check"]
         data["first_attempt"] = ev.get("first_attempt", [])
+    if "native_check" in ev:
+        data["native_check"] = ev["native_check"]
     data["phrases"] = []
     for i, unit in enumerate(units):
         phrase = dict(unit)
@@ -107,6 +109,21 @@ class Stats:
                 tags.add("long_phrase")
         self.issues.update(set(ev["issues"]))
         runs = ev.get("runs", [])
+        if ev.get("granularity") == "phrase":
+            self.timing["native_input_rows"] += 1
+            clock = ev.get("native_check", {})
+            if clock:
+                self.timing["native_" + clock["route"] + "_rows"] += 1
+                if any(r["backend"] == "ctc" for r in runs):
+                    self.timing["ctc_rows"] += 1
+                if not failed:
+                    if not clock.get("valid"):
+                        raise ValueError("原生时间结构无效，无法计入通过数")
+                    for flag, present in native_flags(job, ev).items():
+                        if present:
+                            self.timing[flag] += 1
+                            tags.add(flag)
+                    self.timing["turn_edits"] += len(clock["turn_edits"])
         edits = [e for r in runs for e in r.get("timing", [])]
         check = ev.get("joint_check")
         if check is not None:
@@ -203,6 +220,26 @@ def _rate(n, total):
     return f"{n / total:.2%}" if total else "—"
 
 
+def native_flags(job, ev):
+    """Non-blocking review signals on rows with valid phrase intervals."""
+    clock = ev["native_check"]
+    return dict(zero_word=bool(clock["zero_words"]), large_move=clock["max_move_ms"] > 160,
+                changed_turn=bool(clock["turn_edits"]), long_switch_gap=bool(clock.get("long_switch_gaps")),
+                overlap_hint=bool(job.get("overlap") or job.get("suspected_overlap")),
+                over_3s=any(g[-1]["end_ms"] - g[0]["start_ms"] > 3000 for g in ev["words"]))
+
+
+def native_report(t):
+    return ["", "## 原生时间戳", "",
+            f"整条输入 {t['native_whole_rows']:,} 行，分窗输入 {t['native_local_rows']:,} 行。"
+            f"其中使用 CTC 的录音 {t['ctc_rows']:,} 行。未运行 ASR 复听。",
+            "下列数字只统计时间结构通过的录音，各项可重叠，供后续复核。",
+            f"- 短语内存在零时长字词 {t['zero_word']:,} 行，字词端点移动超过 160 ms {t['large_move']:,} 行。",
+            f"- 校正后短语结束时间跨过 1 秒边界 {t['changed_turn']:,} 行，共 {t['turn_edits']:,} 个短语。",
+            f"- 换人或换语种间隙超过 1 秒 {t['long_switch_gap']:,} 行，存在重叠线索 {t['overlap_hint']:,} 行。",
+            f"- 存在超过 3 秒的短语 {t['over_3s']:,} 行。"]
+
+
 def joint_report(t):
     if not t["joint_rows"]:
         return []
@@ -220,13 +257,16 @@ def markdown(stats, name, complete):
     c, d = stats.counts, stats.durations
     checked = c["passed"] + c["failed"]
     label = {"first": "首批", "rest": "四卡补跑批", "all": "两批合计", "pilot": "同批试跑"}[name]
-    lines = [f"# {label}声学质量{'汇总' if complete else '进度'}", "",
+    native = bool(stats.timing["native_input_rows"])
+    metric = "时间结构" if native else "声学"
+    note = "只检查短语时间结构，导出时还要核对正文与原始标签。" if native else "声学通过仍需重建和 SFT 筛选。"
+    lines = [f"# {label}{metric}质量{'汇总' if complete else '进度'}", "",
              f"已读取 {c['rows']:,}/{stats.total:,} 行。切分或源数据异常 {c['not_aligned']:,} 行，"
-             f"进入声学检查 {checked:,} 行，通过 {c['passed']:,} 行，失败 {c['failed']:,} 行，"
-             f"声学通过率 {_rate(c['passed'], checked)}，全体已读行通过率 {_rate(c['passed'], c['rows'])}。",
-             "", "声学通过仍需重建和 SFT 筛选。每条多语录音计入所涉及的每种语言，分组之间可能重叠。"
+             f"进入{metric}检查 {checked:,} 行，通过 {c['passed']:,} 行，失败 {c['failed']:,} 行，"
+             f"{metric}通过率 {_rate(c['passed'], checked)}，全体已读行通过率 {_rate(c['passed'], c['rows'])}。",
+             "", note + "每条多语录音计入所涉及的每种语言，分组之间可能重叠。"
              "阶段数据按实际写盘顺序累计，不能视为全量随机抽样。", "",
-             "| 分组 | 声学检查 | 通过 | 失败 | 通过率 | 切分或源异常 |",
+             f"| 分组 | {metric}检查 | 通过 | 失败 | 通过率 | 切分或源异常 |",
              "|---|---:|---:|---:|---:|---:|"]
     group_rows = [(title, stats.groups.get(key, Counter())) for key, title in GROUPS.items()]
     language_rows = [("语种 " + key, stats.languages[key]) for key in sorted(stats.languages)]
@@ -240,7 +280,7 @@ def markdown(stats, name, complete):
     lines.extend(["", "旧片段交叠只依据拼接区间或不同说话人的旧时间戳。换语种后按连续同语种段统计，"
                   "短文本指最多 4 个字母或数字字符，非中日韩泰另含最多 2 个词且不超过 12 个字符的片段。",
                   "", "## 新短语时长", "",
-                  f"仅统计声学通过的 {d['phrases']:,} 个新短语，区间来自首末字词的对齐时间。"
+                  f"仅统计{metric}通过的 {d['phrases']:,} 个新短语，区间来自首末字词的对齐时间。"
                   f"其中 {stats.groups.get('long_phrase', {}).get('passed', 0):,} 条录音含超过 2 秒的短语。",
                   "", "| 阈值 | 超过阈值 | 占比 |", "|---|---:|---:|"])
     for sec, key in zip((2, 3, 5), DURATIONS):
@@ -248,6 +288,9 @@ def markdown(stats, name, complete):
     lines.extend(["", "## 异常原因", "", "同一行可以有多个原因。", ""])
     lines.extend(f"- {k}  共 {n:,} 行" for k, n in stats.issues.most_common())
     t = stats.timing
+    if native:
+        lines.extend(native_report(t))
+        return "\n".join(lines) + "\n"
     lines.extend(["", "## 短语时间校正", "",
                   f"重试 {t['retried_rows']:,} 行。按最后一次对齐结果统计，"
                   f"发现时间异常 {t['affected_rows']:,} 行，其中校正后通过全部声学检查 {t['adjusted_passed_rows']:,} 行。",
@@ -276,7 +319,8 @@ def write(folder, stats, name, *, complete=False, milestone=False):
         atomic(folder / "examples.jsonl", b"".join(dump(dict(category=k, **v)) for k, v in stats.examples.items()))
     atomic(folder / "latest.md", text)
     atomic(folder / "latest.json", raw)
-    print(f"[质量 {name}] 已读 {stats.counts['rows']:,}/{stats.total:,} 行，声学通过 {stats.counts['passed']:,}，"
+    metric = "时间结构" if stats.timing["native_input_rows"] else "声学"
+    print(f"[质量 {name}] 已读 {stats.counts['rows']:,}/{stats.total:,} 行，{metric}通过 {stats.counts['passed']:,}，"
           f"异常 {stats.counts['failed']:,}，切分或源异常 {stats.counts['not_aligned']:,}，{folder / 'latest.md'}",
           flush=True)
 

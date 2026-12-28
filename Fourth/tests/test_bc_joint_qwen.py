@@ -24,6 +24,10 @@ class Processor:
         tokens = text.split()
         return tokens, joint.PREFIX + joint.PAIR.join(tokens) + joint.PAIR
 
+    def parse_timestamp(self, words, raw):
+        fixed = monotone(raw)
+        return [dict(text=w, start_time=fixed[2*i], end_time=fixed[2*i+1]) for i, w in enumerate(words)]
+
 
 class JointTests(unittest.TestCase):
     def test_phrase_specific_languages_with_one_prefix_and_preserved_raw_times(self):
@@ -54,6 +58,27 @@ class JointTests(unittest.TestCase):
         self.assertEqual(moved["changed_turns"], 1)
         self.assertEqual(moved["max_move_ms"], 190)
         self.assertFalse(joint.native_check([0, 240, 160, 480], [2], 520, lambda x: x.tolist())["valid"])
+
+    def test_native_parser_writes_corrected_intervals_and_rejects_empty_phrases(self):
+        raw = [7200, 7200, 7440, 7680, 7680, 8080]
+        for sizes, duration, ok in [([3], 8000, True), ([1, 2], 8000, False), ([3], 7999, False)]:
+            intervals, info = joint.native_decode((list("abc"), sizes, ""), raw, duration, Processor())
+            check = joint.native_check(raw, sizes, duration, monotone)
+            self.assertEqual({k: info[k] for k in check}, check)
+            self.assertEqual(info["valid"], ok)
+            if ok:
+                self.assertEqual(intervals, [(7200, 8000)])
+                self.assertEqual(info["end_edits"], [[1, 8080, 8000]])
+        times, info = joint.native_decode((list("abc"), [2, 1], ""),
+                                         [0, 1200, 880, 960, 1040, 1600], 1800, Processor())
+        self.assertEqual(times, [(0, 1200), (1200, 1600)])
+        self.assertEqual(info["changed_turns"], 1)
+        self.assertTrue(info["valid"])
+        with self.assertRaisesRegex(ValueError, "count"):
+            joint.native_decode((list("a"), [1], ""), [1], 500, Processor())
+        parser = SimpleNamespace(parse_timestamp=lambda words, raw: [dict(text="replacement")])
+        with self.assertRaisesRegex(ValueError, "sequence"):
+            joint.native_decode((list("a"), [1], ""), [1, 2], 500, parser)
 
     def _batch(self, torch, tensor):
         proc = Processor()
@@ -87,6 +112,10 @@ class JointTests(unittest.TestCase):
         self.assertEqual([x[1] for x in calls[0][1]], [16000]*3)
         self.assertEqual(first[0][1], [dict(text="two", start_ms=240, end_ms=400)])
         self.assertEqual(second[0][0], [dict(text="trois", start_ms=160, end_ms=320)])
+        self.assertIsInstance(last, ValueError)
+        first, second, last = joint.infer(model, batch, None, torch, lambda items: items, native=True)
+        self.assertEqual(first[0], [(80, 160), (240, 400)])
+        self.assertEqual(second[0], [(160, 320)])
         self.assertIsInstance(last, ValueError)
 
     def test_cpu_shapes_masks_and_bad_logits_are_isolated(self):

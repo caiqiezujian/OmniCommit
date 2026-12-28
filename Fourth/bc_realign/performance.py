@@ -24,11 +24,11 @@ class _Stage:
 class Performance:
     """Count successful batches once, charging all failed attempts to elapsed time."""
 
-    def __init__(self, device, torch):
+    def __init__(self, device, torch, *, asr=True):
         self.device = device
         self.torch = torch
         self._peak = None
-        self._stages = {name: _Stage() for name in ("ASR", "Aligner", "CTC")}
+        self._stages = {name: _Stage() for name in (("ASR", "Aligner", "CTC") if asr else ("Aligner", "CTC"))}
 
     def record(self, stage, count, audio_seconds, elapsed, outcome):
         stats = self._stages[stage]

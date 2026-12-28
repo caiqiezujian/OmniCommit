@@ -7,6 +7,7 @@ from __future__ import annotations
 
 POLICY = "qwen_phrase_v2"
 BOUNDED = "qwen_bounded_v3"
+NATIVE = "qwen_native_v1"
 MAX_MOVE_MS = 160
 MAX_JOIN_MS = 160
 MAX_BOUNDARY_OVERLAP_MS = 80

@@ -165,13 +165,13 @@ def prepare(prepared, summary, segmented, work, workers):
     return root, report["partial"], [*inputs, fingerprint(meta)]
 
 
-def acoustic_units(job, duration):
+def acoustic_units(job, duration, *, native=False):
     """Old intervals constrain search only. No proportional timing or old word boundaries."""
     units = []
     for item in job["units"]:
         a, b = item.get("search_ms", (0, 0))
         if not 0 <= a < b <= duration + 1:
-            if job["units"][-1]["block"] != 0 or duration > 90000:
+            if not native and (job["units"][-1]["block"] != 0 or duration > 90000):
                 raise ValueError("缺少可靠的分语种、说话人搜索范围")
             a, b = 0, duration
         units.append(dict(item, lang=records.normalized_language(item["language"]) or item["language"],
@@ -179,16 +179,15 @@ def acoustic_units(job, duration):
     return units
 
 
-def rebuild(row, job, evidence):
+def timestamps(job, evidence, *, annotated):
     """One new parent and span per Qwen phrase. Actual times come only from the aligner."""
     words, units = evidence["words"], job["units"]
     if not units or len(words) != len(units):
         raise ValueError("声学结果与新短语数量不同")
-    annotated = "messages" in row
     backends = [run["backend"] for run in evidence["runs"] for _ in range(run["unit_count"])]
     if len(backends) != len(units):
         raise ValueError("新短语与声学窗口数量不一致")
-    tags, times, previous = [], [], 0
+    times, previous = [], 0
     for i, (unit, group) in enumerate(zip(units, words), 1):
         body, lang, speaker = unit["text"], unit["language"], unit["speaker"]
         if not group or "".join(w["text"] for w in group) != body:
@@ -205,12 +204,17 @@ def rebuild(row, job, evidence):
                     start_ms=start, end_ms=end)
         if "alignment_text" in unit:
             span["alignment_text"] = unit["alignment_text"]
-        tags.append(dict(source_text=marked))
         times.append(dict(span, index=i, source_text=marked, languages=[lang], speakers=[speaker],
                           backend=backends[i-1], spans=[span]))
+    return times
+
+
+def rebuild(row, job, evidence):
+    annotated = "messages" in row
+    times = timestamps(job, evidence, annotated=annotated)
     updated = dict(row, timestamps=times)
     if annotated:
-        annotation = dict(error=None, segments=tags)
+        annotation = dict(error=None, segments=[dict(source_text=t["source_text"]) for t in times])
         updated["output"] = (json.dumps(annotation, ensure_ascii=False)
                              if isinstance(row.get("output"), str) else annotation)
         parse_record(updated, evidence["duration_ms"], release_on="timed-span")

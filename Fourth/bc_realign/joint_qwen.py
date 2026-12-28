@@ -1,7 +1,7 @@
 """One Qwen audio input with separate language-aware tokenization for every phrase.
 
-Keep the raw clock for the acceptance checks. The old TTS numeric checks are
-also replayed for comparison, but never authorize a training example.
+V3 keeps the raw clock for its checks. The alignment-only path uses the
+official processor's parsed clock and exports one interval per input phrase.
 """
 from __future__ import annotations
 
@@ -26,32 +26,53 @@ def encode(processor, phrases):
     return words, sizes, PREFIX + PAIR.join(words) + PAIR
 
 
-def native_check(raw, sizes, duration, fix):
-    """Replay parse_timestamp's native fix and old phrase aggregation in ms.
-
-    This intentionally permits zero-length tokens and 80 ms end tolerance,
-    just like the supplied single-speaker TTS script. Only record diagnostics.
-    """
-    times = fix(np.asarray(raw, dtype=np.int64))
-    if len(times) != len(raw) or len(times) != 2 * sum(sizes) or not sizes:
+def _aggregate(raw, sizes, duration, times, *, audit=False):
+    """Same numeric gate for the old TTS diagnostic and the native path."""
+    if not sizes or min(sizes) < 1 or len(times) != len(raw) or len(times) != 2 * sum(sizes):
         raise ValueError("Qwen native time count mismatch")
     info = dict(valid=True, zero_words=0, changed_turns=0,
                 max_move_ms=max(abs(t - x) for t, x in zip(times, raw)))
+    intervals = []
     cursor = previous = 0
-    for size in sizes:
+    for i, size in enumerate(sizes, 1):
         start = times[cursor]
         for _ in range(size):
             a, b = times[cursor:cursor+2]
             if not 0 <= previous <= a <= b <= duration + 80:
                 info["valid"] = False
+                if audit:
+                    info.setdefault("error", f"phrase {i} invalid token {a}..{b} after {previous}, duration {duration}")
             info["zero_words"] += int(a == b)
             previous = b
             cursor += 2
         end = min(previous, duration)
         if start >= end:
             info["valid"] = False
+            if audit:
+                info.setdefault("error", f"phrase {i} empty after native correction {start}..{end}")
+        intervals.append((start, end))
         info["changed_turns"] += int((end+999)//1000 != (raw[cursor-1]+999)//1000)
-    return info
+        if audit and end != raw[cursor-1]:
+            # A local search window can start in the middle of a 1 s chunk.
+            info.setdefault("end_edits", []).append([i, raw[cursor-1], end])
+    return intervals, info
+
+
+def native_check(raw, sizes, duration, fix):
+    times = fix(np.asarray(raw, dtype=np.int64))
+    return _aggregate(raw, sizes, duration, times)[1]
+
+
+def native_decode(item, raw, duration, processor):
+    """Feed the entire utterance through the unmodified official parser once."""
+    words, sizes, _ = item
+    if len(raw) != len(words) * 2:
+        raise ValueError("Qwen joint timestamp count mismatch")
+    parsed = processor.parse_timestamp(words, np.asarray(raw, dtype=np.int64))
+    if [w["text"] for w in parsed] != words:
+        raise ValueError("Qwen native word sequence differs from input")
+    times = [round(float(w[key])) for w in parsed for key in ("start_time", "end_time")]
+    return _aggregate(raw, sizes, duration, times, audit=True)
 
 
 def decode(item, times, duration, fix):
@@ -67,7 +88,7 @@ def decode(item, times, duration, fix):
     return units, check
 
 
-def infer(fa, batch, fix, torch, normalize_audios):
+def infer(fa, batch, fix, torch, normalize_audios, *, native=False):
     encoded = [encode(fa.aligner_processor, phrases) for _, phrases, _ in batch]
     audio = normalize_audios([(wav, RATE) for wav, _, _ in batch])
     if len(audio) != len(batch):
@@ -96,18 +117,21 @@ def infer(fa, batch, fix, torch, normalize_audios):
         try:
             if min(times, default=-1) < 0:
                 raise ValueError("non-finite or missing Qwen joint timestamps")
-            results.append(decode(item, times, duration, fix))
-        except ValueError as exc:
+            if native:
+                results.append(native_decode(item, times, duration, fa.aligner_processor))
+            else:
+                results.append(decode(item, times, duration, fix))
+        except (ValueError, OverflowError, IndexError) as exc:
             results.append(ValueError(str(exc)))
     return results
 
 
-def align(models, batch):
+def align(models, batch, *, native=False):
     import torch
     from qwen_asr.inference.utils import normalize_audios
 
     def predict(part):
-        return infer(models.fa, part, models.timestamp_fix, torch, normalize_audios)
+        return infer(models.fa, part, models.timestamp_fix, torch, normalize_audios, native=native)
 
     return audio_batches(batch, predict, models.limits.align, lambda item: len(item[0]),
                          models.budget, stage=models.align_stage)
