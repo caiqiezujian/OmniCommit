@@ -1,0 +1,7 @@
+# Python >= 3.10. The server does not import torch or load model weights.
+fastapi>=0.110,<1
+uvicorn>=0.27,<1
+orjson>=3.9,<4
+numpy>=1.23
+soundfile>=0.12
+scipy>=1.10

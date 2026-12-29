@@ -1,0 +1,109 @@
+# OmniCommit Data Studio
+
+在同一张波形上听切分、核对说话人和语种、逐秒检查 `WAIT` 与 `DIRECT`。直接打开八卡首批对齐分片，或读取完整的 `timestamped.jsonl`。只读访问音频和标注，复核记录另存。页面和依赖已打包，无需启动模型、GPU 或 Node 服务。
+
+![1s Recast 审听界面，展示第九轮的换语种等待](preview.png)
+
+上图使用测试信号和示例文字。点击第 9 轮可以单听 8～9 秒的音频，点击第 10 轮的「上次出字后」可以连听两轮，再判断该次等待是否合适。
+
+## 在八卡宿主机启动
+
+### 1. 更新仓库并打开首批结果
+
+在八卡服务器的宿主机上运行，保持这个终端打开。沿用已运行的 `Subtitle_yb` 容器。
+
+```bash
+cd /data/yb/Code/OmniCommit
+git switch main
+git pull --ff-only origin main
+cd Fourth
+bash data_studio/serve_docker.sh first
+```
+
+脚本读取 `datasets/1224/bc_parallel_switch/first/plan.json` 和 `first/align/*.jsonl`。保留计划文件引用的短语目录、`B.jsonl`、`C.jsonl`、偏移索引及可选交叠索引在原位置。计划可指向之前的工作目录。容器内要能用相同路径访问仓库、这些文件和音频。无需先导出首批 JSONL。
+
+脚本只运行 `docker inspect` 和 `docker exec`，不会重启容器。首次启动时，缺少的 Python 依赖会通过 pip 安装到网页专用的 `datasets/1224/data_studio_cache/py-版本号`。无网络时需提前准备好 `requirements.txt` 中的依赖。默认最多用 32 个 CPU 进程建立本地索引，首批索引写入后即可浏览。建索引期间筛选只覆盖已写入的记录，进度可在列表上方查看。
+
+### 2. 从自己电脑访问
+
+在本地 PowerShell 或终端里复制启动日志 `[连接]` 下方的 SSH 命令，把末尾改成平时登录八卡机器的用户名和地址。用 SSH 别名也可以。保留这个终端。容器使用 host 网络时命令形如
+
+```powershell
+ssh -N -L 8877:127.0.0.1:8877 root@八卡服务器IP
+```
+
+桥接网络下，中间的 `127.0.0.1` 会换成容器地址，请以脚本打印的命令为准。SSH 连接后没有输出是正常的。浏览器打开日志 `[打开]` 后的完整网址。host 模式通常为 `http://127.0.0.1:8877/`。带 `#key=...` 时首次打开要连同密钥一起复制。密钥只在当前标签页的会话中保存。请勿公开链接、日志或音频目录。
+
+### 3. 切到全量或单独指定文件
+
+右上角下拉框显示启动时已找到的数据集。生成全量文件后，若下拉框尚未列出它，可在启动网页的终端按 `Ctrl+C`，然后执行
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+bash data_studio/serve_docker.sh final
+```
+
+同一端口和容器 IP 可复用原有 SSH 隧道。重新启动后以本次打印的网址为准。启动器有四种入口，任选其一。
+
+| 命令末尾参数 | 默认读取位置 | 网页中的编号 |
+| --- | --- | --- |
+| `first` | `bc_parallel_switch/first/align` 完整分片 | 原始 `merged_line`，允许跳号 |
+| `first_export` | `bc_parallel_switch/first_export/timestamped.jsonl` | 导出文件的物理行号，从 1 开始 |
+| `final` | `bc_parallel_switch/final/timestamped.jsonl` | 全量文件的物理行号，从 1 开始 |
+| `/绝对路径/timestamped.jsonl` | 指定的时间戳文件，无需首批目录 | 文件物理行号，从 1 开始 |
+
+其他位置的 JSONL 也能直接打开。例如，审听之前的全量加背景音版本时运行
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+bash data_studio/serve_docker.sh /data/yb/Code/OmniCommit/Fourth/datasets/1221/timestamped.background.jsonl
+```
+
+独立 JSONL 中每行需有 `timestamps`，以及单条音频的 `audios` 或单人术语的 `audio`。相对路径默认以独立文件所在目录为基准，用 `--audio-root /数据根目录` 覆盖。可直接查看时间戳的文本与区间。重铸同时要求该行符合仓库的 SFT 输入格式且音频可读，失败时页面显示该行的具体原因。
+
+`timestamped.jsonl` 同目录的 `provenance.jsonl` 用于恢复 B/C 行号、处理结果和音轨。用导出记录中的 `timestamped_line` 关联，跳过 `pending_line`。保留 `summary.json` 可识别完整导出中的 A 类。独立模式也可用 `--provenance /路径/provenance.jsonl`。没有映射时可直接听当前结果，不猜测所属分组和旧时间。若要对比旧标注，需保留原工作目录，可用 `--root /路径/bc_parallel_switch` 指定它。
+
+## 审听方法
+
+1. **切分文本**　点短语播放精确区间，选「前后 300 ms」或「前后 500 ms」检查第一个字和最后一个字。波形可定位、放大、循环、调速。点击换人或换语种分隔线，听新段起点前后各 800 ms。交叠时会同时高亮对应短语。
+2. **新旧对比**　旧标注和当前标注共用播放位置。首批和有映射的 B/C 可对比。可用时能在干声、混音与拼接分轨间切换。分轨按拼接位置填零放回原时间轴，主轨与备选轨时长不一致时会提示。待复核且无法重建的行只展示可读的原标注。
+3. **1s Recast**　点轮次只听该轮，选「上次出字后」从上一个 `DIRECT` 的终点连听至本轮。还可选「截至本轮」和「连听下一轮」。若某轮 `DIRECT` 前连续等待至少 3 秒，点击「长等待」跳转试听。点「协议原文」核对 `<|WAIT|>`、`<|DIRECT|>` 和 `<|SPK_CHANGE|>`。旧版本可用时一并展示旧动作及有变化的旧正文。
+4. **复核记录**　用旗标标注整条、当前短语、原短语或某个 1 秒轮次。每个位置保留一条最新结论，可改、可清除。点「复核记录」回看定位，或导出当前数据集全部标记为 JSONL，包含行号、路径、音轨、时间区间、结论和备注。标记只存于网页缓存中的 SQLite，与输入文件分开。
+5. **定向抽查**　在「数据概览」点一类录音，或在列表筛选「局部回退」「交叠线索」「切换段 ≤ 1 秒」「短语 > 3 秒」。输入 `zh>ko>zh` 匹配连续语种顺序。搜索框支持当前行号、`B:123`、`C:456`、原始行号 `o:614`、分片名、文件名和路径片段。交叠线索来自标注、来源或路径，需结合音频判断。
+
+| 快捷键 | 动作 | 快捷键 | 动作 |
+| --- | --- | --- | --- |
+| 空格 | 播放或暂停 | `A` / `D` | 上一条或下一条 |
+| `↑` / `↓` | 上一段或下一段 | `←` / `→` | 前后移动 1 秒 |
+| `S` | 下一处语种切换 | `R` / `L` | 重听或循环 |
+| `3` | 切到 1s Recast | `M` | 标记当前片段或轮次 |
+| `1` | 整条正常 | `2` | 标记整条 |
+
+### 如何理解 1 秒预览
+
+- 当前标注按 `spans` 优先展示，缺少或为空时用父段。首批按 `bc_realign.precut.rebuild` 重建，识别局部回退区间和整条保留。首批默认听干声，导出默认听导出的音频路径。
+- 页面按选中录音调用 `Data-Scripts/recast_1s.py`，采用 `short-open`、300 ms 接续、规范数字及当前等待策略。单人术语使用 `recast_terms_1s.py`。完整短语与一秒区间相交，并不说明整段文字都在这一秒发声。动作对应本轮真正的监督标签。尾块标明真实区间和补齐长度，`<end_of_audio>` 单独列出。
+- 这里检查从当前时间戳得到的 1 秒重铸标签。后续的干预、口水词清理、混合块及已生成 `train.jsonl` 的其他改动不会自动叠加。网页不运行模型，也不会依据动作差异自动修改训练数据。
+
+## 运维与开发
+
+- 默认在 `Fourth/datasets/1224/data_studio_cache` 保存索引和复核记录。使用本机支持 SQLite WAL 的文件系统，可用 `--state-dir /可写目录` 指定。相同输入重启时复用已完成的分片或文件块。文件位置、大小或修改时间变化时会创建新索引。更换输入前先导出需要保留的复核记录。索引异常可在「数据概览」查看。
+- 可用 `STUDIO_PORT=8878 STUDIO_WORKERS=8 bash data_studio/serve_docker.sh first` 改端口和进程上限。`STUDIO_CONTAINER` 指定其他已运行的容器。无需向公网暴露端口。若使用非默认容器网络，请保证 SSH 宿主机能访问打印的转发地址。
+- 若直接在具备数据挂载的机器内运行，下面是不用 Docker 包装器的等价方法。Python 需为 3.10 及以上。在 `Fourth` 执行，默认只监听 `127.0.0.1`。
+
+```bash
+python3 -m pip install -r data_studio/requirements.txt
+python3 -u data_studio/run.py --source first --workers 32 --port 8877
+```
+
+- 只建索引可在 `run.py` 命令后加 `--index-only`。不要让两个实例同时建立同一索引。网页通过服务端已索引的录音 ID 读取音轨，按需返回单声道 PCM WAV。仅加载可信的本地清单。
+- 静态资源已提交。仅在修改前端或运行测试时需要下列开发命令。测试使用临时音频信号、仓库的切分与重铸代码及 CPU 模型替身。
+
+```bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -m pip install -r data_studio/requirements.txt pytest httpx
+python3 -m pytest -q data_studio/tests
+cd data_studio
+npm ci
+npm run build
+```
