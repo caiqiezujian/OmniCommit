@@ -20,6 +20,7 @@ from .indexer import Catalog, COLUMNS, connect
 from .playback import BAD_DATA, Recording, audio_bytes
 from .audit import TOPICS
 from .audit_store import download, points
+from .edge_store import EdgeStore, TOPICS as EDGE_TOPICS
 
 STATIC = Path(__file__).parent / "static"
 LABELS = {"ok": "正常", "early": "过早", "late": "过晚", "split": "切分问题",
@@ -44,15 +45,22 @@ class Mark(BaseModel):
     track: str = Field(default="", max_length=24)
 
 
-def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None, audit=""):
+def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None, audit="", edge=""):
     options = list(filter(None, flags.split(",")))
     if any(f not in FILTERS for f in options):
         raise HTTPException(400, "未知筛选条件")
     tests, values = [FILTERS[f] for f in options], []
     table, order = "clips c", "c.id"
-    if audit:
-        if audit not in TOPICS:
-            raise HTTPException(400, "未知审听类别")
+    if audit and audit not in TOPICS:
+        raise HTTPException(400, "未知审听类别")
+    if edge:
+        table, order = "edge_asr.hits e CROSS JOIN clips c ON c.id=e.clip_id", "e.clip_id"
+        tests.append("e.topic=?")
+        values.append(edge)
+        if audit:
+            tests.append("EXISTS(SELECT 1 FROM audit_hits h WHERE h.topic=? AND h.clip_id=e.clip_id)")
+            values.append(audit)
+    elif audit:
         # Seek by (topic, clip_id), including for rare categories on a multi-million-row file.
         table, order = "audit_hits h CROSS JOIN clips c ON c.id=h.clip_id", "h.clip_id"
         tests.append("h.topic=?")
@@ -134,7 +142,8 @@ def json_lines(file, errors):
                 yield b"".join(bytes(r[0]) + b"\n" for r in batch)
 
 
-def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None):
+def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None, edges=None):
+    store = EdgeStore(edges, sources[default]) if edges else None
     catalogs = {k: Catalog(v, state_dir, workers, audit_dir if k == default else None)
                 for k, v in sources.items()}
 
@@ -180,6 +189,20 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
         cat.start()
         return cat
 
+    def progress(source):
+        info = catalogs[source].progress()
+        if store and source == default:
+            info["edges"] = store.status
+        return info
+
+    def edge_points(source, rec):
+        if not store or source != default:
+            return []
+        try:
+            return store.points(rec.data["id"], rec.data["path"])
+        except (*BAD_DATA, sqlite3.Error) as exc:
+            raise HTTPException(422, f"读取首尾复核结果失败。{exc}") from exc
+
     @lru_cache(maxsize=48)
     def recording(source, rid):
         cat = get(source)
@@ -198,7 +221,7 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
 
     @app.get("/api/config")
     def config():
-        return dict(sources=[c.progress() for c in catalogs.values()], default=default,
+        return dict(sources=[progress(name) for name in catalogs], default=default,
                     warnings=warnings, labels=LABELS)
 
     @app.get("/api/{source}/overview")
@@ -208,17 +231,31 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             groups = dict(db.execute("SELECT label,count(*) FROM reviews GROUP BY label"))
             reviewed = db.execute("SELECT count(DISTINCT id) FROM reviews").fetchone()[0]
             errors = [dict(r) for r in db.execute("SELECT * FROM errors LIMIT 4")]
-        return dict(**cat.progress(), labels=groups, reviewed=reviewed, errors=errors,
+        return dict(**progress(source), labels=groups, reviewed=reviewed, errors=errors,
                     path=str(cat.source.path), database=str(cat.file), shards=cat.source.shards)
 
     @app.get("/api/{source}/list")
     def listing(source: str, q: str = Query("", max_length=256), flags: str = Query("", max_length=160),
                 grade: str = "", status: str = "", lang: str = "", cursor: int = Query(0, ge=0, le=2**63-1),
                 reverse: bool = False, shuffle: bool = False, limit: int = Query(36, ge=1, le=100),
-                seed: int | None = None, audit: str = ""):
-        with closing(connect(get(source).file)) as db:
+                seed: int | None = None, audit: str = "", edge: str = ""):
+        cat = get(source)
+        if edge and (not store or source != default or edge not in EDGE_TOPICS):
+            raise HTTPException(400, "未加载首尾复核结果或筛选类别无效")
+        # URI mode is required for a read-only ATTACH. Audio and review marks
+        # always resolve via the catalog, never through a path from the sidecar.
+        uri = cat.file.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=60)) as db:
+            db.row_factory = sqlite3.Row
+            if edge:
+                try:
+                    store.check()
+                    db.execute("ATTACH DATABASE ? AS edge_asr", (store.uri,))
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    raise HTTPException(422, f"首尾复核索引不可用。{exc}") from exc
             return search(db, q=q, flags=flags, grade=grade, status=status, lang=lang,
-                          cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed, audit=audit)
+                          cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed,
+                          audit=audit, edge=edge)
 
     @app.get("/api/{source}/audit-export")
     def export_points(source: str, audit: str, limit: int = Query(50000, ge=1, le=50000)):
@@ -231,7 +268,10 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
     def item(source: str, rid: int):
         rec = recording(source, rid)
         with closing(connect(get(source).file)) as db:
-            return dict(rec.describe(), marks=review_list(db, rid=rid, limit=-1), events=points(db, rid))
+            info = dict(rec.describe(), marks=review_list(db, rid=rid, limit=-1), events=points(db, rid))
+        if store and source == default:
+            info["edges"] = edge_points(source, rec)
+        return info
 
     @app.get("/api/{source}/item/{rid}/recast")
     def recast(source: str, rid: int):
@@ -257,7 +297,12 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
         if mark.track and not any(t.key == mark.track for t in rec.tracks):
             raise HTTPException(400, "无效的音轨")
         cat = get(source)
-        if mark.target.startswith("audit:"):
+        if mark.target.startswith("edge:"):
+            point = next((e for e in edge_points(source, rec) if mark.target == f"edge:{e['side']}"), None)
+            if not point:
+                raise HTTPException(400, "首尾复核位置不存在")
+            context = dict(point, start=point.get("start_ms"), end=point.get("end_ms"))
+        elif mark.target.startswith("audit:"):
             with closing(connect(cat.file)) as db:
                 event = next((p for p in points(db, rid) if mark.target == f"audit:{p['index']}"), None)
             if not event:

@@ -34,7 +34,7 @@ export async function saveDownload(response, filename) {
   setTimeout(()=>URL.revokeObjectURL(anchor.href), 3000);
 }
 
-export const emptyFilters = {q:"", grade:"", flags:"", lang:"", status:"", audit:""};
+export const emptyFilters = {q:"", grade:"", flags:"", lang:"", status:"", audit:"", edge:""};
 export const outcomes = {new:"全部重标", partial:"局部回退", recovered_cuts:"旧区间重建",
   original:"保留原标注", pending:"待复核", file:"时间戳清单"};
 export const events = {switch_deferred:"换语种等待", short_deferred:"短语等待",
@@ -66,7 +66,8 @@ const colors={zh:"purple",en:"teal",ja:"pink",ko:"blue",es:"amber",de:"pink",ru:
   ar:"amber",th:"teal",fr:"blue",pt:"amber",it:"teal","?":"grey"};
 export const tint=lang=>colors[lang]||"purple";
 export const routeOf = str=>str.split(">").filter((_,i,arr)=>i<3);
-export const labelAt=(key)=>key==="record"?"整条录音":({current:"当前短语",before:"原短语",turn:"第",audit:"审听点"}[key.split(":")[0]]
+export const labelAt=(key)=>key==="record"?"整条录音":key==="edge:head"?"录音开头":key==="edge:tail"?"录音末尾":
+  ({current:"当前短语",before:"原短语",turn:"第",audit:"审听点"}[key.split(":")[0]]
   +" "+key.split(":")[1]+(key.startsWith("turn:")?" 轮":""));
 
 export function Lang({lang}) {

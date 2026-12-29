@@ -3,6 +3,7 @@ import {ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Flag, Info, Languages,
 import {activeAt, clamp, Dialog, Icon, labelAt, labels, nameOf, outcomes, range, request, s, useResource} from "./lib";
 import {Timeline} from "./Timeline";
 import {AuditBar, pointItem} from "./Audit";
+import {EdgeBar, edgeItem, initialEdge, playable} from "./Edges";
 import {Audition, Transcript} from "./Transcript";
 import {useAudio} from "./audio";
 
@@ -21,7 +22,7 @@ function MarkDialog({target,setTarget,marks,selected,save,close,busy,error}) {
         {current&&<button className={target===current?"active":""} onClick={()=>setTarget(current)}>{labelAt(current)}</button>}
       </div>
       {target!=="record"&&selected&&<blockquote>
-        <div>{range(selected.item)}</div>{selected.item.raw||selected.item.text}
+        {selected.item.start!=null&&selected.item.end!=null&&<div>{range(selected.item)}</div>}{selected.item.raw||selected.item.text}
       </blockquote>}
       <h4>判断结果</h4>
       <div className="chips">
@@ -60,12 +61,15 @@ function Details({rec,close}) {
   </Dialog>;
 }
 
-export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,marked,toast,options,setOptions,
+export function Session({rec,src,audit,edgeFilter,mode,changeMode,navigate,canPrev,canNext,marked,toast,options,setOptions,
     focus,clearFocus,showLibrary}) {
   const path=src+"/item/"+rec.id;
   const points=(rec.events||[]).filter(p=>!audit||p.keys.includes(audit));
+  const edges=rec.edges||[];
+  const [side,setSide]=useState(()=>initialEdge(edges,edgeFilter)?.side);
+  const edge=edges.find(e=>e.side===side);
   const [track,setTrack]=useState(()=>{
-    const preferred=focus?.track||options.track||(audit&&points[0]?.track);
+    const preferred=focus?.track||(edgeFilter&&edge?.track)||options.track||(audit?points[0]?.track:edge?.track);
     return rec.tracks.find(t=>t.key===preferred&&!t.error)||rec.tracks.find(t=>t.key===rec.primary);
   });
   const {speed,volume,follow,padding,raw,grid,zoom}=options;
@@ -75,6 +79,7 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   const [marks,setMarks]=useState(()=>Object.fromEntries(rec.marks.map(m=>[m.target,m])));
   const [target,setTarget]=useState("");
   const [markPoint,setMarkPoint]=useState(false);
+  const [markEdge,setMarkEdge]=useState(false);
   const [busy,setBusy]=useState(false);
   const [saveError,setSaveError]=useState("");
   const [pick,setPick]=useState(rec.current[0]?{kind:"current",item:rec.current[0]}:null);
@@ -83,6 +88,7 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   const [pointIndex,setPointIndex]=useState(0);
   const point=points[pointIndex];
   const auditing=sample==="audit"&&!!point;
+  const onEdge=(sample==="edge"||sample==="margin")&&!!edge;
   const {result:recast,error:recastError}=useResource(mode==="recast"?path+"/recast":null);
   const turns=recast?.current?.turns||[];
   const items=kind=>kind==="turn"?turns:kind==="before"?rec.before:rec.current;
@@ -92,6 +98,21 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   const selected=live?{kind:viewing,item:live}:pick?.kind===viewing?pick:
     visible.length?{kind:viewing,item:activeAt(visible,audio.pos)||visible[0]}:null;
 
+  function selectEdge(e,play=false,margin=false){
+    setSide(e.side);
+    const row=e.side==="head"?rec.current[0]:rec.current.at(-1);
+    setPick(row?{kind:"current",item:row}:null);
+    if(!playable(e)){
+      audio.stop();setClip(null);setSample("");
+      return;
+    }
+    const head=e.side==="head";
+    const start=clamp(margin?e.anchor_ms-(head?e.pad_observed_ms:0):e.start_ms,0,rec.length);
+    const end=clamp(margin?e.anchor_ms+(head?0:e.pad_observed_ms):e.end_ms,0,rec.length);
+    setSample(margin?"margin":"edge");setClip({start,end});
+    if(play&&audio.buffer)audio.play(start,end);
+    else audio.select(start,end);
+  }
   function selectPoint(index,play=true){
     const event=points[index];
     if(!event)return;
@@ -110,13 +131,15 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   // Loading a match selects its listening range without autoplay. Opening a
   // saved mark instead uses its stable event index, even outside that filter.
   useEffect(()=>{
-    if(audit&&points.length)selectPoint(0,false);
-  },[audit,points.length]);
+    if(edgeFilter&&edge)selectEdge(edge);
+    else if(audit&&points.length)selectPoint(0,false);
+  },[audit,points.length,edgeFilter]);
   useEffect(()=>{
-    if(mode!=="recast"||!auditing||!turns.length||pick?.kind==="turn")return;
-    const turn=turns.find(t=>t.end>=point.end_ms)||turns.at(-1);
+    if(mode!=="recast"||(!auditing&&!onEdge)||!turns.length||pick?.kind==="turn")return;
+    const boundary=onEdge?edge.anchor_ms:point.end_ms;
+    const turn=turns.find(t=>onEdge&&side==="head"?t.end>boundary:t.end>=boundary)||turns.at(-1);
     setPick({kind:"turn",item:turn});
-  },[mode,auditing,pointIndex,recast,pick]);
+  },[mode,auditing,onEdge,pointIndex,recast,pick]);
 
   const switches=rec.current.filter((p,i)=>i>0&&p.lang!==rec.current[i-1].lang);
   function jumpSwitch() {
@@ -128,6 +151,11 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   }
   function setMode(next) {
     changeMode(next);
+    if(onEdge){
+      const row=side==="head"?rec.current[0]:rec.current.at(-1);
+      setPick(row?{kind:"current",item:row}:null);
+      return;
+    }
     if(auditing){
       setPick({kind:"current",item:rec.current[point.left-1]});
       return;
@@ -140,6 +168,13 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   useEffect(()=>{
     if(!focus||focus.id!==rec.id)return;
     const [kind,n]=focus.target.split(":");
+    if(kind==="edge"){
+      const match=edges.find(e=>e.side===n);
+      if(match){selectEdge(match);setMarkEdge(true);setTarget(focus.target)}
+      else toast("当前数据未载入对应的首尾复核结果");
+      clearFocus();
+      return;
+    }
     if(kind==="audit"){
       const index=points.findIndex(p=>p.index===Number(n));
       if(index>=0){selectPoint(index,false);setMarkPoint(true);setTarget(focus.target)}
@@ -181,7 +216,8 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   }
   function mark(key) {
     setMarkPoint(key.startsWith("audit:"));
-    if(key!=="record"&&!key.startsWith("audit:")){
+    setMarkEdge(key.startsWith("edge:"));
+    if(key!=="record"&&!key.startsWith("audit:")&&!key.startsWith("edge:")){
       const [kind,n]=key.split(":");
       setPick({kind,item:items(kind)[Number(n)-1]});
       setClip(null);setSample("");
@@ -215,7 +251,7 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
     if(item)setPick({kind:viewing,item});
   }
   function toggle() {
-    if(auditing&&clip&&!audio.playing){
+    if((auditing||onEdge)&&clip&&!audio.playing){
       audio.play(clip.start,clip.end,audio.pos);
       return;
     }
@@ -225,7 +261,7 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
   }
   function repeat(){
     const span=clip||selected?.item;
-    audio.repeat(span?.start,span?.end,auditing);
+    audio.repeat(span?.start,span?.end,auditing||onEdge);
   }
   useEffect(()=>{
     const key=e=>{
@@ -282,13 +318,18 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
       </div>
     </header>
     {rec.warning&&<div className="warning">{rec.warning}</div>}
-    <Timeline rec={rec} audio={{...audio,seek:jump,repeat,toggle}} track={track} auditPoint={auditing?point:null}
+    <Timeline rec={rec} audio={{...audio,seek:jump,repeat,toggle}} track={track}
+      auditPoint={auditing?point:onEdge&&edge.anchor_ms!=null?{end_ms:edge.anchor_ms}:null}
       setTrack={t=>{setTrack(t);opt("track")(t.key.startsWith("clip")?"":t.key)}}
       mode={mode} picked={selected} onChoose={choose} skip={step} turns={turns} selection={clip}
       speed={speed} setSpeed={opt("speed")} volume={volume} setVolume={opt("volume")}
       grid={grid} setGrid={opt("grid")} zoom={zoom} setZoom={opt("zoom")}>
       <AuditBar rec={rec} points={points} index={pointIndex} move={movePoint} listen={listen}
         playing={auditing&&audio.playing} mark={mark} marks={marks} ready={!!audio.buffer} active={auditing}/>
+      <EdgeBar edges={edges} edge={edge} choose={selectEdge} track={track}
+        listen={margin=>sample===(margin?"margin":"edge")&&audio.playing?audio.stop():selectEdge(edge,true,margin)}
+        playing={sample==="edge"&&audio.playing} marginPlaying={sample==="margin"&&audio.playing}
+        mark={mark} marks={marks} ready={!!audio.buffer} active={onEdge}/>
     </Timeline>
     <Transcript rec={rec} mode={mode} setMode={setMode} turns={turns} recast={recast} recastError={recastError}
       raw={raw} setRaw={opt("raw")} follow={follow} setFollow={opt("follow")} padding={padding}
@@ -304,7 +345,8 @@ export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,
       </div>
     </footer>
     {target&&<MarkDialog target={target} setTarget={setTarget} marks={marks}
-      selected={markPoint&&point?{kind:"audit",item:pointItem(point,rec.current)}:selected}
+      selected={markEdge&&edge?{kind:"edge",item:edgeItem(edge)}:
+        markPoint&&point?{kind:"audit",item:pointItem(point,rec.current)}:selected}
       save={save} busy={busy} error={saveError} close={()=>setTarget("")}/>}
     {details&&<Details rec={rec} close={()=>setDetails(false)}/>}
   </main>;

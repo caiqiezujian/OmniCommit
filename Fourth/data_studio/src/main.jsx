@@ -83,7 +83,7 @@ function Work({config,src,setSrc}){
   useEffect(()=>{
     if(!info||page.shuffle)return;
     if(rows.length<36)setUpdate(v=>v+1);
-  },[info?.counts.rows,info?.done,info?.audit?.rows,info?.audit?.done]);
+  },[info?.counts.rows,info?.done,info?.audit?.rows,info?.audit?.done,info?.edges?.rows]);
 
   function filtersChanged(values){
     pending.current="next";setActive(null);setFocus(null);
@@ -112,7 +112,7 @@ function Work({config,src,setSrc}){
   // (invalid records can make the scanned count differ from the line number).
   const scanned=info?.audit?.done?"done":info?.audit?.rows>=active?"ready":"waiting";
   const item=useResource(active&&tab==="desk"?src+"/item/"+active:null,
-    [revision,scanned,filters.audit].join(":"));
+    [revision,scanned,filters.audit,filters.edge].join(":"));
   const hasPrev=ix>0||!!list.result?.earlier;
   const hasNext=ix<rows.length-1||!!list.result?.later;
   const browse=f=>{
@@ -149,7 +149,8 @@ function Work({config,src,setSrc}){
       <Library info={info} filters={filters} setFilters={filtersChanged} list={list} selected={active} choose={choose}
         go={go} close={()=>setMobile(false)} shuffle={shuffle}/>
       {item.result&&item.result.id===active?
-        <Session key={active+":"+filters.audit} rec={item.result} src={src} audit={filters.audit}
+        <Session key={[active,filters.audit,filters.edge].join(":")} rec={item.result} src={src}
+          audit={filters.audit} edgeFilter={filters.edge}
           mode={mode} changeMode={changeMode} navigate={navigate}
           canPrev={hasPrev} canNext={hasNext} marked={()=>setRevision(v=>v+1)} options={options}
           setOptions={setOptions} toast={toast} focus={focus} clearFocus={()=>setFocus(null)} showLibrary={()=>setMobile(true)}/>:

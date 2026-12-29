@@ -31,6 +31,7 @@ def main(argv=None):
     p.add_argument("--index-only", action="store_true", help="只建立所选数据源的可续建索引")
     p.add_argument("--audit", action="store_true", help="扫描语种切换、句号及末尾，读取音频局部能量，默认使用 final")
     p.add_argument("--report-dir", type=Path, help="--audit 的统计报告与逐位置筛选清单输出目录")
+    p.add_argument("--edges", type=Path, help="只读挂载首尾 ASR 核验生成的 edges.sqlite3，默认使用 final")
     a = p.parse_args(argv)
     if not (1 <= a.workers <= 128 and 1 <= a.port <= 65535):
         p.error("请指定 1～128 个进程和有效端口")
@@ -40,9 +41,9 @@ def main(argv=None):
         p.error("--jsonl 已选用独立清单，无需同时指定 --source")
     if a.report_dir and not a.audit:
         p.error("--report-dir 需搭配 --audit")
+    if (a.audit or a.edges) and not a.jsonl and a.source == "auto":
+        a.source = "final"
     if a.audit:
-        if not a.jsonl and a.source == "auto":
-            a.source = "final"
         for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ[var] = "1"
     try:
@@ -60,6 +61,9 @@ def main(argv=None):
         print(f"[数据] {sources[default].path}\n[索引及标记] {a.state_dir}", flush=True)
         if a.index_only:
             from data_studio.indexer import Catalog
+            if a.edges:
+                from data_studio.edge_store import EdgeStore
+                EdgeStore(a.edges, sources[default])
             catalog = Catalog(sources[default], a.state_dir, a.workers, audit_dir)
             if not catalog.done:
                 catalog.build()
@@ -71,7 +75,9 @@ def main(argv=None):
         from data_studio.server import create_app
         local = a.host in ("127.0.0.1", "localhost", "::1")
         key = os.environ.get("STUDIO_KEY") or ("" if local else secrets.token_urlsafe(24))
-        app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir)
+        app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir, edges=a.edges)
+        if a.edges:
+            print(f"[首尾复核] {a.edges.resolve()}", flush=True)
         addr = f"[{a.host}]" if ":" in a.host else a.host
         if a.host in ("0.0.0.0", "::"):
             addr = "服务器IP"
