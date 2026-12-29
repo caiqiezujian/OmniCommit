@@ -14,6 +14,7 @@ import time
 import orjson
 
 from .sources import CHUNK, Readers, audio_name, outcome, shard_phrases, timed, verify_origin
+from . import audit, audit_store
 
 
 SCHEMA = """
@@ -171,7 +172,7 @@ def shard_rows(src, task, reader, errors):
         raise ValueError(f"{task.key} 的短语与对齐行数不同")
 
 
-def file_rows(src, task, reader, errors):
+def file_rows(src, task, reader, errors, batch=None):
     links = {}
     if src.provenance:
         mapping = reader.open(src.provenance)
@@ -197,21 +198,27 @@ def file_rows(src, task, reader, errors):
             info = dict(entry.get("check", {}), runs=entry.get("runs", []))
             info["overlap"] = info.get("overlap") or row.get("overlap")
             grade = entry.get("grade", "A" if src.final else "?")
-            yield describe(number, task.key, pos, link, entry.get("original_line"), grade,
-                           entry.get("grade_line"), audio_name(row), entry.get("outcome", "file"),
-                           timed(row), info)
+            units = timed(row)
+            item = describe(number, task.key, pos, link, entry.get("original_line"), grade,
+                            entry.get("grade_line"), audio_name(row), entry.get("outcome", "file"),
+                            units, info)
         except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError) as exc:
             if entry:
                 raise ValueError(f"来源映射或原文异常，第 {number} 行。{exc}") from exc
             errors.append((task.key, number, str(exc)[:220]))
+        else:
+            if batch is not None:
+                batch.add(src.audio_root, number, row, entry, units, grade)
+            yield item
         number += 1
 
 
-def scan(src, task):
+def scan(src, task, inspect_audio=False):
     errors = []
+    batch = audit.Batch() if inspect_audio else None
     with Readers() as reader:
         rows = list(shard_rows(src, task, reader, errors) if src.shards
-                    else file_rows(src, task, reader, errors))
+                    else file_rows(src, task, reader, errors, batch))
     summary = Counter(rows=len(rows), invalid=len(errors))
     for row in rows:
         langs = row[9].split(">")
@@ -224,16 +231,16 @@ def scan(src, task):
             "brief": int(len(langs) > 1 and row[20] <= 1000),
         })
         summary.update("lang:" + lang for lang in set(langs))
-    return rows, errors, summary
+    return rows, errors, summary, batch
 
 
-def prefetched(tasks_iter, src, workers, stopped):
+def prefetched(tasks_iter, src, workers, stopped, inspect_audio=False):
     # spawn avoids forking the uvicorn event loop, numerical libraries and SQLite connections.
     if workers == 1:
         for task in tasks_iter:
             if stopped.is_set():
                 break
-            yield task, scan(src, task)
+            yield task, scan(src, task, inspect_audio)
         return
     count = len(src.plan["parts"]) if src.shards else src.path.stat().st_size // CHUNK + 1
     workers = min(count, workers)
@@ -242,7 +249,7 @@ def prefetched(tasks_iter, src, workers, stopped):
         for task in tasks_iter:
             if stopped.is_set():
                 break
-            queue.append((task, pool.submit(scan, src, task)))
+            queue.append((task, pool.submit(scan, src, task, inspect_audio)))
             if len(queue) >= workers + 2:
                 t, f = queue.popleft()
                 yield t, f.result()
@@ -254,8 +261,10 @@ def prefetched(tasks_iter, src, workers, stopped):
 
 
 class Catalog:
-    def __init__(self, source, state_dir, workers=32):
+    def __init__(self, source, state_dir, workers=32, audit_dir=None):
         self.source = source
+        if audit_dir and source.shards:
+            raise ValueError("专项审听需要导出的 timestamped.jsonl，请使用 --source final 或 --jsonl")
         self.file = Path(state_dir) / (source.key + "-" + source.signature[:20] + ".sqlite3")
         self.file.parent.mkdir(parents=True, exist_ok=True)
         self.workers = workers
@@ -270,11 +279,22 @@ class Catalog:
                            if source.shards else source.path.stat().st_size)
         with closing(connect(self.file)) as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + audit_store.SCHEMA)
+            self.audit = audit_store.Survey(db, audit_dir)
+            self.audit.check_folder(source)
             for row in db.execute("SELECT stats,size FROM checkpoints"):
                 self.size += row["size"]
                 self.counts.update(orjson.loads(row["stats"]))
             self.done = bool(db.execute("SELECT 1 FROM state WHERE key='done'").fetchone())
+            if self.audit.folder:
+                self.size = self.audit.size
+                ready = self.audit.done and all((self.audit.folder / name).is_file() for name in
+                    (*audit_store.EXPORTS.values(), "invalid.jsonl", "report.md", "summary.json"))
+                self.done = self.done and ready
+                if self.done:
+                    print(f"[审听] 复用已完成的 {self.audit.stats['rows']:,} 条及报告 {self.audit.folder}", flush=True)
+            elif self.audit.saved and not self.audit.done:
+                print("[审听] 仅显示已完成部分，重启时使用 --audit 可继续扫描", flush=True)
 
     def start(self):
         with self.lock:
@@ -287,6 +307,7 @@ class Catalog:
             return dict(key=self.source.key, title=self.source.title, done=self.done,
                         progress=1 if self.done else self.size/max(self.total_size, 1),
                         total=self.source.total, counts=dict(self.counts), error=self.error,
+                        audit=self.audit.status(),
                         started=self.done or self.thread is not None)
 
     def build(self):
@@ -299,24 +320,48 @@ class Catalog:
 
     def _populate(self, db):
         saved = {r[0] for r in db.execute("SELECT part FROM checkpoints")}
-        pending = (t for t in tasks(self.source) if t.key not in saved)
+        survey = self.audit
+        inspecting = bool(survey.folder)
+        completed = survey.saved if inspecting else saved
+        pending = (t for t in tasks(self.source) if t.key not in completed)
+        if inspecting and survey.done:
+            pending = iter(())  # Only re-export the reports.
         last = 0
         print(f"[索引] {self.source.title}，复用 {self.counts['rows']:,} 条，最多 {self.workers} 进程", flush=True)
-        for task, (rows, errors, stats) in prefetched(pending, self.source, self.workers, self.stop):
+        if inspecting:
+            print(f"[审听] 已扫描 {survey.stats['rows']:,} 条，读取音频头和局部能量，输出至 {survey.folder}", flush=True)
+        began = time.monotonic()
+        initial_size = self.size
+        for task, (rows, errors, stats, batch) in prefetched(
+                pending, self.source, self.workers, self.stop, inspecting):
             if self.stop.is_set():
                 return
             with db:
-                db.executemany("INSERT INTO clips VALUES (" + ",".join("?" * 21) + ")", rows)
-                db.executemany("INSERT INTO errors VALUES (?,?,?)", errors)
-                db.execute("INSERT INTO checkpoints VALUES (?,?,?)",
-                           (task.key, orjson.dumps(stats), task.end-task.start))
+                if task.key not in saved:
+                    db.executemany("INSERT INTO clips VALUES (" + ",".join("?" * 21) + ")", rows)
+                    db.executemany("INSERT INTO errors VALUES (?,?,?)", errors)
+                    db.execute("INSERT INTO checkpoints VALUES (?,?,?)",
+                               (task.key, orjson.dumps(stats), task.end-task.start))
+                if batch is not None:
+                    survey.store(db, task, batch)
             with self.lock:
-                self.counts.update(stats)
+                if task.key not in saved:
+                    self.counts.update(stats)
+                if batch is not None:
+                    survey.accept(task, batch)
                 self.size += task.end-task.start
             if time.monotonic() - last > 5:
                 last = time.monotonic()
-                print(f"[索引] {self.source.title} {self.counts['rows']:,} 条，"
-                      f"{self.size/max(self.total_size,1):.1%}，格式异常 {self.counts['invalid']:,}", flush=True)
+                if inspecting:
+                    s = survey.stats
+                    eta = (self.total_size-self.size) * (last-began) / max(1, self.size-initial_size)
+                    print(f"[审听] {s['rows']:,} 条，{self.size/max(self.total_size,1):.1%}，"
+                          f"零间隔 {s['event:zero']:,} 处，句号 {s['event:period']:,} 处，"
+                          f"近尾 {s['row:tail_close']:,} 条，音频不可读 {s['row:audio_error']:,} 条，"
+                          f"预计扫描剩余 {eta/3600:.2f} 小时", flush=True)
+                else:
+                    print(f"[索引] {self.source.title} {self.counts['rows']:,} 条，"
+                          f"{self.size/max(self.total_size,1):.1%}，格式异常 {self.counts['invalid']:,}", flush=True)
         if self.stop.is_set():
             return
         if self.source.stamp() != self.source.signature:
@@ -328,6 +373,10 @@ class Catalog:
             raise ValueError("没有可用录音，请检查文件和格式异常列表")
         with db:
             db.execute("INSERT OR REPLACE INTO state VALUES ('done','1')")
+        if inspecting:
+            survey.publish(db, self.source, self.counts, self.stop)
+            if self.stop.is_set():
+                return
         with self.lock:
             self.done = True
         print(f"[已就绪] {self.source.title} {self.counts['rows']:,} 条，"

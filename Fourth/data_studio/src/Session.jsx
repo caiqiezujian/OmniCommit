@@ -2,6 +2,7 @@ import React, {useEffect, useState} from "react";
 import {ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Flag, Info, Languages, PanelLeft, Trash2} from "lucide-react";
 import {activeAt, clamp, Dialog, Icon, labelAt, labels, nameOf, outcomes, range, request, s, useResource} from "./lib";
 import {Timeline} from "./Timeline";
+import {AuditBar, pointItem} from "./Audit";
 import {Audition, Transcript} from "./Transcript";
 import {useAudio} from "./audio";
 
@@ -59,22 +60,29 @@ function Details({rec,close}) {
   </Dialog>;
 }
 
-export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked,toast,options,setOptions,
+export function Session({rec,src,audit,mode,changeMode,navigate,canPrev,canNext,marked,toast,options,setOptions,
     focus,clearFocus,showLibrary}) {
   const path=src+"/item/"+rec.id;
-  const [track,setTrack]=useState(rec.tracks.find(t=>t.key===(focus?.track||options.track)&&!t.error)||
-    rec.tracks.find(t=>t.key===rec.primary));
+  const points=(rec.events||[]).filter(p=>!audit||p.keys.includes(audit));
+  const [track,setTrack]=useState(()=>{
+    const preferred=focus?.track||options.track||(audit&&points[0]?.track);
+    return rec.tracks.find(t=>t.key===preferred&&!t.error)||rec.tracks.find(t=>t.key===rec.primary);
+  });
   const {speed,volume,follow,padding,raw,grid,zoom}=options;
   const opt=k=>v=>setOptions(o=>({...o,[k]:v}));
   const audio=useAudio(path,track,rec.length,speed,volume);
   const [details,setDetails]=useState(false);
   const [marks,setMarks]=useState(()=>Object.fromEntries(rec.marks.map(m=>[m.target,m])));
   const [target,setTarget]=useState("");
+  const [markPoint,setMarkPoint]=useState(false);
   const [busy,setBusy]=useState(false);
   const [saveError,setSaveError]=useState("");
   const [pick,setPick]=useState(rec.current[0]?{kind:"current",item:rec.current[0]}:null);
   const [clip,setClip]=useState(null);
   const [sample,setSample]=useState("");
+  const [pointIndex,setPointIndex]=useState(0);
+  const point=points[pointIndex];
+  const auditing=sample==="audit"&&!!point;
   const {result:recast,error:recastError}=useResource(mode==="recast"?path+"/recast":null);
   const turns=recast?.current?.turns||[];
   const items=kind=>kind==="turn"?turns:kind==="before"?rec.before:rec.current;
@@ -83,6 +91,32 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
   const live=audio.playing?activeAt(visible,audio.pos):null;
   const selected=live?{kind:viewing,item:live}:pick?.kind===viewing?pick:
     visible.length?{kind:viewing,item:activeAt(visible,audio.pos)||visible[0]}:null;
+
+  function selectPoint(index,play=true){
+    const event=points[index];
+    if(!event)return;
+    const start=clamp(event.play_start_ms,0,rec.length);
+    const end=clamp(event.play_end_ms,0,rec.length);
+    setPointIndex(index);setSample("audit");setClip({start,end});
+    setPick({kind:"current",item:rec.current[event.left-1]});
+    if(play&&audio.buffer&&end>start)audio.play(start,end);
+    else {
+      audio.select(start,end);
+      if(play)toast(audio.error||(!audio.buffer?"正在读取音频":"该审听点没有可播放区间"));
+    }
+  }
+  const movePoint=d=>points.length>1&&selectPoint((pointIndex+points.length+d)%points.length);
+  const listen=()=>auditing&&audio.playing?audio.stop():selectPoint(pointIndex);
+  // Loading a match selects its listening range without autoplay. Opening a
+  // saved mark instead uses its stable event index, even outside that filter.
+  useEffect(()=>{
+    if(audit&&points.length)selectPoint(0,false);
+  },[audit,points.length]);
+  useEffect(()=>{
+    if(mode!=="recast"||!auditing||!turns.length||pick?.kind==="turn")return;
+    const turn=turns.find(t=>t.end>=point.end_ms)||turns.at(-1);
+    setPick({kind:"turn",item:turn});
+  },[mode,auditing,pointIndex,recast,pick]);
 
   const switches=rec.current.filter((p,i)=>i>0&&p.lang!==rec.current[i-1].lang);
   function jumpSwitch() {
@@ -94,6 +128,10 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
   }
   function setMode(next) {
     changeMode(next);
+    if(auditing){
+      setPick({kind:"current",item:rec.current[point.left-1]});
+      return;
+    }
     setClip(null);setSample("");
     const kind=next==="recast"?"turn":"current";
     const row=activeAt(items(kind),audio.pos)||items(kind)[0];
@@ -102,6 +140,13 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
   useEffect(()=>{
     if(!focus||focus.id!==rec.id)return;
     const [kind,n]=focus.target.split(":");
+    if(kind==="audit"){
+      const index=points.findIndex(p=>p.index===Number(n));
+      if(index>=0){selectPoint(index,false);setMarkPoint(true);setTarget(focus.target)}
+      else toast("当前数据没有对应的审听点");
+      clearFocus();
+      return;
+    }
     if(kind==="turn"&&!recast&&!recastError)return;
     const item=items(kind)[Number(n)-1];
     if(item){
@@ -135,7 +180,8 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
     if(item)choose(item,viewing);
   }
   function mark(key) {
-    if(key!=="record"){
+    setMarkPoint(key.startsWith("audit:"));
+    if(key!=="record"&&!key.startsWith("audit:")){
       const [kind,n]=key.split(":");
       setPick({kind,item:items(kind)[Number(n)-1]});
       setClip(null);setSample("");
@@ -169,13 +215,17 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
     if(item)setPick({kind:viewing,item});
   }
   function toggle() {
+    if(auditing&&clip&&!audio.playing){
+      audio.play(clip.start,clip.end,audio.pos);
+      return;
+    }
     if(audio.playing&&live&&!clip)setPick({item:live,kind:viewing});
     if(!audio.playing&&clip&&audio.pos>=clip.end-.5){setClip(null);setSample("")}
     audio.toggle();
   }
   function repeat(){
     const span=clip||selected?.item;
-    audio.repeat(span?.start,span?.end);
+    audio.repeat(span?.start,span?.end,auditing);
   }
   useEffect(()=>{
     const key=e=>{
@@ -184,12 +234,13 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
       const d=e.key.toLowerCase();
       const command={" ":toggle,"arrowup":()=>step(-1),"arrowdown":()=>step(1),s:jumpSwitch,
         "arrowleft":()=>jump(audio.pos-1000),"arrowright":()=>jump(audio.pos+1000),
-        r:()=>selected&&choose(selected.item,selected.kind),
+        r:()=>selected&&choose(selected.item,selected.kind),e:listen,
+        "[":()=>movePoint(-1),"]":()=>movePoint(1),
         l:repeat,a:()=>canPrev&&navigate(-1),d:()=>canNext&&navigate(1),
         m:()=>mark(selected?selected.kind+":"+selected.item.id:"record"),
         "1":()=>save("record","ok",marks.record?.note),
         "2":()=>mark("record"),"3":()=>setMode("recast")}[d];
-      if(!command||e.repeat&&d===" ")return;
+      if(!command||e.repeat&&d===" "||!point&&["e","[","]"].includes(d))return;
       e.preventDefault();command();
     };
     window.addEventListener("keydown",key);
@@ -231,11 +282,14 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
       </div>
     </header>
     {rec.warning&&<div className="warning">{rec.warning}</div>}
-    <Timeline rec={rec} audio={{...audio,seek:jump,repeat,toggle}} track={track}
+    <Timeline rec={rec} audio={{...audio,seek:jump,repeat,toggle}} track={track} auditPoint={auditing?point:null}
       setTrack={t=>{setTrack(t);opt("track")(t.key.startsWith("clip")?"":t.key)}}
       mode={mode} picked={selected} onChoose={choose} skip={step} turns={turns} selection={clip}
       speed={speed} setSpeed={opt("speed")} volume={volume} setVolume={opt("volume")}
-      grid={grid} setGrid={opt("grid")} zoom={zoom} setZoom={opt("zoom")}/>
+      grid={grid} setGrid={opt("grid")} zoom={zoom} setZoom={opt("zoom")}>
+      <AuditBar rec={rec} points={points} index={pointIndex} move={movePoint} listen={listen}
+        playing={auditing&&audio.playing} mark={mark} marks={marks} ready={!!audio.buffer} active={auditing}/>
+    </Timeline>
     <Transcript rec={rec} mode={mode} setMode={setMode} turns={turns} recast={recast} recastError={recastError}
       raw={raw} setRaw={opt("raw")} follow={follow} setFollow={opt("follow")} padding={padding}
       setPadding={opt("padding")} selected={selected} now={audio.pos} playing={audio.playing} marks={marks}
@@ -249,7 +303,8 @@ export function Session({rec,src,mode,changeMode,navigate,canPrev,canNext,marked
           <Flag size={15}/>标记复核</button>
       </div>
     </footer>
-    {target&&<MarkDialog target={target} setTarget={setTarget} marks={marks} selected={selected}
+    {target&&<MarkDialog target={target} setTarget={setTarget} marks={marks}
+      selected={markPoint&&point?{kind:"audit",item:pointItem(point,rec.current)}:selected}
       save={save} busy={busy} error={saveError} close={()=>setTarget("")}/>}
     {details&&<Details rec={rec} close={()=>setDetails(false)}/>}
   </main>;

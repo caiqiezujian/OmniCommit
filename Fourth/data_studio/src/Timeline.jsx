@@ -73,7 +73,7 @@ const Ruler=memo(function Ruler({width,ms,showGrid}) {
   </>;
 });
 
-export function Timeline({rec,audio,track,setTrack,mode,picked,onChoose,skip,turns,selection,
+export function Timeline({rec,audio,track,setTrack,mode,picked,onChoose,skip,turns,selection,auditPoint,children,
   speed,setSpeed,volume,setVolume,grid,setGrid,zoom,setZoom}) {
   const {playing,pos,loop,buffer,error,play,seek,toggle,repeat}=audio;
   const ms=rec.length, wrapper=useRef(), area=useRef();
@@ -143,6 +143,9 @@ export function Timeline({rec,audio,track,setTrack,mode,picked,onChoose,skip,tur
             {buffer&&<Wave buf={buffer} ms={ms}/>}
             {region&&<div className="selected-area" style={{left:position(region.start),
               right:position(ms-region.end)}}/>}
+            {auditPoint&&<div className="audit-line" style={{left:position(auditPoint.end_ms)}}/>}
+            {auditPoint?.kind==="switch"&&auditPoint.gap_ms!==0&&
+              <div className="audit-line next" style={{left:position(auditPoint.start_ms)}}/>}
             {!live&&<div className={"wave-status"+(error?" danger":"")}>
               {error?<><TriangleAlert size={14}/><span title={error}>{error}</span></>:
                 <><LoaderCircle size={15} className="spin"/>正在读取波形</>}
@@ -168,7 +171,7 @@ export function Timeline({rec,audio,track,setTrack,mode,picked,onChoose,skip,tur
         </button>
         <Icon icon={SkipForward} label="下一片段 (↓)" size={19} onClick={()=>skip(1)}/>
         <Icon icon={CornerDownLeft} label="从当前位置连续听到结尾" disabled={!live}
-          onClick={()=>play(0,ms,pos)}/>
+          onClick={()=>{seek(pos);play(0,ms,pos)}}/>
       </div>
       <div className="vol">
         <Select className="speed" label="播放倍速" value={speed} onChange={v=>setSpeed(+v)}
@@ -178,6 +181,7 @@ export function Timeline({rec,audio,track,setTrack,mode,picked,onChoose,skip,tur
           onChange={e=>setVolume(+e.target.value)} style={{"--level":volume*100+"%"}}/>
       </div>
     </div>
+    {children}
   </section>;
 }
 

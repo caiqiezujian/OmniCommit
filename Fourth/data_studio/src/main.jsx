@@ -8,7 +8,8 @@ import {Session} from "./Session";
 const pages=[["desk","审听工作台",Headphones],["stats","数据概览",ChartNoAxesColumn],["reviews","复核记录",ClipboardCheck]];
 const shortcuts=[["播放 / 暂停","Space"],["切换片段","↑ ↓"],["前后移动 1 秒","← →"],
   ["上一条 / 下一条","A D"],["重听片段","R"],["听下一处语种切换","S"],["循环选区","L"],["整条正常","1"],
-  ["标记整条","2"],["查看 1s Recast","3"],["标记选段或轮次","M"],["快捷键帮助","?"]];
+  ["标记整条","2"],["查看 1s Recast","3"],["标记选段或轮次","M"],
+  ["试听 / 暂停审听点","E"],["上一处 / 下一处审听点","[ ]"],["快捷键帮助","?"]];
 const initialPage={cursor:0,reverse:false,shuffle:false};
 const initialPrefs={speed:1,volume:.86,follow:true,padding:0,raw:false,grid:true,zoom:1,track:""};
 
@@ -18,6 +19,7 @@ function Help({close}) {
       <div key={title}><span>{title}</span><div className="grow"/>
         {keys.split(" ").map(key=><kbd key={key}>{key}</kbd>)}</div>)}
       <p>点击短语或轮次试听。点击波形可定位，点击切换处的语种标签可以听切换前后各 800 毫秒。</p>
+      <p>专项审听可按条件定位切换前后各 2 秒或末尾 4 秒。按 E 回听，点击「标记此处」独立保存这一处的结论。</p>
       <p>搜索框输入数字定位当前行号，首批断点按 merged_line 查找。输入 B:123 查 B 类第 123 行，o:614 查原始行号。</p>
     </div>
   </Dialog>;
@@ -81,7 +83,7 @@ function Work({config,src,setSrc}){
   useEffect(()=>{
     if(!info||page.shuffle)return;
     if(rows.length<36)setUpdate(v=>v+1);
-  },[info?.counts.rows,info?.done]);
+  },[info?.counts.rows,info?.done,info?.audit?.rows,info?.audit?.done]);
 
   function filtersChanged(values){
     pending.current="next";setActive(null);setFocus(null);
@@ -92,6 +94,7 @@ function Work({config,src,setSrc}){
   }
   function go(reverse){
     if(!rows.length)return;
+    setFocus(null);
     pending.current=reverse?"prev":"next";
     setPage({cursor:rows[reverse?0:rows.length-1].id,reverse,shuffle:false});
   }
@@ -100,10 +103,16 @@ function Work({config,src,setSrc}){
     else go(d<0);
   }
   function shuffle(){
+    setFocus(null);
     pending.current="next";setPage({...initialPage,shuffle:true,seed:Date.now()});
   }
 
-  const item=useResource(active&&tab==="desk"?src+"/item/"+active:null,revision);
+  // An earlier, complete text index can serve a row before its audio scan is ready.
+  // Refresh once the scan passes the current row and once more at completion
+  // (invalid records can make the scanned count differ from the line number).
+  const scanned=info?.audit?.done?"done":info?.audit?.rows>=active?"ready":"waiting";
+  const item=useResource(active&&tab==="desk"?src+"/item/"+active:null,
+    [revision,scanned,filters.audit].join(":"));
   const hasPrev=ix>0||!!list.result?.earlier;
   const hasNext=ix<rows.length-1||!!list.result?.later;
   const browse=f=>{
@@ -140,7 +149,8 @@ function Work({config,src,setSrc}){
       <Library info={info} filters={filters} setFilters={filtersChanged} list={list} selected={active} choose={choose}
         go={go} close={()=>setMobile(false)} shuffle={shuffle}/>
       {item.result&&item.result.id===active?
-        <Session key={active} rec={item.result} src={src} mode={mode} changeMode={changeMode} navigate={navigate}
+        <Session key={active+":"+filters.audit} rec={item.result} src={src} audit={filters.audit}
+          mode={mode} changeMode={changeMode} navigate={navigate}
           canPrev={hasPrev} canNext={hasNext} marked={()=>setRevision(v=>v+1)} options={options}
           setOptions={setOptions} toast={toast} focus={focus} clearFocus={()=>setFocus(null)} showLibrary={()=>setMobile(true)}/>:
         <div className="stage-empty">

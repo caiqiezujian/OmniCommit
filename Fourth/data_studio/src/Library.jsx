@@ -4,6 +4,7 @@ import {ArrowRight, ArrowUpRight, AudioLines, Check, ChevronLeft, ChevronRight, 
   Languages, ListMusic, MessageSquareText, Headphones, CheckCheck} from "lucide-react";
 import {emptyFilters, outcomes, issueFilters, labels, Icon, Lang, Select, Dialog, Notice, Tag,
   fmt, nameOf, time, labelAt, range, routeOf, useResource, download} from "./lib";
+import {AuditPicker, AuditOverview, auditNames} from "./Audit";
 
 export function FilterDialog({filters,setFilters,close,info}) {
   const [local,setLocal]=useState(filters);
@@ -27,6 +28,11 @@ export function FilterDialog({filters,setFilters,close,info}) {
       <input className="field" aria-label="语种或连续切换顺序" placeholder="例如 zh 或 zh>ko>zh"
         value={local.lang} list="langs" onChange={e=>change({lang:e.target.value.toLowerCase().replace(/\s/g,"")})}/>
       <datalist id="langs">{langs.map(k=><option key={k} value={k}/>)}</datalist>
+      {info?.audit?.available&&<>
+        <h4>专项审听</h4>
+        <Select className="audit-select" value={local.audit} label="审听条件" items={{"":"不限",...auditNames}}
+          onChange={audit=>change({audit})}/>
+      </>}
       <h4>录音特征 <small>同时符合已选条件</small></h4>
       <div className="chips">{Object.entries(issueFilters).map(([key,title])=><button key={key}
         className={selected.includes(key)?"chosen":""} onClick={()=>flag(key)}>
@@ -55,7 +61,7 @@ export function Library({info,filters,setFilters,list,selected,choose,go,close,s
   },[selected,list.result]);
   const flags=filters.flags.split(",").filter(Boolean);
   const tabFlags=["multi","overlap"];
-  const count=flags.length + ["grade","lang","status"].filter(k=>filters[k]).length;
+  const count=flags.length + ["grade","lang","status","audit"].filter(k=>filters[k]).length;
   const switchTab=key=>{
     if(!key){setText("");setFilters(emptyFilters);return}
     const rest=flags.filter(f=>!tabFlags.includes(f)&&!(key==="multi"&&f==="mono"));
@@ -85,7 +91,8 @@ export function Library({info,filters,setFilters,list,selected,choose,go,close,s
             onClick={()=>switchTab(key)}>{title}</button>)}
         {count>0&&<button className="clear-btn" onClick={()=>switchTab("")}>重置</button>}
       </div>
-      {info&&!info.done&&!info.error&&<div className="index-note">正在建索引 · {(info.progress*100).toFixed(1)}%
+      <AuditPicker audit={info?.audit} value={filters.audit} onChoose={audit=>{setFilters({...filters,audit});close()}}/>
+      {info&&!info.done&&!info.error&&<div className="index-note">{info.audit?.available?"正在扫描审听点":"正在建索引"} · {(info.progress*100).toFixed(1)}%
         <div className="progress"><i style={{width:(info.progress*100)+"%"}}/></div></div>}
     </div>
     <div className="records" ref={listRef}>
@@ -149,6 +156,7 @@ export function Overview({info,browse,toast,warnings}) {
         [Languages,"多语种录音",c.multi],[CheckCheck,"人工标记录音",info.reviewed]].map(([Glyph,k,v])=>
           <div key={k} className="panel metric"><div><Glyph size={18}/>{k}</div><b>{fmt(v)}</b></div>)}
     </section>
+    <AuditOverview info={info} browse={browse} toast={toast}/>
     <div className="stat-grid">
       <Proportions title="时间戳来源" values={groups("status:",outcomes)} total={c.rows} choose={status=>browse({status})}/>
       <Proportions title="分组" values={groups("grade:",{"?":"未提供"})} total={c.rows} choose={grade=>browse({grade})}/>

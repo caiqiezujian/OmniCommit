@@ -79,7 +79,13 @@ export function useAudio(path, track, ms, speed, volume) {
     if(a.node&&value<ms)play(0,ms,value);
     else {stop(value);a.start=0;a.end=ms}
   }
-  function repeat(start,end){
+  function select(start,end){
+    // Reserve a bounded selection for Space without starting audio on navigation.
+    a.resume=false;
+    a.start=clamp(start,0,ms); a.end=clamp(end,a.start,ms);
+    stop(a.start);
+  }
+  function repeat(start,end,keepSelection=false){
     const at=now(), active=!!a.node;
     a.repeat=!a.repeat;
     setLoop(a.repeat);
@@ -87,6 +93,8 @@ export function useAudio(path, track, ms, speed, volume) {
       a.start=clamp(start,0,ms);a.end=clamp(end,0,ms);
       if(active)play(a.start,a.end,at);
       else stop(a.start);
+    }else if(!a.repeat&&keepSelection){
+      if(active)play(a.start,a.end,at);
     }else if(!a.repeat){
       if(active)play(0,ms,at);
       else {a.start=0;a.end=ms}
@@ -132,5 +140,5 @@ export function useAudio(path, track, ms, speed, volume) {
     a.level=volume;
     a.gain.gain.value=volume;
   },[volume]);
-  return {playing,pos,buffer,error,loop,play,stop,toggle,seek,repeat};
+  return {playing,pos,buffer,error,loop,play,stop,toggle,seek,select,repeat};
 }

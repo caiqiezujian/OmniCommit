@@ -18,11 +18,14 @@ from pydantic import BaseModel, Field
 
 from .indexer import Catalog, COLUMNS, connect
 from .playback import BAD_DATA, Recording, audio_bytes
+from .audit import TOPICS
+from .audit_store import download, points
 
 STATIC = Path(__file__).parent / "static"
 LABELS = {"ok": "正常", "early": "过早", "late": "过晚", "split": "切分问题",
           "text": "正文有误", "language": "语种有误", "speaker": "说话人有误",
-          "overlap": "交叠问题", "noise": "噪音干扰", "other": "其他问题"}
+          "overlap": "交叠问题", "noise": "噪音干扰", "punct": "标点有误",
+          "cut": "语音截断", "extra": "多出文字", "uncertain": "无法判断", "other": "其他问题"}
 FILTERS = {
     "multi": "instr(langs, '>')>0", "mono": "instr(langs, '>')=0 AND langs!='?'",
     "speaker": "speakers>1", "gap": "gap>1000", "long": "longest>3000",
@@ -41,11 +44,19 @@ class Mark(BaseModel):
     track: str = Field(default="", max_length=24)
 
 
-def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None):
+def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None, audit=""):
     options = list(filter(None, flags.split(",")))
     if any(f not in FILTERS for f in options):
         raise HTTPException(400, "未知筛选条件")
     tests, values = [FILTERS[f] for f in options], []
+    table, order = "clips c", "c.id"
+    if audit:
+        if audit not in TOPICS:
+            raise HTTPException(400, "未知审听类别")
+        # Seek by (topic, clip_id), including for rare categories on a multi-million-row file.
+        table, order = "audit_hits h CROSS JOIN clips c ON c.id=h.clip_id", "h.clip_id"
+        tests.append("h.topic=?")
+        values.append(audit)
     for name, val in (("grade", grade), ("status", status)):
         if val:
             tests.append(name + "=?")
@@ -76,12 +87,12 @@ def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit
         direction = "<" if backwards else ">"
         where, params = tests[:], values[:]
         if start:
-            where.append("c.id" + direction + "?")
+            where.append(order + direction + "?")
             params.append(start)
         clause = " AND ".join(where) or "1"
         sql = (f"SELECT {COLUMNS}, (SELECT label FROM reviews r WHERE r.id=c.id "
                f"ORDER BY label='ok', created DESC LIMIT 1) AS verdict "
-               f"FROM clips c WHERE {clause} ORDER BY id {ordering} LIMIT ?")
+               f"FROM {table} WHERE {clause} ORDER BY {order} {ordering} LIMIT ?")
         return [dict(x) for x in db.execute(sql, (*params, size))]
     rows = page(cursor)
     if shuffle and not rows:
@@ -123,8 +134,9 @@ def json_lines(file, errors):
                 yield b"".join(bytes(r[0]) + b"\n" for r in batch)
 
 
-def create_app(sources, default, state_dir, workers, key="", warnings=()):
-    catalogs = {k: Catalog(v, state_dir, workers) for k, v in sources.items()}
+def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None):
+    catalogs = {k: Catalog(v, state_dir, workers, audit_dir if k == default else None)
+                for k, v in sources.items()}
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -203,16 +215,23 @@ def create_app(sources, default, state_dir, workers, key="", warnings=()):
     def listing(source: str, q: str = Query("", max_length=256), flags: str = Query("", max_length=160),
                 grade: str = "", status: str = "", lang: str = "", cursor: int = Query(0, ge=0, le=2**63-1),
                 reverse: bool = False, shuffle: bool = False, limit: int = Query(36, ge=1, le=100),
-                seed: int | None = None):
+                seed: int | None = None, audit: str = ""):
         with closing(connect(get(source).file)) as db:
             return search(db, q=q, flags=flags, grade=grade, status=status, lang=lang,
-                          cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed)
+                          cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed, audit=audit)
+
+    @app.get("/api/{source}/audit-export")
+    def export_points(source: str, audit: str, limit: int = Query(50000, ge=1, le=50000)):
+        if audit not in TOPICS:
+            raise HTTPException(400, "未知审听类别")
+        return StreamingResponse(download(get(source).file, audit, limit), media_type="application/x-ndjson",
+                                 headers={"Content-Disposition": f'attachment; filename="{source}_{audit}.jsonl"'})
 
     @app.get("/api/{source}/item/{rid}")
     def item(source: str, rid: int):
         rec = recording(source, rid)
         with closing(connect(get(source).file)) as db:
-            return dict(rec.describe(), marks=review_list(db, rid=rid, limit=-1))
+            return dict(rec.describe(), marks=review_list(db, rid=rid, limit=-1), events=points(db, rid))
 
     @app.get("/api/{source}/item/{rid}/recast")
     def recast(source: str, rid: int):
@@ -237,11 +256,19 @@ def create_app(sources, default, state_dir, workers, key="", warnings=()):
             raise HTTPException(400, "无效的复核结论")
         if mark.track and not any(t.key == mark.track for t in rec.tracks):
             raise HTTPException(400, "无效的音轨")
-        try:
-            context = rec.target(mark.target)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
         cat = get(source)
+        if mark.target.startswith("audit:"):
+            with closing(connect(cat.file)) as db:
+                event = next((p for p in points(db, rid) if mark.target == f"audit:{p['index']}"), None)
+            if not event:
+                raise HTTPException(400, "审听点不存在")
+            context = dict(event, start=event["play_start_ms"], end=event["play_end_ms"],
+                           text=" → ".join(filter(None, (event["left_text"], event["right_text"]))))
+        else:
+            try:
+                context = rec.target(mark.target)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         stamp = datetime.now(timezone.utc).isoformat()
         chosen = next(t for t in rec.tracks if t.key == (mark.track or rec.primary.key))
         info = dict(source=source, dataset=cat.source.signature, id=rid,

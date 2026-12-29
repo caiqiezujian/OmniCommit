@@ -23,14 +23,18 @@ export async function request(url, opts={}, binary=false) {
 
 export async function download(src, errorList=false) {
   const response = await request(src + "/export?errors=" + errorList, {}, true);
+  await saveDownload(response, src + (errorList ? "_invalid" : "_reviews") + ".jsonl");
+}
+
+export async function saveDownload(response, filename) {
   const anchor = document.createElement("a");
   anchor.href = URL.createObjectURL(await response.blob());
-  anchor.download = src + (errorList ? "_invalid" : "_reviews") + ".jsonl";
+  anchor.download = filename;
   anchor.click();
   setTimeout(()=>URL.revokeObjectURL(anchor.href), 3000);
 }
 
-export const emptyFilters = {q:"", grade:"", flags:"", lang:"", status:""};
+export const emptyFilters = {q:"", grade:"", flags:"", lang:"", status:"", audit:""};
 export const outcomes = {new:"全部重标", partial:"局部回退", recovered_cuts:"旧区间重建",
   original:"保留原标注", pending:"待复核", file:"时间戳清单"};
 export const events = {switch_deferred:"换语种等待", short_deferred:"短语等待",
@@ -40,7 +44,8 @@ export const origins = {qwen_new:"Qwen 新时间", ctc_new:"MMS 新时间", orig
 export const modes = {clip:"拼接帧", donor:"分轨", hint:"标注扩窗", bounded:"收窄",
   sequential:"顺序补位", whole:"整条", joint:"整条补救"};
 export const labels = {ok:"正常",early:"过早",late:"过晚",split:"切分问题",text:"正文有误",
-  language:"语种有误",speaker:"说话人有误",overlap:"交叠问题",noise:"噪音干扰",other:"其他问题"};
+  punct:"标点有误",cut:"语音截断",extra:"多出文字",language:"语种有误",speaker:"说话人有误",
+  overlap:"交叠问题",noise:"噪音干扰",uncertain:"无法判断",other:"其他问题"};
 export const issueFilters = {multi:"多语种", mono:"单语种", speaker:"多说话人",overlap:"交叠线索",
   brief:"切换段 ≤ 1 秒",gap:"语种间隔 > 1 秒",long:"短语 > 3 秒",tiny:"短语 < 240 ms",
   ctc:"MMS / CTC", crossed:"校正跨秒",unseen:"未标记",reviewed:"已标记",problem:"有问题"};
@@ -61,7 +66,7 @@ const colors={zh:"purple",en:"teal",ja:"pink",ko:"blue",es:"amber",de:"pink",ru:
   ar:"amber",th:"teal",fr:"blue",pt:"amber",it:"teal","?":"grey"};
 export const tint=lang=>colors[lang]||"purple";
 export const routeOf = str=>str.split(">").filter((_,i,arr)=>i<3);
-export const labelAt=(key)=>key==="record"?"整条录音":({current:"当前短语",before:"原短语",turn:"第"}[key.split(":")[0]]
+export const labelAt=(key)=>key==="record"?"整条录音":({current:"当前短语",before:"原短语",turn:"第",audit:"审听点"}[key.split(":")[0]]
   +" "+key.split(":")[1]+(key.startsWith("turn:")?" 轮":""));
 
 export function Lang({lang}) {

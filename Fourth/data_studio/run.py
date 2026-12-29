@@ -29,6 +29,8 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1", help="默认仅本机或通过 SSH 隧道访问")
     p.add_argument("--port", type=int, default=8877)
     p.add_argument("--index-only", action="store_true", help="只建立所选数据源的可续建索引")
+    p.add_argument("--audit", action="store_true", help="扫描语种切换、句号及末尾，读取音频局部能量，默认使用 final")
+    p.add_argument("--report-dir", type=Path, help="--audit 的统计报告与逐位置筛选清单输出目录")
     a = p.parse_args(argv)
     if not (1 <= a.workers <= 128 and 1 <= a.port <= 65535):
         p.error("请指定 1～128 个进程和有效端口")
@@ -36,6 +38,13 @@ def main(argv=None):
         p.error("--provenance 需搭配 --jsonl")
     if a.jsonl and a.source != "auto":
         p.error("--jsonl 已选用独立清单，无需同时指定 --source")
+    if a.report_dir and not a.audit:
+        p.error("--report-dir 需搭配 --audit")
+    if a.audit:
+        if not a.jsonl and a.source == "auto":
+            a.source = "final"
+        for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ[var] = "1"
     try:
         sources, warnings = discover(a.root, a.jsonl, a.audio_root, a.provenance)
         default = next(iter(sources)) if a.source == "auto" else a.source
@@ -44,10 +53,14 @@ def main(argv=None):
         if default not in sources:
             p.error(f"没有找到 {default} 数据，当前可用 {', '.join(sources)}")
         a.state_dir = a.state_dir.resolve()
+        audit_dir = None
+        if a.audit:
+            audit_dir = a.report_dir or a.state_dir / ("audit-" + default + "-" + sources[default].signature[:20])
+            print(f"[审听报告] {audit_dir.resolve()}", flush=True)
         print(f"[数据] {sources[default].path}\n[索引及标记] {a.state_dir}", flush=True)
         if a.index_only:
             from data_studio.indexer import Catalog
-            catalog = Catalog(sources[default], a.state_dir, a.workers)
+            catalog = Catalog(sources[default], a.state_dir, a.workers, audit_dir)
             if not catalog.done:
                 catalog.build()
             if catalog.error:
@@ -58,7 +71,7 @@ def main(argv=None):
         from data_studio.server import create_app
         local = a.host in ("127.0.0.1", "localhost", "::1")
         key = os.environ.get("STUDIO_KEY") or ("" if local else secrets.token_urlsafe(24))
-        app = create_app(sources, default, a.state_dir, a.workers, key, warnings)
+        app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir)
         addr = f"[{a.host}]" if ":" in a.host else a.host
         if a.host in ("0.0.0.0", "::"):
             addr = "服务器IP"
