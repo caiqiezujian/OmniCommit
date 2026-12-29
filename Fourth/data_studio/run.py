@@ -6,6 +6,7 @@ import argparse
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import sys
 from urllib.parse import quote
 
@@ -31,7 +32,13 @@ def main(argv=None):
     p.add_argument("--index-only", action="store_true", help="只建立所选数据源的可续建索引")
     p.add_argument("--audit", action="store_true", help="扫描语种切换、句号及末尾，读取音频局部能量，默认使用 final")
     p.add_argument("--report-dir", type=Path, help="--audit 的统计报告与逐位置筛选清单输出目录")
-    p.add_argument("--edges", type=Path, help="只读挂载首尾 ASR 核验生成的 edges.sqlite3，默认使用 final")
+    review = p.add_mutually_exclusive_group()
+    review.add_argument("--edges", type=Path, help="只读挂载首尾 ASR 核验生成的 edges.sqlite3，默认使用 final")
+    review.add_argument("--live-edges", type=Path, help="持续读取 edge_asr 目录中已完整保存的分片")
+    review.add_argument("--live-asr", nargs="?", type=Path, metavar="AUDIT_DIR",
+                        const=DEFAULT_ROOT.parent / "timestamp_audit",
+                        help="同时加载 zero_asr 全量结果和 edge_asr 运行中结果，默认在 datasets/1224/timestamp_audit")
+    p.add_argument("--zero-asr", type=Path, help="读取 zero_asr 目录中已汇总的 full/all.jsonl")
     a = p.parse_args(argv)
     if not (1 <= a.workers <= 128 and 1 <= a.port <= 65535):
         p.error("请指定 1～128 个进程和有效端口")
@@ -41,7 +48,12 @@ def main(argv=None):
         p.error("--jsonl 已选用独立清单，无需同时指定 --source")
     if a.report_dir and not a.audit:
         p.error("--report-dir 需搭配 --audit")
-    if (a.audit or a.edges) and not a.jsonl and a.source == "auto":
+    if a.live_asr:
+        if a.zero_asr:
+            p.error("--live-asr 已包含 0 ms 复核，路径不同请使用 --zero-asr 和 --live-edges")
+        a.zero_asr = a.live_asr / "zero_asr"
+        a.live_edges = a.live_asr / "edge_asr"
+    if (a.audit or a.edges or a.live_edges or a.zero_asr) and not a.jsonl and a.source == "auto":
         a.source = "final"
     if a.audit:
         for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -64,6 +76,19 @@ def main(argv=None):
             if a.edges:
                 from data_studio.edge_store import EdgeStore
                 EdgeStore(a.edges, sources[default])
+            if a.zero_asr:
+                from data_studio.zero_store import ZeroStore
+                ZeroStore(a.zero_asr, sources[default], a.state_dir)
+            if a.live_edges:
+                from data_studio.live_edges import LiveEdgeStore
+                live = LiveEdgeStore(a.live_edges, sources[default], a.state_dir)
+                try:
+                    live.refresh()
+                    if live.status["error"]:
+                        raise ValueError(live.status["error"])
+                    print(f"[首尾复核] 已索引 {live.status['rows']:,} 条")
+                finally:
+                    live.close()
             catalog = Catalog(sources[default], a.state_dir, a.workers, audit_dir)
             if not catalog.done:
                 catalog.build()
@@ -75,9 +100,14 @@ def main(argv=None):
         from data_studio.server import create_app
         local = a.host in ("127.0.0.1", "localhost", "::1")
         key = os.environ.get("STUDIO_KEY") or ("" if local else secrets.token_urlsafe(24))
-        app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir, edges=a.edges)
         if a.edges:
             print(f"[首尾复核] {a.edges.resolve()}", flush=True)
+        if a.zero_asr:
+            print(f"[0 ms 复核] {a.zero_asr.resolve() / 'full/all.jsonl'}", flush=True)
+        if a.live_edges:
+            print(f"[首尾复核] 跟踪 {a.live_edges.resolve() / 'blocks'} 中的完整分片", flush=True)
+        app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir,
+                         edges=a.edges, live_edges=a.live_edges, zero_asr=a.zero_asr)
         addr = f"[{a.host}]" if ":" in a.host else a.host
         if a.host in ("0.0.0.0", "::"):
             addr = "服务器IP"
@@ -87,7 +117,7 @@ def main(argv=None):
         if not local:
             print("[提醒] 请在可信内网使用，勿分享含访问密钥的链接或日志。", flush=True)
         uvicorn.run(app, host=a.host, port=a.port, access_log=False)
-    except (ValueError, KeyError, OSError, RuntimeError) as exc:
+    except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         p.error(str(exc))
 
 

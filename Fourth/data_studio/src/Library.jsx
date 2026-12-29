@@ -6,6 +6,7 @@ import {emptyFilters, outcomes, issueFilters, labels, Icon, Lang, Select, Dialog
   fmt, nameOf, time, labelAt, range, routeOf, useResource, download} from "./lib";
 import {AuditPicker, AuditOverview, auditNames} from "./Audit";
 import {EdgePicker, EdgeOverview, edgeNames} from "./Edges";
+import {ZeroPicker, ZeroOverview, zeroNames} from "./Zero";
 
 export function FilterDialog({filters,setFilters,close,info}) {
   const [local,setLocal]=useState(filters);
@@ -39,6 +40,11 @@ export function FilterDialog({filters,setFilters,close,info}) {
         <Select className="audit-select" value={local.edge} label="首尾复核条件" items={{"":"不限",...edgeNames}}
           onChange={edge=>change({edge})}/>
       </>}
+      {info?.zero?.available&&<>
+        <h4>零间隔复核</h4>
+        <Select className="audit-select" value={local.zero} label="零间隔复核条件" items={{"":"不限",...zeroNames}}
+          onChange={zero=>change({zero})}/>
+      </>}
       <h4>录音特征 <small>同时符合已选条件</small></h4>
       <div className="chips">{Object.entries(issueFilters).map(([key,title])=><button key={key}
         className={selected.includes(key)?"chosen":""} onClick={()=>flag(key)}>
@@ -67,7 +73,7 @@ export function Library({info,filters,setFilters,list,selected,choose,go,close,s
   },[selected,list.result]);
   const flags=filters.flags.split(",").filter(Boolean);
   const tabFlags=["multi","overlap"];
-  const count=flags.length + ["grade","lang","status","audit","edge"].filter(k=>filters[k]).length;
+  const count=flags.length + ["grade","lang","status","audit","edge","zero"].filter(k=>filters[k]).length;
   const switchTab=key=>{
     if(!key){setText("");setFilters(emptyFilters);return}
     const rest=flags.filter(f=>!tabFlags.includes(f)&&!(key==="multi"&&f==="mono"));
@@ -98,6 +104,7 @@ export function Library({info,filters,setFilters,list,selected,choose,go,close,s
         {count>0&&<button className="clear-btn" onClick={()=>switchTab("")}>重置</button>}
       </div>
       <AuditPicker audit={info?.audit} value={filters.audit} onChoose={audit=>{setFilters({...filters,audit});close()}}/>
+      <ZeroPicker zero={info?.zero} value={filters.zero} onChoose={zero=>{setFilters({...filters,zero});close()}}/>
       <EdgePicker edges={info?.edges} value={filters.edge} onChoose={edge=>{setFilters({...filters,edge});close()}}/>
       {info&&!info.done&&!info.error&&<div className="index-note">{info.audit?.available?"正在扫描审听点":"正在建索引"} · {(info.progress*100).toFixed(1)}%
         <div className="progress"><i style={{width:(info.progress*100)+"%"}}/></div></div>}
@@ -164,6 +171,7 @@ export function Overview({info,browse,toast,warnings}) {
           <div key={k} className="panel metric"><div><Glyph size={18}/>{k}</div><b>{fmt(v)}</b></div>)}
     </section>
     <EdgeOverview edges={info.edges} browse={browse}/>
+    <ZeroOverview zero={info.zero} browse={browse}/>
     <AuditOverview info={info} browse={browse} toast={toast}/>
     <div className="stat-grid">
       <Proportions title="时间戳来源" values={groups("status:",outcomes)} total={c.rows} choose={status=>browse({status})}/>

@@ -6,7 +6,26 @@
 
 上图使用测试信号和示例文字。点击第 9 轮可以单听 8～9 秒的音频，点击第 10 轮的「上次出字后」可以连听两轮，再判断该次等待是否合适。
 
-## 首尾复核
+## 边跑边听首尾，同时看 0 ms 切点的 ASR 结果
+
+在宿主机另开终端。保留正在运行的推理，若已有网站占用 8877，仅关闭旧网站或改用容器可访问的其他端口。
+
+```bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u data_studio/run.py --source final --live-asr \
+  --host 0.0.0.0 --port 8877
+```
+
+在可信内网打开终端打印的地址，替换服务器 IP，保留 `#key=...`。网站只读核验结果，在网站状态目录单独建索引，不调用模型。
+
+- 「零间隔复核」读取 `zero_asr/full/all.jsonl`。选「未见明显边界差异」或「疑似切点偏移」等条件，逐个切点对照左右标注和转录，也可查看移位对照。疑似切早或切晚仅作为复听线索。
+- 「首尾复核」持续读取 `edge_asr/blocks/` 下已完整写入的分片。服务和页面各约 10 秒刷新一次，进度按已索引的录音计算，未检查的录音不计为一致。两种筛选同时启用时取录音交集。
+
+默认核验目录为 `datasets/1224/timestamp_audit`，可用 `--live-asr 其他目录` 指定。只看一项时把 `--live-asr` 换成 `--live-edges datasets/1224/timestamp_audit/edge_asr` 或 `--zero-asr datasets/1224/timestamp_audit/zero_asr`。以上结果需与网站使用同一份全量时间戳文件。
+
+## 只看已汇总的首尾复核库
 
 运行 [Qwen3-ASR 首尾核验](../edge_asr/README.md) 后，在容器的 `Fourth` 目录执行以下命令。只看试跑时把路径里的 `full` 换成 `pilot`。
 

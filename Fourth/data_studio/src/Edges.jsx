@@ -10,7 +10,18 @@ export const edgeNames={
 const sides={head:"开头",tail:"末尾"};
 const categories={suspect:"疑似有误",review:"待判断",uncertain:"证据不足",consistent:"一致",error:"检查失败"};
 const tracks={clean:"干声",mix:"混音",source:"原音频"};
-const coverage=edges=>(edges.pilot?"试跑":"已检查")+" "+fmt(edges.rows)+" 条";
+const coverage=edges=>(edges.pilot?"试跑":edges.live&&!edges.done?"实时":"已检查")+" "+fmt(edges.rows)+
+  (edges.live&&edges.total?" / "+fmt(edges.total):"")+" 条";
+
+function EdgeProgress({edges}){
+  if(!edges.live)return null;
+  const percent=Math.min(100,(100*edges.rows/(edges.total||1)));
+  return <div className="edge-progress" role="status">
+    <div><span>{coverage(edges)}</span><b>{edges.done?"已完成":percent.toFixed(1)+"%"}</b></div>
+    <div className="progress"><i style={{width:percent+"%"}}/></div>
+    {edges.error&&<span className="danger">{edges.error}</span>}
+  </div>;
+}
 
 function EdgeChoices({edges,selected,choose}){
   return <>
@@ -36,6 +47,7 @@ export function EdgePicker({edges,value,onChoose}){
       <AudioLines size={15}/><span>{edgeNames[value]||"首尾复核"}</span>
       {!value&&<small>{edges.pilot?"试跑 · ":""}Qwen3-ASR</small>}<ChevronRight size={14}/>
     </button>
+    <EdgeProgress edges={edges}/>
     {open&&<Dialog className="audit-dialog" title="首尾复核" close={()=>setOpen(false)}>
       <div className="dialog-body"><EdgeChoices edges={edges} selected={value} choose={choose}/></div>
       <footer><small>{coverage(edges)}</small><button className="textbutton" onClick={()=>choose("")}>清除首尾条件</button></footer>
@@ -46,7 +58,8 @@ export function EdgePicker({edges,value,onChoose}){
 export function EdgeOverview({edges,browse}){
   if(!edges?.available)return null;
   return <section className="panel audit-summary">
-    <h2><AudioLines size={17}/>首尾复核 <small>{coverage(edges)}</small></h2>
+    <h2><AudioLines size={17}/>首尾复核 {!edges.live&&<small>{coverage(edges)}</small>}</h2>
+    <EdgeProgress edges={edges}/>
     <EdgeChoices edges={edges} choose={edge=>browse({edge})}/>
   </section>;
 }

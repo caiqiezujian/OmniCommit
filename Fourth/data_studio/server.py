@@ -45,7 +45,8 @@ class Mark(BaseModel):
     track: str = Field(default="", max_length=24)
 
 
-def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None, audit="", edge=""):
+def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None,
+           audit="", edge="", zero=""):
     options = list(filter(None, flags.split(",")))
     if any(f not in FILTERS for f in options):
         raise HTTPException(400, "未知筛选条件")
@@ -53,18 +54,16 @@ def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit
     table, order = "clips c", "c.id"
     if audit and audit not in TOPICS:
         raise HTTPException(400, "未知审听类别")
-    if edge:
-        table, order = "edge_asr.hits e CROSS JOIN clips c ON c.id=e.clip_id", "e.clip_id"
-        tests.append("e.topic=?")
-        values.append(edge)
-        if audit:
-            tests.append("EXISTS(SELECT 1 FROM audit_hits h WHERE h.topic=? AND h.clip_id=e.clip_id)")
-            values.append(audit)
-    elif audit:
-        # Seek by (topic, clip_id), including for rare categories on a multi-million-row file.
-        table, order = "audit_hits h CROSS JOIN clips c ON c.id=h.clip_id", "h.clip_id"
-        tests.append("h.topic=?")
-        values.append(audit)
+    # Seek the sparse switch set first. Additional filters intersect by recording.
+    for topic, name in ((zero, "zero_asr.hits"), (edge, "edge_asr.hits"), (audit, "audit_hits")):
+        if not topic:
+            continue
+        if order == "c.id":
+            table, order = f"{name} h CROSS JOIN clips c ON c.id=h.clip_id", "h.clip_id"
+            tests.append("h.topic=?")
+        else:
+            tests.append(f"EXISTS(SELECT 1 FROM {name} x WHERE x.topic=? AND x.clip_id=h.clip_id)")
+        values.append(topic)
     for name, val in (("grade", grade), ("status", status)):
         if val:
             tests.append(name + "=?")
@@ -142,20 +141,36 @@ def json_lines(file, errors):
                 yield b"".join(bytes(r[0]) + b"\n" for r in batch)
 
 
-def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None, edges=None):
+def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None,
+               edges=None, live_edges=None, zero_asr=None):
     store = EdgeStore(edges, sources[default]) if edges else None
+    if live_edges:
+        from .live_edges import LiveEdgeStore
+        if store:
+            raise ValueError("首尾结果只能选用实时分片或已汇总的数据库之一")
+        store = LiveEdgeStore(live_edges, sources[default], state_dir)
+    switches = None
+    if zero_asr:
+        from .zero_store import ZeroStore
+        switches = ZeroStore(zero_asr, sources[default], state_dir)
     catalogs = {k: Catalog(v, state_dir, workers, audit_dir if k == default else None)
                 for k, v in sources.items()}
 
     @asynccontextmanager
     async def lifespan(_app):
         catalogs[default].start()
-        yield
-        for c in catalogs.values():
-            c.stop.set()
-        for c in catalogs.values():
-            if c.thread:
-                c.thread.join(timeout=3)
+        try:
+            if live_edges:
+                store.start()
+            yield
+        finally:
+            for c in catalogs.values():
+                c.stop.set()
+            if live_edges:
+                store.close()
+            for c in catalogs.values():
+                if c.thread:
+                    c.thread.join(timeout=3)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.catalogs = catalogs
@@ -193,6 +208,8 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
         info = catalogs[source].progress()
         if store and source == default:
             info["edges"] = store.status
+        if switches and source == default:
+            info["zero"] = switches.status
         return info
 
     def edge_points(source, rec):
@@ -202,6 +219,29 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             return store.points(rec.data["id"], rec.data["path"])
         except (*BAD_DATA, sqlite3.Error) as exc:
             raise HTTPException(422, f"读取首尾复核结果失败。{exc}") from exc
+
+    def zero_points(source, rec):
+        if not switches or source != default:
+            return []
+        from zero_asr.inputs import _switches
+        from filter_multilingual import language
+        try:
+            events = switches.points(rec.data["id"], rec.data["path"])
+            if events:
+                # The original index numbers include nonzero gaps. ASR crops
+                # round to a sample, so use the unrounded cut_ms for identity.
+                pairs = _switches([dict(p, lang=language(p["lang"])) for p in rec.phrases])
+                for event in events:
+                    i = event["index"]
+                    if not 1 <= i <= len(pairs):
+                        raise ValueError(f"标注中找不到第 {i} 个切点")
+                    a, b = pairs[i-1]
+                    if (a["end"] != event["cut_ms"] or b["start"] != event["cut_ms"]
+                            or a["id"] != event["left"]["last"] or b["id"] != event["right"]["first"]):
+                        raise ValueError(f"第 {i} 个切点与标注不一致")
+            return events
+        except (*BAD_DATA, sqlite3.Error) as exc:
+            raise HTTPException(422, f"读取 0 ms 复核结果失败。{exc}") from exc
 
     @lru_cache(maxsize=48)
     def recording(source, rid):
@@ -238,24 +278,28 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
     def listing(source: str, q: str = Query("", max_length=256), flags: str = Query("", max_length=160),
                 grade: str = "", status: str = "", lang: str = "", cursor: int = Query(0, ge=0, le=2**63-1),
                 reverse: bool = False, shuffle: bool = False, limit: int = Query(36, ge=1, le=100),
-                seed: int | None = None, audit: str = "", edge: str = ""):
+                seed: int | None = None, audit: str = "", edge: str = "", zero: str = ""):
         cat = get(source)
         if edge and (not store or source != default or edge not in EDGE_TOPICS):
             raise HTTPException(400, "未加载首尾复核结果或筛选类别无效")
+        if zero and (not switches or source != default or zero not in switches.status["counts"]):
+            raise HTTPException(400, "未加载 0 ms 复核结果或筛选类别无效")
         # URI mode is required for a read-only ATTACH. Audio and review marks
         # always resolve via the catalog, never through a path from the sidecar.
         uri = cat.file.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=60)) as db:
             db.row_factory = sqlite3.Row
-            if edge:
+            for topic, index, alias in ((edge, store, "edge_asr"), (zero, switches, "zero_asr")):
+                if not topic:
+                    continue
                 try:
-                    store.check()
-                    db.execute("ATTACH DATABASE ? AS edge_asr", (store.uri,))
+                    index.check()
+                    db.execute(f"ATTACH DATABASE ? AS {alias}", (index.uri,))
                 except (OSError, ValueError, sqlite3.Error) as exc:
-                    raise HTTPException(422, f"首尾复核索引不可用。{exc}") from exc
+                    raise HTTPException(422, f"{alias} 复核索引不可用。{exc}") from exc
             return search(db, q=q, flags=flags, grade=grade, status=status, lang=lang,
                           cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed,
-                          audit=audit, edge=edge)
+                          audit=audit, edge=edge, zero=zero)
 
     @app.get("/api/{source}/audit-export")
     def export_points(source: str, audit: str, limit: int = Query(50000, ge=1, le=50000)):
@@ -271,6 +315,8 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             info = dict(rec.describe(), marks=review_list(db, rid=rid, limit=-1), events=points(db, rid))
         if store and source == default:
             info["edges"] = edge_points(source, rec)
+        if switches and source == default:
+            info["zero"] = zero_points(source, rec)
         return info
 
     @app.get("/api/{source}/item/{rid}/recast")
@@ -302,6 +348,13 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             if not point:
                 raise HTTPException(400, "首尾复核位置不存在")
             context = dict(point, start=point.get("start_ms"), end=point.get("end_ms"))
+        elif mark.target.startswith("zero:"):
+            event = next((p for p in zero_points(source, rec) if mark.target == f"zero:{p['index']}"), None)
+            if not event:
+                raise HTTPException(400, "0 ms 复核位置不存在")
+            left, right = event["left"], event["right"]
+            context = dict(event, start=left.get("start_ms"), end=right.get("end_ms"),
+                           text=left["ref"] + " → " + right["ref"])
         elif mark.target.startswith("audit:"):
             with closing(connect(cat.file)) as db:
                 event = next((p for p in points(db, rid) if mark.target == f"audit:{p['index']}"), None)

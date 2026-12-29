@@ -38,6 +38,7 @@ function Work({config,src,setSrc}){
   const [problem,setProblem]=useState("");
   const [revision,setRevision]=useState(0);
   const [update,setUpdate]=useState(0);
+  const [edgeTick,setEdgeTick]=useState(0);
   const [message,setMessage]=useState("");
   const [options,setOptions]=useState(initialPrefs);
   const timer=useRef(), pending=useRef(null);
@@ -47,13 +48,25 @@ function Work({config,src,setSrc}){
   }
 
   useEffect(()=>{
-    let cancelled=false, retry;
+    let cancelled=false, retry, live=false, lastEdge=Date.now();
     function refresh(){
       request(src+"/overview").then(result=>{
         if(cancelled)return;
-        setInfo(result);
+        setInfo(result);setProblem("");
+        const next=result.edges?.live&&!result.edges.done;
+        // The catalog itself can still be polling every 2 s. Do not re-read
+        // the visible recording and ASR lists at the faster catalog cadence.
+        if(live&&(!next||Date.now()-lastEdge>=10000)){
+          setEdgeTick(v=>v+1);lastEdge=Date.now();
+        }
+        live=next;
         if(!result.done&&!result.error)retry=setTimeout(refresh,2000);
-      }).catch(e=>{if(!cancelled)setProblem(e.message)});
+        else if(live)retry=setTimeout(refresh,10000);
+      }).catch(e=>{
+        if(cancelled)return;
+        setProblem(e.message);
+        if(live)retry=setTimeout(refresh,10000);
+      });
     }
     refresh();
     return ()=>{cancelled=true;clearTimeout(retry)};
@@ -69,7 +82,16 @@ function Work({config,src,setSrc}){
 
   const query=new URLSearchParams({...filters,...page});
   const url=info?.counts.rows ? src+"/list?"+query : null;
-  const list=useResource(url,revision+update);
+  const incoming=useResource(url,[revision,update,filters.edge?edgeTick:0].join(":"));
+  // Out-of-order shards can push the playing row off a full result page. Keep
+  // this page until navigation rather than interrupting the listening session.
+  const previous=useRef();
+  const hold=info?.edges?.live&&filters.edge&&active&&!pending.current&&
+    previous.current?.url===url&&previous.current.revision===revision&&
+    previous.current.list.result.rows.some(r=>r.id===active)&&
+    (!incoming.result||!incoming.result.rows.some(r=>r.id===active));
+  const list=hold?previous.current.list:incoming;
+  useEffect(()=>{if(list.result)previous.current={url,list,revision}},[list.result]);
   const rows=list.result?.rows||[];
   const ix=rows.findIndex(x=>x.id===active);
   useEffect(()=>{
@@ -83,7 +105,7 @@ function Work({config,src,setSrc}){
   useEffect(()=>{
     if(!info||page.shuffle)return;
     if(rows.length<36)setUpdate(v=>v+1);
-  },[info?.counts.rows,info?.done,info?.audit?.rows,info?.audit?.done,info?.edges?.rows]);
+  },[info?.counts.rows,info?.done,info?.audit?.rows,info?.audit?.done]);
 
   function filtersChanged(values){
     pending.current="next";setActive(null);setFocus(null);
@@ -112,7 +134,7 @@ function Work({config,src,setSrc}){
   // (invalid records can make the scanned count differ from the line number).
   const scanned=info?.audit?.done?"done":info?.audit?.rows>=active?"ready":"waiting";
   const item=useResource(active&&tab==="desk"?src+"/item/"+active:null,
-    [revision,scanned,filters.audit,filters.edge].join(":"));
+    [revision,scanned,filters.audit,filters.edge,filters.zero].join(":"));
   const hasPrev=ix>0||!!list.result?.earlier;
   const hasNext=ix<rows.length-1||!!list.result?.later;
   const browse=f=>{
@@ -149,8 +171,8 @@ function Work({config,src,setSrc}){
       <Library info={info} filters={filters} setFilters={filtersChanged} list={list} selected={active} choose={choose}
         go={go} close={()=>setMobile(false)} shuffle={shuffle}/>
       {item.result&&item.result.id===active?
-        <Session key={[active,filters.audit,filters.edge].join(":")} rec={item.result} src={src}
-          audit={filters.audit} edgeFilter={filters.edge}
+        <Session key={[active,filters.audit,filters.edge,filters.zero].join(":")} rec={item.result} src={src}
+          audit={filters.audit} edgeFilter={filters.edge} zeroFilter={filters.zero} edgeTick={edgeTick}
           mode={mode} changeMode={changeMode} navigate={navigate}
           canPrev={hasPrev} canNext={hasNext} marked={()=>setRevision(v=>v+1)} options={options}
           setOptions={setOptions} toast={toast} focus={focus} clearFocus={()=>setFocus(null)} showLibrary={()=>setMobile(true)}/>:
