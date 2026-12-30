@@ -29,6 +29,22 @@ head -n 2 Fourth/datasets/1230/punctuation_reuse/unmatched.jsonl
 
 两份切点清单按新清单行序输出。`source_line` 从 1 开始，`sha256` 对应新原始行，`old_lines` 是供比对的旧行号。部分可复用时一条录音会出现在两份清单内，各自的 `boundaries` 只列本组切点，`text` 保留全部编号以便查看上下文。两份清单的行数不能直接相加，也不要把其中一份直接当作旧版 `build` 的决策文件。
 
+## 应用已匹配的句号判断
+
+已有 `punctuation_reuse` 结果时直接执行这一步。默认读取上一步的 `summary.json`、`reusable.jsonl`、`unmatched.jsonl` 和匹配时的原始 `timestamp_final/timestamped.jsonl`，不需要旧推理目录、WAV 或 GPU。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u sft_punctuation/apply_reuse.py --workers 32
+cat Fourth/datasets/1230/timestamp_punctuated/report.md
+~~~
+
+每个切点单独处理。`COMPLETE` 保留原句号，`INCOMPLETE` 直接采用已选好的逗号或空串，未匹配处保持原样。同一条录音可以同时包含这三种情况。程序核对源行摘要、音频路径、正文、切点和匹配报告的数量，发现错配后停止，不发布半成品。
+
+新目录 `datasets/1230/timestamp_punctuated/` 下的 `timestamped.jsonl` 是全量清单。只同步改动位置的助手文本、语义块和时间戳文本，行序、时间区间、说话人、语种、新批次标记和去尾标记均保留。原目录有 `trim_tail.jsonl` 时原样复制，训练仍须遵守 `edge_triage.keep_audio_ms`。如果删除会清空独立标注块，保留该点。若整行文本无法同步校验，保留原行。两种情况均记录到 `skipped.jsonl`，实际修改数量见 `report.md` 和 `summary.json`。重复运行可用 `--output-dir` 指定另一个新目录。
+
 ## 原 1221 全量构建流程
 
 从已经合并、混音的全量主集开始。保留单语和多语原声，追加全部单人术语和旧去人声 WAV。无需重新 shorten、混音、去人声或切分 GSPO。脚本只读原始标注和音频。
