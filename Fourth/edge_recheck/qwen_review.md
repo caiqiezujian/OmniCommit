@@ -1,63 +1,82 @@
-# Qwen 27B 复核首尾待定文本
+# Qwen 27B 文本复核和最终时间戳
 
-这一步只处理 `review_rejudge/review.jsonl` 及其同序的 `timestamps/review.jsonl`。本批共 101,504 条。上轮已建议完整保留的 3,050 条、去尾的 145 条和排除的 699 条不会再参与。沿用现成转录，无需读取 WAV、重跑 ASR 或重复切分。
+## 已经跑完 27B 的服务器
 
-## 1. 在八卡宿主机准备
-
-以下命令在同一个 Bash 窗口依次执行。默认工作目录是 `Fourth/datasets/1224/timestamp_audit/review_qwen`，首次运行时由脚本创建。宿主机和 Subtitle_yb 需能用同一路径读取代码、清单和模型。准备、汇总各用 32 个 CPU 进程。
+本批已经完成推理，直接在八卡宿主机运行以下命令。即使旧版 `review_qwen/report` 已经生成，也不需要删除或移动任何结果。
 
 ~~~bash
 cd /data/yb/Code/OmniCommit
 git pull --ff-only origin main
-cd Fourth
-WORK="$PWD/datasets/1224/timestamp_audit/review_qwen"
-QR=(docker exec -it -w "$PWD" Subtitle_yb python3 -u edge_recheck/qwen_review.py)
-GPU=(--model /data/yb/models/Qwen3.8-27B --gpus 0,1,2,3,4,5,6,7 --tp 2 --batch-size 256)
-"${QR[@]}" prepare --workers 32 --expect-rows 101504 --pilot-rows 1024
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/qwen_review.py finish --final --workers 32
 ~~~
 
-准备阶段按原始行号、上轮判定、音频路径和总数核对两份文件，生成输入分片、`manifest.json` 和各语种首条可用提示的 `prompt_preview.json`。上轮需要带 `--export-timestamps` 才会有对应的时间戳文件。可用 `prepare --input-dir 路径` 选择其他重判目录，修改 `--expect-rows` 以匹配该批。改工作目录需在所有子命令上加同一个 `--work-dir 路径`。
+已在 Subtitle_yb 容器的 Fourth 目录内时，直接执行 `python3 -u edge_recheck/qwen_review.py finish --final --workers 32`。
 
-## 2. GPU 空闲后试跑
+此命令仅使用 CPU。先用 32 进程处理原始分片里的有效回答，再按原始清单次序流式合并。它不读取 WAV 或模型权重，不执行 ASR、语义切分或新的 Qwen 推理。请为最终清单和报告预留磁盘空间。结果在全部检查完成后发布，已有输出目录不会被覆盖。需要再次导出可额外指定 `--output-dir /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_final_v2`。
 
-按语种与上轮原因组合轮流抽样，固定随机种子。试跑覆盖低频问题，各类占比不代表全量。默认八卡分四组，每组两卡、并发上限 256。若只有两张空卡，可以把 GPU 数组中的卡号改为这两张，正式运行时再改回八张，保持 TP 一致。容器里需要上次语义切分的 vLLM 环境。如果该环境只在宿主机，请在 Fourth 下将两次 infer 命令的 `"${QR[@]}"` 换成 `python3 -u edge_recheck/qwen_review.py`。
+### 检查结果
 
 ~~~bash
-"${QR[@]}" infer --pilot "${GPU[@]}"
-"${QR[@]}" finish --pilot --workers 32
-head -n 65 "$WORK/pilot/report.md"
-head -n 90 "$WORK/pilot/examples.md"
+cat /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_final/report.md
+head -n 3 /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_final/trim_tail.jsonl
+head -n 80 /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_final/qwen/report.md
 ~~~
 
-重点查看建议保留中的数字摘引、去尾的两个窗口、建议整条过滤的开头和模型无有效回答的数量。若大量回答格式错误或上下文不足，先查 `examples.md` 中的失败原因。
-
-## 3. 全量复核并汇总
-
-~~~bash
-"${QR[@]}" infer "${GPU[@]}"
-"${QR[@]}" finish --workers 32
-head -n 80 "$WORK/report/report.md"
-head -n 90 "$WORK/report/examples.md"
-wc -l "$WORK"/report/timestamps/*.jsonl
-~~~
-
-- 试跑 256 条一片，其余 1,024 条一片。推理中断后直接重跑同一条 infer 命令，已完整写入的分片连同试跑一起复用。缺片、损坏、输入或模型配置不匹配会阻止汇总。模型路径、模型文件、提示、TP、上下文上限和重试次数要保持一致。调小并发可用 `--batch-size 128`。
-- 无效 JSON 或引文默认额外重试 1 次。上下文放不下时保留待复核，不裁掉窗口。引擎错误会终止当前任务。prepare 和 finish 不覆盖已经发布的目录。试跑与全量各有独立的报告目录。
-- 报告中的 `valid_verdicts`、`blocked`、`errors` 分别统计得到有效回答、前置检查拦截、未获得有效模型结果的录音。后两类留在待复核。`by_label.itn.keep` 可以查看模型认为有等价数字读法且最终建议保留的录音数。
-
-## 4. 如何理解结论
-
-每条只送入实际保存的窗口，分别比较 `head` 开头、`tail` 首轮末尾和 `second` 末尾复跑内的标注与 ASR。提示覆盖中、英、韩、日、意、俄、法、葡、德、西、阿语。模型只能选择文字关系、摘引原串。例子如 `Room 304` 与 `Room three oh four` 可以举证等价。`2019年` 与 `一九年` 可能涉及缩读或漏读，应继续复核。
-
-程序核对引文顺序、数字读法、单位、符号和引文之间的文字。轻微差异仅允许首尾吻合、整体相似度至少 0.82 且内部至多两处指定虚词或犹豫音增删。未覆盖的数字表达和相互矛盾的证据可能继续留在待复核。模型看不到音频，识别和标注也可能同时出错，结论供抽查。
-
-| `report/timestamps/` 下的文件 | 对应处理 |
+| `Fourth/datasets/1224/timestamp_final/` 下的文件 | 用途 |
 |---|---|
-| `keep.jsonl` | 所检窗口均通过，保留原标注 |
-| `trim_tail.jsonl` | 两个不同末尾窗口缺少同一后缀且仅影响末块，复核原时间戳后重建完整前缀，剩余标注跨度至少 3 秒 |
-| `drop.jsonl` | 建议排除，有强证据表明开头缺失，或两次均显示尾部缺失跨块、去尾后过短等 |
-| `review.jsonl` | 暂无充分证据，留待复核 |
+| `timestamped.jsonl` | 本轮清洗后的完整可用清单，交给支持去尾区间的 1 秒重铸 |
+| `trim_tail.jsonl` | 所有已去尾样本的索引，已计入主清单，不要重复追加 |
+| `report.md`、`summary.json` | 原始总数、每轮去向、最终可用数、过滤和待复核数 |
+| `qwen/` | 本次 101,504 条的重判报告、逐行证据、样例及按动作拆分的时间戳副本，均为子集 |
 
-四份文件合计应为 101,504 条。`report/` 根目录同名文件保存判定、上轮证据、模型标签和引文，仅供追溯。`report.md` 与 `summary.json` 按语种、原因和标签统计，`examples.md` 与 `examples.jsonl` 给出抽样对照。抽样和提示预览含真实文本，分享前请检查敏感信息。
+**去尾只改标注副本，原 WAV 完整保留。** 最终清单中这类记录的 `edge_triage` 例如
 
-原始音频、源清单、网站索引和 train 均不变。去尾只更新副本的 messages、output、timestamps、`edge_triage.keep_audio_ms` 等字段。后续构建训练集时必须使用支持该区间的 recast。抽查后仅使用全量报告中的建议可用增量，试跑已包含在内，不可重复追加。
+~~~json
+{
+  "source_line": 614,
+  "bucket": "usable",
+  "action": "trim_tail",
+  "trimmed": true,
+  "stage": "qwen",
+  "remove_block": 9,
+  "keep_blocks": 8,
+  "keep_audio_ms": [0, 12480],
+  "reason": "last_only",
+  "explanation": "首轮和复跑缺少同一后缀，仅涉及最后一个外层块"
+}
+~~~
+
+示例含义是原第 614 行的第 9 个外层语义块已去掉，正文、`output.segments` 和 `timestamps` 均保留前 8 块，训练使用 `[0, 12480)` 毫秒。`Data-Scripts/recast_1s.py` 读取 `keep_audio_ms` 后限制训练音频终点。只读取 WAV 路径的其他程序仍会听到尾部。索引还记录 `final_line` 和 `audio`，原行号与最终行号均从 1 开始。
+
+### 合并范围
+
+1. 首轮 `datasets/1224/triage/` 的 `usable.jsonl` 全部保留，含原本就已去尾的记录。`filtered.jsonl` 中的首尾和 0 ms 切换排除项继续排除。
+2. 只对 `triage/review.jsonl` 中的 105,398 条使用 `timestamp_audit/review_rejudge/timestamps/` 的结果。其中 3,050 条保留，145 条已去尾，699 条过滤，101,504 条进入下一轮。
+3. 从 `timestamp_audit/review_qwen/answers/` 读取 101,504 条对应的已保存结果，执行新判定。只补入本轮 `keep` 与 `trim_tail`。旧版严格报告的 1,191 条和试跑样本均不会单独追加。
+
+三轮都按原始行号对齐。普通可用记录没有 `source_line` 时，利用首轮另外两份清单的行号还原其位置。务必保留原三份导出的行序，不能事先打乱。程序检查总数、子集顺序、复核记录的音频路径及标注内容。相同音频路径可以对应不同源行。清洗后行号已变化，旧版按行号建立的侧表不能直接套用。另行整理的单人新录音保持独立。
+
+### Qwen 如何决定
+
+- 只比较实际已保存的开头、首轮末尾和末尾复跑窗口。所有窗口均为 `same`、`itn` 或 `minor` 时直接保留原始标注，不再用 ITN、相似度或虚词规则否决。Qwen 不改写训练正文。若模型误判了数字，错误也可能通过。
+- 任何窗口出现 `conflict`、`uncertain`，或缺少有效回答，继续待复核。不能只看某一个窗口的数字标签。已保存的无效格式和未送模记录不再自动重试。
+- `missing` 仍需核实缺失位置。两次不同末尾窗口均指向同一后缀时，核对完整语义块与实际时间戳。仅影响末块且保留标注跨度至少 3 秒时才去尾。明确缺失跨块、去尾后过短或开头存在有充分证据的缺失时可整条排除。不能定位的继续待复核。
+- `finish --final` 读取原始回答及其对应清单，保留断点完整性、窗口和引文格式检查。Qwen 只看文字，无法确认实际发音或真实截断。建议抽查 `qwen/examples.md`。
+
+## 仅新批次从头运行时使用
+
+前置清单由 `rejudge.py --export-timestamps` 生成。默认读取 `datasets/1224/timestamp_audit/review_rejudge/{review.jsonl,timestamps/review.jsonl,summary.json}`。本批参数如下，换批次时相应修改数量。若更改路径，prepare 用 `--input-dir` 指定重判目录，所有子命令用同一个 `--work-dir` 指定新工作目录，最后可用 `--triage-dir` 和 `--output-dir` 选择三分类目录和输出目录。
+
+~~~bash
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/qwen_review.py prepare --workers 32 --expect-rows 101504 --pilot-rows 1024
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/qwen_review.py infer --pilot \
+  --model /data/yb/models/Qwen3.8-27B --gpus 0,1,2,3,4,5,6,7 --tp 2 --batch-size 256
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/qwen_review.py infer \
+  --model /data/yb/models/Qwen3.8-27B --gpus 0,1,2,3,4,5,6,7 --tp 2 --batch-size 256
+~~~
+
+最后执行第一节的 `finish --final`。试跑按语种与原因轮流抽样，已完成的分片会自动复用。推理中断后直接重复相同 infer 命令。旧版 `finish` 和 `finish --pilot` 仍可复现严格规则报告，不能用于发布这份最终清单。

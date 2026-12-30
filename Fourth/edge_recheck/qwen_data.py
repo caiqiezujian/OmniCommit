@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 from random import Random
@@ -182,21 +183,25 @@ def _joined(root, answers):
             yield n, raw, stamp, answer
 
 
-def _finish_batch(task):
+def _finish_batch(task, *, final=False):
+    if final:
+        from .qwen_accept import classify as decide
+    else:
+        decide = classify
     results = []
     for n, raw, stamp, answer in task[0]:
         row = orjson.loads(raw)
         if row["line"] != n:
             raise ValueError(f"原始第 {n} 行来源与断点错位")
-        decision = classify(row, answer, 3000)
+        decision = decide(row, answer, 3000)
         results.append(_checked(decision, stamp, None, True))
     return results
 
 
-def _results(root, answers, workers):
+def _results(root, answers, workers, *, final=False):
     total = 0
     tasks = shards.chunks(_joined(root, answers), 32)
-    for batch in ordered(_finish_batch, tasks, workers):
+    for batch in ordered(partial(_finish_batch, final=final), tasks, workers):
         yield from batch
         total += len(batch)
         if total % 5000 < len(batch) or total == len(answers):
@@ -208,6 +213,12 @@ def finish(args, manifest, answers, model):
     if _identity(root) != manifest["files"]:
         raise ValueError("上轮清单有变化，请重新准备")
     out = args.work / ("pilot" if args.pilot else "report")
+    if args.final:
+        base = root.parent.parent
+        triage = (args.triage_dir or base / "triage").resolve()
+        out = (args.output_dir or base / "timestamp_final").resolve()
+        if not (triage / "summary.json").is_file():
+            raise ValueError(f"缺少三分类清单 {triage}，请核对 --triage-dir")
     info = {
         "input": str(root),
         "pilot": args.pilot,
@@ -215,11 +226,31 @@ def finish(args, manifest, answers, model):
         "workers": args.workers,
         "model": model,
         "min_keep_ms": 3000,
+        "policy": "qwen" if args.final else "strict",
     }
     with shards.new_dir(out) as stage:
-        summary = publish(stage, _results(root, answers, args.workers), info)
+        report = stage
+        if args.final:
+            report = stage / "qwen"
+            report.mkdir()
+        summary = publish(
+            report, _results(root, answers, args.workers, final=args.final), info
+        )
+        if args.final:
+            from .timestamp_final import merge
+
+            print(
+                f"[Qwen 重判] {dict(summary['counts'])}，开始合并三轮可用时间戳",
+                flush=True,
+            )
+            summary = merge(triage, root, report, stage)
         if _identity(root) != manifest["files"]:
             raise ValueError("发布期间上轮清单有变化")
+    if args.final:
+        print(
+            f"[最终清单] {out / 'timestamped.jsonl'}，去尾索引 {out / 'trim_tail.jsonl'}，报告 {out / 'report.md'}"
+        )
+        return summary
     print(
         f"[完成] {summary['counts']}，报告 {out / 'report.md'}，抽样 {out / 'examples.md'}"
     )

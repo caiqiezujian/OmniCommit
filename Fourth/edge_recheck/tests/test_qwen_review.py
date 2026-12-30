@@ -63,7 +63,16 @@ def fixture(root):
             )
             a.write(dump(case))
             b.write(dump(dict(row, edge_triage=meta)))
-    (src / "summary.json").write_bytes(dump({"counts": {"review": len(cases)}}))
+    (src / "summary.json").write_bytes(
+        dump(
+            {
+                "total": len(cases),
+                "counts": {"keep": 0, "trim_tail": 0, "drop": 0, "review": len(cases)},
+            }
+        )
+    )
+    for action in ("keep", "trim_tail", "drop"):
+        (src / "timestamps" / f"{action}.jsonl").touch()
     return src, model, root / "work"
 
 
@@ -151,6 +160,63 @@ def test_pipeline(tmp_path, monkeypatch):
     assert all(p.read_bytes() == b for p, b in before.items())
     with pytest.raises(SystemExit):
         cli.main(finish)
+    # A previous strict report already exists. Final publication reuses all
+    # signed answers without touching the old output or loading model weights.
+    old_report = (report / "summary.json").read_bytes()
+    triage = tmp_path / "triage"
+    triage.mkdir()
+    (triage / "summary.json").write_bytes(
+        dump(
+            {
+                "total": 700,
+                "trimmed": 0,
+                "input": "unused.jsonl",
+                "counts": {"usable": 693, "filtered": 0, "review": 7},
+            }
+        )
+    )
+    (triage / "review.jsonl").write_bytes(
+        (src / "timestamps/review.jsonl").read_bytes()
+    )
+    (triage / "filtered.jsonl").touch()
+    (triage / "usable.jsonl").write_bytes(
+        dump(sample_row("unchanged.wav", [("你好", 0, 1000, "zh", "spk1")])) * 693
+    )
+    target = tmp_path / "timestamp_final"
+    args = [
+        *finish,
+        "--final",
+        "--triage-dir",
+        str(triage),
+        "--output-dir",
+        str(target),
+    ]
+    with pytest.raises(SystemExit):
+        cli.main([*args, "--pilot"])
+    assert not target.exists()
+    summary = cli.main(args)
+    assert summary["counts"] == {
+        "usable": 696,
+        "trimmed": 1,
+        "review": 3,
+        "filtered": 1,
+    }
+    assert summary["stages"]["qwen"] == {
+        "keep": 2,
+        "drop": 1,
+        "trim_tail": 1,
+        "review": 3,
+    }
+    assert (model / "calls.txt").read_text() == "x" * 7
+    assert old_report == (report / "summary.json").read_bytes()
+    rows = (target / "timestamped.jsonl").read_bytes().splitlines()
+    # The second model-approved example was vetoed by strict mode. Preserve its
+    # original transcript and the true order, even when ASR read different digits.
+    assert orjson.loads(rows[199])["timestamps"][0]["text_plain"] == "收到58元"
+    assert orjson.loads(rows[398])["edge_triage"]["keep_audio_ms"] == [0, 4200]
+    assert orjson.loads((target / "trim_tail.jsonl").read_bytes())["final_line"] == 399
+    assert (target / "qwen/report.md").exists()
+    assert all(p.read_bytes() == b for p, b in before.items())
     answer = next((work / "answers").glob("*.jsonl"))
     answer.write_bytes(answer.read_bytes() + b"\n")
     with pytest.raises(SystemExit):

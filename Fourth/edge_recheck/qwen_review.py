@@ -203,6 +203,15 @@ def main(argv=None):
     a = sub.add_parser("prepare", help="核对两份待复核清单，按语种和原因抽样")
     b = sub.add_parser("infer", help="仅加载本地 Qwen 27B，可断点续跑")
     c = sub.add_parser("finish", help="核实引文、导出四份建议和时间戳副本")
+    c.add_argument(
+        "--final",
+        action="store_true",
+        help="使用 Qwen 的文字结论，合并三轮可用记录并标出去尾区间，不重新推理",
+    )
+    c.add_argument("--triage-dir", type=Path, help="配合 --final 读取三分类清单")
+    c.add_argument(
+        "--output-dir", type=Path, help="配合 --final 指定新目录，默认 timestamp_final"
+    )
     for parser in (a, b, c):
         parser.add_argument(
             "--work-dir", dest="work", type=Path, default=AUDIT / "review_qwen"
@@ -226,6 +235,11 @@ def main(argv=None):
         "--retries", type=int, default=1, help="无效格式或引文的额外重试次数"
     )
     args = p.parse_args(argv)
+    if args.step == "finish":
+        if args.final and args.pilot:
+            p.error("--final 需要完整推理结果，不能与 --pilot 同用")
+        if not args.final and (args.triage_dir or args.output_dir):
+            p.error("--triage-dir 和 --output-dir 仅适用于 --final")
     if (
         not 1 <= getattr(args, "workers", 1) <= 128
         or getattr(args, "pilot_rows", 1) < 1
