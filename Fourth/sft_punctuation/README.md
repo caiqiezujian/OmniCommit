@@ -1,5 +1,36 @@
 # 换语种句号审查与全量 1 秒 SFT
 
+## 只读检查 1230 清单可以复用多少 1221 句号判断
+
+在宿主机运行以下命令。先校验旧文件并建立临时 SQLite 索引，再用 32 个 CPU 进程按字节分块扫描新清单。程序只写新目录，不读取 WAV、不加载模型、不重铸，也不修改输入。旧目录需保留 `plan.json`、`summary.json`、`candidates.jsonl`、`decisions.jsonl` 和 `failed.jsonl`，无需旧音频、旧主集或 GPU 断点。新目录已存在时指定其他输出目录。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u sft_punctuation/audit_reuse.py \
+  --timestamps datasets/1230/timestamp_final/timestamped.jsonl \
+  --old-dir datasets/1221/punctuation_review \
+  --output-dir datasets/1230/punctuation_reuse \
+  --workers 32
+head -n 32 Fourth/datasets/1230/punctuation_reuse/report.md
+head -n 2 Fourth/datasets/1230/punctuation_reuse/unmatched.jsonl
+~~~
+
+统计范围限于新清单中仍存在的语种切换前普通句号。沿用原筛选规则，合并相邻同语种同说话人的正文再比对。新旧行号和时间可以变化。匹配要求完整音频路径、带标签的上下文、句号原字符、切点序号、方向和段内位置一致。去尾样本额外允许核实后的严格前缀，要求切点左右两段均完整保留。多个匹配的旧判断必须一致，包括实际替换字符。仅复用明确的 COMPLETE 和 INCOMPLETE，旧失败与 UNCERTAIN 分开列入待处理。
+
+| 输出文件 | 内容 |
+|---|---|
+| `report.md`、`summary.json` | 可复用比例、整行与部分复用、去尾单列、原替换方案、待处理原因及各语种方向统计 |
+| `reusable.jsonl` | 可复用切点及原判断和替换字符，全文匹配记为 `exact`，去尾前缀匹配记为 `trim_prefix` |
+| `unmatched.jsonl` | 不能直接复用的切点及原因，包含新上下文，有唯一旧候选时也附旧上下文 |
+| `scan_errors.jsonl` | 无法正常筛选的原始行号和错误，单独统计 |
+| `examples.jsonl` | 每种匹配方式或待处理原因最多 3 个切点示例 |
+
+两份切点清单按新清单行序输出。`source_line` 从 1 开始，`sha256` 对应新原始行，`old_lines` 是供比对的旧行号。部分可复用时一条录音会出现在两份清单内，各自的 `boundaries` 只列本组切点，`text` 保留全部编号以便查看上下文。两份清单的行数不能直接相加，也不要把其中一份直接当作旧版 `build` 的决策文件。
+
+## 原 1221 全量构建流程
+
 从已经合并、混音的全量主集开始。保留单语和多语原声，追加全部单人术语和旧去人声 WAV。无需重新 shorten、混音、去人声或切分 GSPO。脚本只读原始标注和音频。
 
 ## 运行顺序

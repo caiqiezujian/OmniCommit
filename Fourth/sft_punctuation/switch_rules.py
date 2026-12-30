@@ -70,7 +70,11 @@ def boundaries(reference):
 
 
 def candidate(raw, counts):
-    row = json.loads(raw)
+    return candidate_record(json.loads(raw), raw, counts)
+
+
+def candidate_record(row, raw, counts):
+    """沿用同一套筛选和归并规则，允许只读审查同时访问已解析的去尾元数据。"""
     if not isinstance(row, dict):
         raise ValueError("非 JSON 对象")
     # 不对数百万条单语数据复制和规范化所有时间戳。
