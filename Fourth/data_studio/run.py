@@ -39,7 +39,14 @@ def main(argv=None):
                         const=DEFAULT_ROOT.parent / "timestamp_audit",
                         help="同时加载 zero_asr 全量结果和 edge_asr 运行中结果，默认在 datasets/1224/timestamp_audit")
     p.add_argument("--zero-asr", type=Path, help="读取 zero_asr 目录中已汇总的 full/all.jsonl")
+    p.add_argument("--triage", nargs="?", type=Path, metavar="AUDIT_DIR",
+                   const=DEFAULT_ROOT.parent / "timestamp_audit",
+                   help="读取 edge_recheck/report 和 zero_asr/full，打开可用、已过滤、待复核三分类审听页")
+    p.add_argument("--export-triage", type=Path, metavar="DIR",
+                   help="配合 --triage，将三份时间戳清单写入新目录后退出，不启动网站")
     a = p.parse_args(argv)
+    if a.export_triage and (not a.triage or a.index_only or a.audit):
+        p.error("--export-triage 需搭配 --triage，不能同时使用 --index-only 或 --audit")
     if not (1 <= a.workers <= 128 and 1 <= a.port <= 65535):
         p.error("请指定 1～128 个进程和有效端口")
     if a.provenance and not a.jsonl:
@@ -53,7 +60,7 @@ def main(argv=None):
             p.error("--live-asr 已包含 0 ms 复核，路径不同请使用 --zero-asr 和 --live-edges")
         a.zero_asr = a.live_asr / "zero_asr"
         a.live_edges = a.live_asr / "edge_asr"
-    if (a.audit or a.edges or a.live_edges or a.zero_asr) and not a.jsonl and a.source == "auto":
+    if (a.audit or a.edges or a.live_edges or a.zero_asr or a.triage) and not a.jsonl and a.source == "auto":
         a.source = "final"
     if a.audit:
         for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -71,8 +78,18 @@ def main(argv=None):
             audit_dir = a.report_dir or a.state_dir / ("audit-" + default + "-" + sources[default].signature[:20])
             print(f"[审听报告] {audit_dir.resolve()}", flush=True)
         print(f"[数据] {sources[default].path}\n[索引及标记] {a.state_dir}", flush=True)
+        if a.export_triage:
+            from data_studio.triage import TriageStore
+            from data_studio.triage_export import export
+            source = sources[default]
+            export(source, TriageStore(a.triage, source, a.state_dir), a.export_triage)
+            return
         if a.index_only:
             from data_studio.indexer import Catalog
+            if a.triage:
+                from data_studio.triage import TriageStore
+                report = TriageStore(a.triage, sources[default], a.state_dir)
+                print("[三分类]", report.status["counts"], flush=True)
             if a.edges:
                 from data_studio.edge_store import EdgeStore
                 EdgeStore(a.edges, sources[default])
@@ -107,7 +124,7 @@ def main(argv=None):
         if a.live_edges:
             print(f"[首尾复核] 跟踪 {a.live_edges.resolve() / 'blocks'} 中的完整分片", flush=True)
         app = create_app(sources, default, a.state_dir, a.workers, key, warnings, audit_dir,
-                         edges=a.edges, live_edges=a.live_edges, zero_asr=a.zero_asr)
+                         edges=a.edges, live_edges=a.live_edges, zero_asr=a.zero_asr, triage=a.triage)
         addr = f"[{a.host}]" if ":" in a.host else a.host
         if a.host in ("0.0.0.0", "::"):
             addr = "服务器IP"

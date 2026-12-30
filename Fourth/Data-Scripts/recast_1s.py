@@ -193,6 +193,22 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     if frames <= 0 or rate <= 0:
         raise ValueError("empty or invalid audio")
     duration = frames * 1000 / rate
+    # A triaged row still points at the original WAV. Bound the grid before
+    # applying tail punctuation and scheduling, even with --tail-policy keep.
+    if "edge_triage" in record:
+        decision = record["edge_triage"]
+        if (not isinstance(decision, dict) or decision.get("bucket") != "usable"
+                or decision.get("action") not in ("keep", "trim_tail")):
+            raise ValueError("三分类结果中仅可用录音能进入训练")
+        if decision["action"] == "trim_tail":
+            lo, hi = decision["keep_audio_ms"]
+            stamps = record["timestamps"]
+            if (lo != 0 or type(hi) not in (int, float) or not 0 < hi <= duration
+                    or not stamps or decision["keep_blocks"] != len(stamps)
+                    or hi != max(t["end_ms"] for t in stamps)):
+                raise ValueError("去尾的训练区间与标注或原音频不匹配")
+            frames = end_frame(hi, frames, rate)
+            duration = hi
     units, stats = prepare_units(record, duration, chunk_ms=1000, short_ms=0, release_on="source-segment")
     if use_spans:
         units = span_units(units, stats)
@@ -248,7 +264,7 @@ def recast_record(record, root, args, *, schedule=None, sidecar=None, span_first
     events.sort(key=lambda event: event["turn"])
     events.append({"turn": n, "kind": "annotation_end" if open_end else "audio_end"})
     meta = row["recast"] = dict(source_audio=str(path), chunk_ms=1000, merged_units=0, events=events)
-    if args.tail_policy != "keep":
+    if args.tail_policy != "keep" or frames != info.frames:
         meta.update(source_frames=info.frames, supervised_frames=frames, terminal_period_removed=stripped)
     if args.continuation_gap_ms is not None:
         meta.update(internal_periods_removed=edits["internal_periods_removed"],

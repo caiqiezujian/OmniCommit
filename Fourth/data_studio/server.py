@@ -46,7 +46,7 @@ class Mark(BaseModel):
 
 
 def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit, seed=None,
-           audit="", edge="", zero=""):
+           audit="", edge="", zero="", bucket="", trimmed=False):
     options = list(filter(None, flags.split(",")))
     if any(f not in FILTERS for f in options):
         raise HTTPException(400, "未知筛选条件")
@@ -54,6 +54,19 @@ def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit
     table, order = "clips c", "c.id"
     if audit and audit not in TOPICS:
         raise HTTPException(400, "未知审听类别")
+    # The millions of rows outside the candidate lists have no decision entry.
+    # Page the two small groups directly by their compound index.
+    if trimmed:
+        table = "triage.decisions h CROSS JOIN clips c ON c.id=h.clip_id"
+        order = "h.clip_id"
+        tests.append("h.trimmed=1")
+    elif bucket == "usable":
+        tests.append("NOT EXISTS(SELECT 1 FROM triage.decisions d WHERE d.clip_id=c.id AND d.bucket!='usable')")
+    elif bucket:
+        table = "triage.decisions h CROSS JOIN clips c ON c.id=h.clip_id"
+        order = "h.clip_id"
+        tests.append("h.bucket=?")
+        values.append(bucket)
     # Seek the sparse switch set first. Additional filters intersect by recording.
     for topic, name in ((zero, "zero_asr.hits"), (edge, "edge_asr.hits"), (audit, "audit_hits")):
         if not topic:
@@ -97,7 +110,9 @@ def search(db, *, q, flags, grade, status, lang, cursor, reverse, shuffle, limit
             where.append(order + direction + "?")
             params.append(start)
         clause = " AND ".join(where) or "1"
-        sql = (f"SELECT {COLUMNS}, (SELECT label FROM reviews r WHERE r.id=c.id "
+        tag = (", EXISTS(SELECT 1 FROM triage.decisions d WHERE d.clip_id=c.id AND d.trimmed=1) AS trimmed"
+               if bucket else "")
+        sql = (f"SELECT {COLUMNS}{tag}, (SELECT label FROM reviews r WHERE r.id=c.id "
                f"ORDER BY label='ok', created DESC LIMIT 1) AS verdict "
                f"FROM {table} WHERE {clause} ORDER BY {order} {ordering} LIMIT ?")
         return [dict(x) for x in db.execute(sql, (*params, size))]
@@ -142,7 +157,11 @@ def json_lines(file, errors):
 
 
 def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_dir=None,
-               edges=None, live_edges=None, zero_asr=None):
+               edges=None, live_edges=None, zero_asr=None, triage=None):
+    decisions = None
+    if triage:
+        from .triage import TriageStore
+        decisions = TriageStore(triage, sources[default], state_dir)
     store = EdgeStore(edges, sources[default]) if edges else None
     if live_edges:
         from .live_edges import LiveEdgeStore
@@ -210,6 +229,8 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             info["edges"] = store.status
         if switches and source == default:
             info["zero"] = switches.status
+        if decisions and source == default:
+            info["triage"] = decisions.status
         return info
 
     def edge_points(source, rec):
@@ -251,8 +272,15 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
         if not row:
             raise HTTPException(404, "未找到该录音，或当前行尚未完成索引")
         try:
-            return Recording(cat.source, dict(row))
-        except BAD_DATA as exc:
+            rec = Recording(cat.source, dict(row))
+            if decisions and source == default:
+                with rec.source.path.open("rb") as f:
+                    f.seek(rec.data["pos"])
+                    rec.triage = decisions.decision(rid, rec.data["path"], f.readline())
+                if rec.triage.get("trim"):
+                    rec.warning = (rec.warning + " 切分文本展示原录音，1s Recast 按去尾后的保留区间生成。").strip()
+            return rec
+        except (*BAD_DATA, sqlite3.Error) as exc:
             raise HTTPException(422, f"读取第 {rid} 行失败。{exc}") from exc
 
     @app.get("/")
@@ -278,8 +306,13 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
     def listing(source: str, q: str = Query("", max_length=256), flags: str = Query("", max_length=160),
                 grade: str = "", status: str = "", lang: str = "", cursor: int = Query(0, ge=0, le=2**63-1),
                 reverse: bool = False, shuffle: bool = False, limit: int = Query(36, ge=1, le=100),
-                seed: int | None = None, audit: str = "", edge: str = "", zero: str = ""):
+                seed: int | None = None, audit: str = "", edge: str = "", zero: str = "", bucket: str = "",
+                trimmed: bool = False):
         cat = get(source)
+        if bucket and (not decisions or source != default or bucket not in decisions.status["counts"]):
+            raise HTTPException(400, "未加载三分类结果或筛选类别无效")
+        if trimmed and bucket != "usable":
+            raise HTTPException(400, "仅可在可用录音中筛选去尾结果")
         if edge and (not store or source != default or edge not in EDGE_TOPICS):
             raise HTTPException(400, "未加载首尾复核结果或筛选类别无效")
         if zero and (not switches or source != default or zero not in switches.status["counts"]):
@@ -289,7 +322,8 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
         uri = cat.file.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=60)) as db:
             db.row_factory = sqlite3.Row
-            for topic, index, alias in ((edge, store, "edge_asr"), (zero, switches, "zero_asr")):
+            for topic, index, alias in ((edge, store, "edge_asr"), (zero, switches, "zero_asr"),
+                                        (bucket, decisions, "triage")):
                 if not topic:
                     continue
                 try:
@@ -299,7 +333,7 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
                     raise HTTPException(422, f"{alias} 复核索引不可用。{exc}") from exc
             return search(db, q=q, flags=flags, grade=grade, status=status, lang=lang,
                           cursor=cursor, reverse=reverse, shuffle=shuffle, limit=limit, seed=seed,
-                          audit=audit, edge=edge, zero=zero)
+                          audit=audit, edge=edge, zero=zero, bucket=bucket, trimmed=trimmed)
 
     @app.get("/api/{source}/audit-export")
     def export_points(source: str, audit: str, limit: int = Query(50000, ge=1, le=50000)):
@@ -317,6 +351,8 @@ def create_app(sources, default, state_dir, workers, key="", warnings=(), audit_
             info["edges"] = edge_points(source, rec)
         if switches and source == default:
             info["zero"] = zero_points(source, rec)
+        if rec.triage:
+            info["triage"] = rec.triage
         return info
 
     @app.get("/api/{source}/item/{rid}/recast")

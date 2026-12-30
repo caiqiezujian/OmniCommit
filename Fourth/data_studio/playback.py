@@ -155,6 +155,7 @@ def timeline(row, runs=()):
 class Recording:
     def __init__(self, source, data):
         self.source, self.data = source, data
+        self.triage = None
         self.row, self.old, self.meta, self.warning = evidence(source, data)
         self.tracks = tracks(source.audio_root, self.row, self.meta)
         self.primary = next((t for t in self.tracks if not t.error), self.tracks[0])
@@ -186,6 +187,9 @@ class Recording:
         try:
             if self.primary.error:
                 raise ValueError("音频不可用，无法按实际采样点计算 1 秒标签")
+            if not previous and self.triage and self.triage.get("trim"):
+                from .triage_export import apply_decision
+                source = apply_decision(source, self.triage, self.data["id"])
             # Use the same time base for both sets of labels. Listening to another
             # stem does not change the clock or the training reference.
             field = ({"audios": [self.primary.path]} if "audios" in source

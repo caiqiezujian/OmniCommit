@@ -4,6 +4,7 @@ import {ArrowRight, ChartNoAxesColumn, ClipboardCheck, Database, Headphones, Key
 import {Dialog, emptyFilters, Icon, Notice, Select, useResource, request} from "./lib";
 import {Library, Overview, Reviews} from "./Library";
 import {Session} from "./Session";
+import {Triage} from "./Triage";
 
 const pages=[["desk","审听工作台",Headphones],["stats","数据概览",ChartNoAxesColumn],["reviews","复核记录",ClipboardCheck]];
 const shortcuts=[["播放 / 暂停","Space"],["切换片段","↑ ↓"],["前后移动 1 秒","← →"],
@@ -25,12 +26,12 @@ function Help({close}) {
   </Dialog>;
 }
 
-function Work({config,src,setSrc}){
+function Work({config,src,setSrc,initialId,back}){
   const [tab,setTab]=useState("desk");
   const [help,setHelp]=useState(false);
   const [mobile,setMobile]=useState(false);
   const [focus,setFocus]=useState(null);
-  const [filters,setFilterValues]=useState(emptyFilters);
+  const [filters,setFilterValues]=useState(initialId?{...emptyFilters,q:String(initialId)}:emptyFilters);
   const [page,setPage]=useState(initialPage);
   const [active,setActive]=useState(null);
   const [mode,changeMode]=useState("segments");
@@ -147,7 +148,7 @@ function Work({config,src,setSrc}){
   };
   const sources=Object.fromEntries(config.sources.map(x=>[x.key,x.title]));
   return <div className="app">
-    <header className="mast">
+    <header className={back?"mast tr-advanced":"mast"}>
       <div className="identity"><img src="/static/mark.svg" width="36" height="36" alt=""/>
         <div>OmniCommit<small>DATA STUDIO</small></div>
       </div>
@@ -156,6 +157,7 @@ function Work({config,src,setSrc}){
           aria-label={title} onClick={()=>{setTab(key);setMobile(false)}}><Glyph size={17}/><span>{title}</span></button>)}
       </nav>
       <div className="grow"/>
+      {back&&<button className="light" aria-label="返回简洁模式" onClick={back}>返回<span>简洁模式</span></button>}
       <div className="source-state">
         <span className={"status-led "+(info?.error?"red":info?.done?"green":"amber")}
           title={info?.error|| (info?.done?"数据就绪":"索引中")}/>
@@ -198,6 +200,11 @@ function App(){
   const [src,setSrc]=useState("");
   if(!config)return <Notice error={error} loading>正在连接审听工作台…</Notice>;
   const key=src||config.default;
+  const info=config.sources.find(x=>x.key===config.default);
+  if(info?.triage?.available)return <Triage info={info}>
+    {(id,back)=><Work key={key} config={config} src={key} setSrc={setSrc}
+      initialId={key===config.default?id:null} back={()=>{setSrc("");back()}}/>}
+  </Triage>;
   return <Work key={key} config={config} src={key} setSrc={setSrc}/>;
 }
 createRoot(document.getElementById("root")).render(<App/>);

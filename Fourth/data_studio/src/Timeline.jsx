@@ -31,7 +31,7 @@ function draw(canvas,buf,ms){
     g.fillRect(x,(height-h)/2,Math.min(2,width/bars*.68),h);
   }
 }
-const Wave=memo(function Wave({buf,ms}) {
+export const Wave=memo(function Wave({buf,ms}) {
   const canvas=useRef(null);
   useLayoutEffect(()=>{
     if(!buf)return;

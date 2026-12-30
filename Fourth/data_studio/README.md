@@ -1,5 +1,45 @@
 # OmniCommit Data Studio
 
+## 三分类审听与导出
+
+在八卡服务器宿主机更新代码，进入已有的 Docker 容器。无需重新推理。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb bash
+~~~
+
+在容器里启动简洁页面。若 8877 已被旧网站占用，先在旧网站的终端按 Ctrl+C。
+
+~~~bash
+python3 -u data_studio/run.py --triage --host 0.0.0.0 --port 8877
+~~~
+
+在可信内网使用终端打印的链接，替换服务器 IP 并保留 `#key=...`。点击分类可切换录音，支持按原始行号搜索、随机抽听和逐段播放。「可用」里勾选「仅看去尾」，默认播放到保留终点，也可单独听去掉的部分。展开「查看识别文本」可查看已有识别。详细模式可看 1 秒重铸，去尾项按保留区间预览。
+
+另开宿主机终端执行导出。网站和导出共用相同的原始数据与复核结果，可独立运行。
+
+~~~bash
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u data_studio/run.py --triage --export-triage datasets/1224/triage
+~~~
+
+导出目录必须是新目录，预留一份全量时间戳清单的磁盘空间。每 5 万行打印进度，完成后一次性发布文件。每条原始记录按行号只属于一类，同一录音行命中多处仅计一次。
+
+| 输出文件 | 规则 |
+| --- | --- |
+| `usable.jsonl` | 没有进入二次复核的记录、复核保留项、去掉最后一个外层时间戳块后可用的记录。未进入复核仅表示本轮未排除 |
+| `filtered.jsonl` | 首尾复核建议整条排除，或有 0 ms 换语种疑似切早、切晚或未完成检查。整条排除优先 |
+| `review.jsonl` | 首尾二次复核仍存疑，或复跑记录按偏移量检查发现无法安全生成去尾前缀。保留完整标注供人工复核 |
+| `summary.json` | 三类数量与总数，`trimmed` 已包含在 `counts.usable` 中 |
+
+默认使用 `datasets/1224/bc_parallel_switch/final/timestamped.jsonl`，并读取 `datasets/1224/timestamp_audit` 下的 `edge_recheck/report` 与 `zero_asr` 全量结果。更换目录可用 `--root 路径/bc_parallel_switch --triage 路径/timestamp_audit`。仅有 0 ms 证据不足或方向不明时沿用首尾结论。网站人工标记独立保存，不影响自动分类。
+
+三份 JSONL 含时间戳原始字段。首尾候选和 0 ms 排除项增加 `edge_triage`，记录原行号和原因。去尾样本同步缩短正文、`output.segments` 和 `timestamps`，在 `edge_triage.keep_audio_ms` 中记录训练区间，原 WAV 不变。只把 `usable.jsonl` 作为新版 `Data-Scripts/build_full_sft.py` 的主时间戳输入，或交给新版 `Data-Scripts/recast_1s.py`。旧脚本可能仍读取被去掉的音频。导出后行号已改变，依赖旧行号的标点等侧表需要重新关联。
+
+## 常规审听
+
 在同一张波形上听切分、核对说话人和语种、逐秒检查 `WAIT` 与 `DIRECT`。直接打开八卡首批对齐分片，或读取完整的 `timestamped.jsonl`。只读访问音频和标注，复核记录另存。页面和依赖已打包，无需启动模型、GPU 或 Node 服务。
 
 ![1s Recast 审听界面，展示第九轮的换语种等待](preview.png)
