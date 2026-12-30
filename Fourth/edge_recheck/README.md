@@ -54,3 +54,27 @@ python3 -u edge_recheck/run.py report --workers 32
 | review.jsonl | 仍需复核，包括读取和模型失败 |
 
 每条建议含原始时间戳行号 line、audio、原始行摘要 source_sha256、ITN 对照及判定原因。复跑项另存 second 和 alignment。后续构建训练数据时需要同时应用保留区间和保留块数，并重新做 1 秒 recast。本流程不会直接修改任何训练集。
+
+## 离线统计待复核录音中的数字差异
+
+在八卡服务器宿主机执行以下命令。已保存的两轮识别结果足够完成统计，不读取 WAV、不调用模型，也不改变三类清单。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/number_audit.py --workers 32 --examples 3
+~~~
+
+默认优先读取 `datasets/1224/triage/review.jsonl` 和同目录的汇总，按原行号、音频、原因关联 `datasets/1224/timestamp_audit/edge_recheck/report` 中的识别证据。若尚未导出，脚本按网站三分类规则临时建立索引，使用同一批首尾、0 ms 结果和全量时间戳，排除已过滤的录音并纳入无法安全去尾的录音。网站的手动标记不参与自动分类。使用其他目录时可传 `--audit-dir` 和 `--triage-dir`。仅需查看首尾复核报告本身时才用 `--edge-only`，其统计范围与网站不同。
+
+每个原始行号只计一次。开头数字疑点取首轮开头，其余优先取末尾复跑。各轮的标注与 ASR 取自相同窗口。复跑失败单列。逐块 ITN 和保留原空格拼回再做 ITN 两种结果都会记录。例如标注分为「三百」「五十元」，ASR 为「350元」，拼回后可以检查数字差异是否消失。归一化相同不能保证音频一定正确。
+
+输出写入 `datasets/1224/timestamp_audit/review_numbers/`。再次运行请用 `--output-dir` 指定新目录。
+
+| 文件 | 用途 |
+|---|---|
+| report.md | 中文报告，含分语种主类型、数字表达形式和原判定原因。主类型互斥，表达形式可重叠 |
+| summary.json | 全部统计，by_language 为分语种统计，form_issues 为表达形式与主类型的交叉计数 |
+| examples.md 和 examples.jsonl | 同一批对照案例，含原行号、原始切分和各轮识别。按语种与类型稳定抽样，每组最多 3 条，可用 --examples 调整。JSONL 中 selected_for 标明入选的组 |
+| share.zip | 以上四个文件。没有音频和音频路径，仍含原文和识别文本，分享前请检查敏感信息 |
