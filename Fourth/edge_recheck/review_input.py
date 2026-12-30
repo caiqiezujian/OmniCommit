@@ -67,7 +67,7 @@ def _evidence(report, summary, action):
         ) from exc
 
 
-def _exported(path, total):
+def _exported(path, total, include_export=False):
     previous = 0
     with path.open("rb", buffering=1 << 20) as f:
         for i, raw in enumerate(f, 1):
@@ -84,7 +84,10 @@ def _exported(path, total):
                     or not isinstance(meta["explanation"], str)
                 ):
                     raise ValueError
-                yield n, dict(meta, audio=audio_name(row))
+                data = dict(meta, audio=audio_name(row))
+                if include_export:
+                    data["_review_raw"] = raw
+                yield n, data
                 previous = n
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise ValueError(
@@ -172,6 +175,8 @@ def _join(audit, report, summary, refs, expected):
                 or row["explanation"] != meta["explanation"]
             ):
                 raise ValueError(f"源第 {n} 行待复核原因与首尾报告不匹配")
+            if "_review_raw" in meta:
+                row["_review_raw"] = meta["_review_raw"]
             seen += 1
             yield row
         if seen != expected:
@@ -185,7 +190,7 @@ def _join(audit, report, summary, refs, expected):
 
 
 def open_reviews(
-    audit_dir: Path, triage_dir: Path | None = None, *, edge_only: bool = False
+    audit_dir: Path, triage_dir: Path | None = None, *, edge_only: bool = False, include_export: bool = False
 ) -> tuple[dict, Iterator[dict]]:
     """Prefer the published review set. Never silently broaden it to all edge cases."""
     audit = Path(audit_dir).resolve()
@@ -213,7 +218,7 @@ def open_reviews(
             > s["counts"]["review"] + s["counts"]["trim_tail"] - t["trimmed"]
         ):
             raise ValueError("三类导出与首尾复核报告的来源或数量不匹配")
-        refs = _exported(path, s["total"])
+        refs = _exported(path, s["total"], include_export)
         info.update(
             mode="triage",
             total=t["counts"]["review"],

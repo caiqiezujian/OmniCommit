@@ -78,3 +78,40 @@ docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
 | summary.json | 全部统计，by_language 为分语种统计，form_issues 为表达形式与主类型的交叉计数 |
 | examples.md 和 examples.jsonl | 同一批对照案例，含原行号、原始切分和各轮识别。按语种与类型稳定抽样，每组最多 3 条，可用 --examples 调整。JSONL 中 selected_for 标明入选的组 |
 | share.zip | 以上四个文件。没有音频和音频路径，仍含原文和识别文本，分享前请检查敏感信息 |
+
+## 用保存的转录重判 105,398 条待复核录音
+
+在服务器宿主机执行以下命令。输入是 `datasets/1224/triage/review.jsonl`、三分类汇总和原 `timestamp_audit/edge_recheck/report/` 下的逐行证据。脚本沿用数字统计脚本的关联规则。没有新推理，不会改写旧清单、网站索引、训练集或 WAV。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/rejudge.py \
+  --workers 32 --expect-rows 105398 --examples 3 --export-timestamps
+head -n 80 Fourth/datasets/1224/timestamp_audit/review_rejudge/report.md
+~~~
+
+默认目录为 `datasets/1224/timestamp_audit/review_rejudge/`。重复运行时用 `--output-dir` 指定新目录。处理其他批次请设置对应的 `--expect-rows`，可用 `--triage-dir` 和 `--audit-dir` 指定两个输入目录。省略 `--export-timestamps` 时只输出判定和报告。若尚未导出三类清单，也可省略该选项，按网站规则取得待复核录音。
+
+### 如何判定
+
+1. 比较专用 ITN 保留数值、符号、百分比、币种和编号。合并复跑语义块时保留原空格。中文支持词汇中的“一”、时间、分数、部分数字范围和逐位读法。日语支持常见数量、时间和分数。韩语支持带量词的固有数词、汉字数词、数量级、时刻和分数。英语补充序数、日期、时刻、金额及数量级，德法西意葡俄阿等语种补充部分常见读法。存在多种解释的数字仍可能需要人工判断。
+2. 首轮开头、首轮末尾和末尾复跑均对照各自窗口。开头和末尾分别从最外沿检查。首轮内侧超窗时，只允许覆盖范围内的文字从外沿连续匹配。端点稳定、数字一致、按词或字符计的相似度至少 90% 时，允许窗口内部最多两个指定虚词或犹豫词的增删。数字相同仍需核对正文。
+3. 只有缺少明确的开头前缀、剩余正文完全匹配且证据充分时才建议整条过滤。数字冲突、边界替换、转录失败、语种冲突、末块混合、时间重叠或两轮证据矛盾等保留复核。
+4. 去尾需要两个不同窗口都缺少同一后缀，缺失前的文字能对上，只影响一个外层语义块，且能核验上一块结束时间与原标注。若明确缺失跨块、没有可保留块或保留标注跨度不足 3000 毫秒（可用 `--min-keep-ms` 调整），建议整条过滤。若重建失败则继续复核。两次 ASR 仍可能重复同一错误，建议先抽查。
+
+### 查看结果
+
+根目录下四份 JSONL 保存判定、原始行号和证据。带 `--export-timestamps` 时，另在 `timestamps/` 下写出同名的四份时间戳子集，合计应为输入的 105,398 条，每条只出现一次。
+
+| 时间戳子集 | 含义 |
+|---|---|
+| `timestamps/keep.jsonl` | 建议完整保留，正文维持原标注 |
+| `timestamps/trim_tail.jsonl` | 已在副本中同步去掉最后一个外层块，更新 messages、output、timestamps 及 edge_triage.keep_audio_ms |
+| `timestamps/drop.jsonl` | 建议整条过滤，保留原始标注供抽查 |
+| `timestamps/review.jsonl` | 仍有疑问，暂不入训 |
+
+这四份仅覆盖原待复核子集。抽查后可将前两份作为原可用集的增量，后续使用支持 `edge_triage.keep_audio_ms` 的 recast。不要把根目录的判定文件交给 SFT。
+
+报告 `report.md` 与 `summary.json` 含四类数量、按语种分布、原原因与新去向、数字差异消除情况。`examples.md` 和 `examples.jsonl` 按动作、语种及最终原因抽样，包含原行号和转录对照。仅看终端时可以直接复制上方命令显示的报告内容。
