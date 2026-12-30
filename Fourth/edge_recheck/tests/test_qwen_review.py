@@ -217,6 +217,59 @@ def test_pipeline(tmp_path, monkeypatch):
     assert orjson.loads((target / "trim_tail.jsonl").read_bytes())["final_line"] == 399
     assert (target / "qwen/report.md").exists()
     assert all(p.read_bytes() == b for p, b in before.items())
+
+    # The same signed answers can publish a second output with an independent
+    # batch. No inference, no duplicate tail trimming, no changes to the old files.
+    paired = tmp_path / "1230" / "new_data"
+    paired.mkdir(parents=True)
+    combined = paired.parent / "timestamp_final"
+    extra = ["--paired-dir", str(paired)]
+    with pytest.raises(SystemExit):
+        cli.main([*finish, *extra])
+    combined_args = [*args[:-1], str(combined), *extra]
+    with pytest.raises(SystemExit):
+        cli.main(combined_args)
+    pair = {
+        "id": "001",
+        "audio": "new.wav",
+        "source_audio": "original.wav",
+        "text": "新测试",
+        "duration_ms": 2000,
+        "audio_sha256": "1" * 64,
+    }
+    stamp = sample_row(pair["audio"], [(pair["text"], 0, 1900, "zh", "spk1")])
+    stamp.update(id=pair["id"], audio_sha256=pair["audio_sha256"])
+    (paired / "timestamped.jsonl").write_bytes(dump(stamp))
+    (paired / "pairs.jsonl").write_bytes(dump(pair))
+    stats = paired / "align_summary.json"
+    stats.write_bytes(dump({"total": 2, "passed": 2, "review": 0, "phrases": 2}))
+    with pytest.raises(SystemExit):
+        cli.main(combined_args)
+    assert not combined.exists()
+    stats.write_bytes(dump({"total": 1, "passed": 1, "review": 0, "phrases": 1}))
+    result = cli.main(combined_args)
+    assert result["total"] == 701
+    assert result["counts"] == dict(summary["counts"], usable=697)
+    assert result["stages"] == summary["stages"]
+    assert result["paired_speech"]["first_line"] == 697
+    assert result["paired_speech"]["last_line"] == 697
+    assert "1230/new_data" in (combined / "report.md").read_text(encoding="utf8")
+    output = (combined / "timestamped.jsonl").read_bytes().splitlines()
+    assert output[:-1] == rows
+    added = orjson.loads(output[-1])
+    decision = added.pop("edge_triage")
+    assert (decision["bucket"], decision["action"], decision["reason"]) == (
+        "usable",
+        "keep",
+        "edge_asr_direct_pass",
+    )
+    assert added == dict(stamp, source_batch="1230/new_data", source_batch_line=1)
+    assert (combined / "trim_tail.jsonl").read_bytes() == (
+        target / "trim_tail.jsonl"
+    ).read_bytes()
+    assert (model / "calls.txt").read_text() == "x" * 7
+    with pytest.raises(SystemExit):
+        cli.main(combined_args)
     answer = next((work / "answers").glob("*.jsonl"))
     answer.write_bytes(answer.read_bytes() + b"\n")
     with pytest.raises(SystemExit):

@@ -243,12 +243,13 @@ def finish(args, manifest, answers, model):
                 f"[Qwen 重判] {dict(summary['counts'])}，开始合并三轮可用时间戳",
                 flush=True,
             )
-            summary = merge(triage, root, report, stage)
+            summary = merge(triage, root, report, stage, paired_dir=args.paired_dir)
         if _identity(root) != manifest["files"]:
             raise ValueError("发布期间上轮清单有变化")
     if args.final:
         print(
-            f"[最终清单] {out / 'timestamped.jsonl'}，去尾索引 {out / 'trim_tail.jsonl'}，报告 {out / 'report.md'}"
+            f"[最终清单] 共 {summary['counts']['usable']:,} 条，含去尾 {summary['counts']['trimmed']:,} 条。"
+            f"{out / 'timestamped.jsonl'}，去尾索引 {out / 'trim_tail.jsonl'}，报告 {out / 'report.md'}"
         )
         return summary
     print(

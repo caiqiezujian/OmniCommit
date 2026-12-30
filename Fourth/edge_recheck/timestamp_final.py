@@ -1,4 +1,4 @@
-"""Stream the three disjoint decisions in original source order, without touching WAVs."""
+"""Publish three rounds of decisions, then optionally append newly aligned recordings."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from data_studio.triage import BUCKETS
 from data_studio.triage_export import retained_record
 from fourth_asr.timestamped_source import parse_record
 
+from .paired_batch import FILES as PAIRED_FILES
+from .paired_batch import PairedBatch
 from .rejudge_report import ACTIONS, _counts
 from .review_input import _summary
 
@@ -27,7 +29,7 @@ _BUCKET = {
 _BUFFER = 4 << 20
 
 
-def _snapshot(triage, rejudge, qwen):
+def _snapshot(triage, rejudge, qwen, paired_dir):
     paths = [folder / "summary.json" for folder in (triage, rejudge, qwen)]
     paths.extend(triage / f"{key}.jsonl" for key in BUCKETS)
     paths.extend(
@@ -35,6 +37,8 @@ def _snapshot(triage, rejudge, qwen):
         for folder in (rejudge, qwen)
         for key in ACTIONS
     )
+    if paired_dir:
+        paths.extend(paired_dir / name for name in PAIRED_FILES)
     return [fingerprint(path) for path in paths]
 
 
@@ -181,7 +185,7 @@ def _trimmed(n, final_line, row, stage):
     }
 
 
-def _write(stack, triage, rejudge, qwen, output, summary, counts):
+def _write(stack, triage, rejudge, qwen, output, summary, counts, paired):
     later = {
         stage: _marked(stack, root / "timestamps", counts[stage])
         for stage, root in (("rejudge", rejudge), ("qwen", qwen))
@@ -203,8 +207,11 @@ def _write(stack, triage, rejudge, qwen, output, summary, counts):
         bucket = _BUCKET[action]
         totals[bucket] += 1
         if bucket == "usable":
-            if not row.get("timestamps") or not audio_name(row):
+            if not row.get("timestamps"):
                 raise ValueError(f"原始第 {n} 行缺少音频或时间戳")
+            path = audio_name(row)
+            if paired:
+                paired.check_base(path, row, n)
             if action == "trim_tail":
                 info = _trimmed(n, totals["usable"], row, stage)
                 index.write(orjson.dumps(info, option=orjson.OPT_APPEND_NEWLINE))
@@ -226,13 +233,16 @@ def _write(stack, triage, rejudge, qwen, output, summary, counts):
         or totals["usable"] + totals["filtered"] + totals["review"] != total
     ):
         raise ValueError("最终总数或去尾数量不符")
+    # Append only after the original counts and all trim index positions are final.
+    if paired:
+        paired.append(result, totals)
     return totals
 
 
 def _report(output, summary):
     t = summary["counts"]
     lines = [
-        "# 首尾清洗后的最终时间戳",
+        "# 最终时间戳",
         "",
         f"源清单共 {summary['total']:,} 条。最终写入 {t['usable']:,} 条，其中完整保留 {t['usable'] - t['trimmed']:,} 条、去尾 {t['trimmed']:,} 条。过滤 {t['filtered']:,} 条，待复核 {t['review']:,} 条。过滤和待复核均未写入。",
         "",
@@ -252,23 +262,36 @@ def _report(output, summary):
             "Qwen 仅复核文本，建议和样例见 qwen/report.md 和 qwen/examples.md。",
         ]
     )
+    if batch := summary.get("paired_speech"):
+        lines.extend(
+            [
+                "",
+                "## 追加的单人中文录音",
+                "",
+                f"旧清单可用 {batch['first_line'] - 1:,} 条，去尾索引保持不变。新批次追加 {batch['added']:,} 条，在最终清单的第 {batch['first_line']:,}～{batch['last_line']:,} 行。",
+                f"来源为 {batch['input']}。source_batch 为 {batch['source_batch']}，source_batch_line 是该文件从 1 开始的行号。",
+                "本批对齐成功的录音按首尾 ASR 复核通过处理，全部整条保留，不再调用 ASR。标记为 edge_asr_direct_pass。",
+                f"本批切分待复核和对齐待复核的录音另存于原工作目录，均未计入合并总数。其中对齐待复核 {batch['align_review']:,} 条。",
+            ]
+        )
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     (output / "summary.json").write_bytes(
         orjson.dumps(summary, option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE)
     )
 
 
-def merge(triage, rejudge, qwen, output):
+def merge(triage, rejudge, qwen, output, *, paired_dir=None):
     """Write into the caller's private staging directory. Publish only after all checks."""
-    before = _snapshot(triage, rejudge, qwen)
+    before = _snapshot(triage, rejudge, qwen, paired_dir)
     try:
         base = _summary(triage, BUCKETS)
         rules = _counts_for(rejudge, base["counts"]["review"])
         model = _counts_for(qwen, rules["review"], model=True)
         counts = {"triage": _counts(), "rejudge": rules, "qwen": model}
         with ExitStack() as stack:
-            totals = _write(stack, triage, rejudge, qwen, output, base, counts)
-        if before != _snapshot(triage, rejudge, qwen):
+            paired = PairedBatch(paired_dir, stack, output) if paired_dir else None
+            totals = _write(stack, triage, rejudge, qwen, output, base, counts, paired)
+        if before != _snapshot(triage, rejudge, qwen, paired_dir):
             raise ValueError("合并期间有上游文件发生变动")
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         raise ValueError(f"合并清单结构或去尾标记无效。{exc}") from exc
@@ -278,5 +301,8 @@ def merge(triage, rejudge, qwen, output):
         "counts": totals,
         "stages": counts,
     }
+    if paired:
+        summary["paired_speech"] = paired.summary
+        summary["total"] += paired.summary["added"]
     _report(output, summary)
     return summary

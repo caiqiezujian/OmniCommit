@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import wave
 from pathlib import Path
@@ -18,6 +19,7 @@ from data_studio.tests.sample import dump, sample_row
 from data_studio.triage_export import apply_decision
 from edge_recheck.timestamp_final import merge
 from fourth_asr.chunk_refs import decode_chunk_ref
+from paired_speech import align
 
 
 def _read(path):
@@ -219,3 +221,133 @@ def test_mixed_annotation_even_if_audio_and_line_match(batch):
     path.write_bytes(dump(row))
     with pytest.raises(ValueError):
         merge(*batch)
+
+
+@pytest.fixture
+def paired(tmp_path):
+    root = tmp_path / "1230" / "new_data"
+    root.mkdir(parents=True)
+    parts = ["欢迎使用", " Ascend P2。"]
+    pairs, segmented, predictions = [], [], []
+    for i in range(4):
+        wav = root / ("same.wav" if i == 0 else f"{i}.wav")
+        with wave.open(str(wav), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+            audio.writeframes(bytes([i, 25]) * 48000)
+        pair = {
+            "id": str(i),
+            "audio": str(wav),
+            "text": "".join(parts),
+            "audio_sha256": hashlib.sha256(wav.read_bytes()).hexdigest(),
+            "source_text_path": str(wav.with_suffix(".txt")),
+            "source_audio": str(tmp_path / "original" / wav.name),
+            "duration_ms": 3000,
+        }
+        pairs.append(pair)
+        if i == 1:  # failed segmentation
+            continue
+        row = dict(pair, segments=parts)
+        segmented.append(row)
+        if i == 2:
+            predictions.append(dict(row, reason="alignment_failed"))
+        else:
+            predictions.append(
+                align._timestamp(
+                    row,
+                    3000,
+                    (
+                        [(0, 920), (960, 2910)],
+                        {"valid": True, "zero_words": 0, "max_move_ms": 0},
+                    ),
+                )
+            )
+    (root / "pairs.jsonl").write_bytes(b"".join(map(dump, pairs)))
+    checkpoint = root / "batch.json"
+    checkpoint.write_bytes(dump(predictions))
+    align._publish(root, [(checkpoint, segmented)])
+    return root
+
+
+def test_paired_after_all_three_trim_stages(batch, paired, tmp_path):
+    merge(*batch)
+    old = batch[-1]
+    out = tmp_path / "combined"
+    out.mkdir()
+    summary = merge(*batch[:-1], out, paired_dir=paired)
+    assert summary["counts"] == {"usable": 10, "filtered": 3, "review": 1, "trimmed": 3}
+    assert summary["total"] == 14
+    assert summary["paired_speech"] == {
+        "source_batch": "1230/new_data",
+        "input": str(paired / "timestamped.jsonl"),
+        "added": 2,
+        "edge_policy": "edge_asr_direct_pass",
+        "align_review": 1,
+        "first_line": 9,
+        "last_line": 10,
+    }
+    assert (out / "trim_tail.jsonl").read_bytes() == (
+        old / "trim_tail.jsonl"
+    ).read_bytes()
+    assert (
+        (out / "timestamped.jsonl")
+        .read_bytes()
+        .startswith((old / "timestamped.jsonl").read_bytes())
+    )
+    new = _read(out / "timestamped.jsonl")[8:]
+    assert [r["id"] for r in new] == ["0", "3"]
+    original = _read(paired / "timestamped.jsonl")
+    for i, row in enumerate(new, 1):
+        meta = row["edge_triage"]
+        assert meta["stage"] == "paired_speech" and meta["source_line"] == i
+        assert meta["bucket"] == "usable" and meta["action"] == "keep"
+        assert meta["reason"] == "edge_asr_direct_pass"
+        assert meta["trimmed"] is False and "keep_audio_ms" not in meta
+        assert row == dict(
+            original[i - 1],
+            source_batch="1230/new_data",
+            source_batch_line=i,
+            edge_triage=meta,
+        )
+    opts = SimpleNamespace(
+        tail_policy="keep", continuation_gap_ms=300, number_format="normalized"
+    )
+    train, _, _ = recast_record(new[0], out, opts)
+    assert len(train["audios"]) == 3
+    assert decode_chunk_ref(train["audios"][-1])["end"] == 3.0
+    assert "Ascend P2" in str(train["messages"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["path", "original", "digest", "duplicate", "text", "order", "marked", "duration"],
+)
+def test_reject_paired_conflict(batch, paired, case):
+    stamps = _read(paired / "timestamped.jsonl")
+    pairs = _read(paired / "pairs.jsonl")
+    usable = _read(batch[0] / "usable.jsonl")
+    if case == "path":
+        usable[0]["audios"] = stamps[0]["audios"]
+    elif case == "original":
+        pairs[0]["source_audio"] = usable[0]["audios"][0]
+    elif case == "digest":
+        usable[0]["audio_sha256"] = stamps[0]["audio_sha256"]
+    elif case == "duplicate":
+        stamps[-1]["audio_sha256"] = pairs[-1]["audio_sha256"] = pairs[0][
+            "audio_sha256"
+        ]
+    elif case == "text":
+        pairs[0]["text"] = "被改写的正文"
+    elif case == "order":
+        stamps.reverse()
+    elif case == "marked":
+        stamps[0]["edge_triage"] = {"action": "trim_tail"}
+    else:
+        pairs[0]["duration_ms"] = 2000
+    for path, rows in [
+        (paired / "timestamped.jsonl", stamps),
+        (paired / "pairs.jsonl", pairs),
+        (batch[0] / "usable.jsonl", usable),
+    ]:
+        path.write_bytes(b"".join(map(dump, rows)))
+    with pytest.raises(ValueError, match="新批次"):
+        merge(*batch, paired_dir=paired)

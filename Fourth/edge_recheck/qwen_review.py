@@ -210,6 +210,11 @@ def main(argv=None):
     )
     c.add_argument("--triage-dir", type=Path, help="配合 --final 读取三分类清单")
     c.add_argument(
+        "--paired-dir",
+        type=Path,
+        help="配合 --final 追加 paired_speech 对齐成功的录音，首尾直接通过，批次标识取目录末两级",
+    )
+    c.add_argument(
         "--output-dir", type=Path, help="配合 --final 指定新目录，默认 timestamp_final"
     )
     for parser in (a, b, c):
@@ -238,8 +243,17 @@ def main(argv=None):
     if args.step == "finish":
         if args.final and args.pilot:
             p.error("--final 需要完整推理结果，不能与 --pilot 同用")
-        if not args.final and (args.triage_dir or args.output_dir):
-            p.error("--triage-dir 和 --output-dir 仅适用于 --final")
+        if not args.final and (args.triage_dir or args.output_dir or args.paired_dir):
+            p.error("--triage-dir、--output-dir 和 --paired-dir 仅适用于 --final")
+        if args.paired_dir:
+            from edge_recheck.paired_batch import FILES
+
+            args.paired_dir = args.paired_dir.expanduser().resolve()
+            for name in FILES:
+                if not (args.paired_dir / name).is_file():
+                    p.error(
+                        f"缺少 {args.paired_dir / name}，请指定已对齐的 paired_speech 工作目录"
+                    )
     if (
         not 1 <= getattr(args, "workers", 1) <= 128
         or getattr(args, "pilot_rows", 1) < 1

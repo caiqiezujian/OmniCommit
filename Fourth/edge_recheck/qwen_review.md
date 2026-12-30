@@ -1,6 +1,44 @@
 # Qwen 27B 文本复核和最终时间戳
 
-## 已经跑完 27B 的服务器
+## 合并 1224 清洗结果与 1230 单人新录音
+
+已经完成 27B 推理和 `paired_speech/run.py align` 时，在宿主机执行。旧版 `datasets/1224/timestamp_final` 可以保留，脚本直接复用已保存的回答和三轮清单，旧版输出不作为输入。
+
+~~~bash
+cd /data/yb/Code/OmniCommit
+git pull --ff-only origin main
+docker exec -it -w /data/yb/Code/OmniCommit/Fourth Subtitle_yb \
+  python3 -u edge_recheck/qwen_review.py finish --final --workers 32 \
+  --paired-dir datasets/1230/new_data \
+  --output-dir datasets/1230/timestamp_final
+cat Fourth/datasets/1230/timestamp_final/report.md
+~~~
+
+最终使用 `datasets/1230/timestamp_final/timestamped.jsonl`。原三轮可用数据在前，去尾区间及 `trim_tail.jsonl` 中的行号保持不变。请勿重复追加去尾索引、新批清单或另行重铸的训练行。
+
+新批只追加 `--paired-dir` 下的 `timestamped.jsonl`，按首尾 ASR 复核通过处理，整条保留。合并只用 CPU，不调用模型。切分和对齐待复核文件不参与合并。每条新增记录保留原始字段，另带以下标记。
+
+~~~json
+{
+  "source_batch": "1230/new_data",
+  "source_batch_line": 1,
+  "edge_triage": {
+    "source_line": 1,
+    "bucket": "usable",
+    "action": "keep",
+    "stage": "paired_speech",
+    "reason": "edge_asr_direct_pass",
+    "explanation": "本批次按首尾 ASR 复核通过处理，整条保留。",
+    "trimmed": false
+  }
+}
+~~~
+
+`source_batch` 取工作目录末两级。新录音的 `source_batch_line` 和 `edge_triage.source_line` 都是该批 `timestamped.jsonl` 中从 1 开始的行号，需配合批次标识使用。`summary.json` 的 `counts.usable` 包含新录音，`paired_speech` 单列追加数量、在最终文件中的起止行号和首尾处理策略。
+
+请保留新工作目录下的 `pairs.jsonl` 和 `align_summary.json`。脚本核对通过条数、短语数、录音路径、已保存的音频摘要、原文和时间戳。新批内部或与原可用数据的音频路径或已有摘要重复时会报错并停止发布。不会按文件名去重，也不会改动原批内部的重复路径。已有输出目录不会覆盖。
+
+## 仅合并 1224 三轮清洗结果
 
 本批已经完成推理，直接在八卡宿主机运行以下命令。即使旧版 `review_qwen/report` 已经生成，也不需要删除或移动任何结果。
 
@@ -55,7 +93,7 @@ head -n 80 /data/yb/Code/OmniCommit/Fourth/datasets/1224/timestamp_final/qwen/re
 2. 只对 `triage/review.jsonl` 中的 105,398 条使用 `timestamp_audit/review_rejudge/timestamps/` 的结果。其中 3,050 条保留，145 条已去尾，699 条过滤，101,504 条进入下一轮。
 3. 从 `timestamp_audit/review_qwen/answers/` 读取 101,504 条对应的已保存结果，执行新判定。只补入本轮 `keep` 与 `trim_tail`。旧版严格报告的 1,191 条和试跑样本均不会单独追加。
 
-三轮都按原始行号对齐。普通可用记录没有 `source_line` 时，利用首轮另外两份清单的行号还原其位置。务必保留原三份导出的行序，不能事先打乱。程序检查总数、子集顺序、复核记录的音频路径及标注内容。相同音频路径可以对应不同源行。清洗后行号已变化，旧版按行号建立的侧表不能直接套用。另行整理的单人新录音保持独立。
+三轮都按原始行号对齐。普通可用记录没有 `source_line` 时，利用首轮另外两份清单的行号还原其位置。务必保留原三份导出的行序，不能事先打乱。程序检查总数、子集顺序、复核记录的音频路径及标注内容。相同音频路径可以对应不同源行。清洗后行号已变化，旧版按行号建立的侧表不能直接套用。省略 `--paired-dir` 时不纳入新录音。
 
 ### Qwen 如何决定
 
