@@ -2,6 +2,8 @@
 
 在 `Fourth` 下运行。使用已经应用换语种标点的全量清单、两批单人术语 TTS、原有去人声 WAV 和 **mix 前**的旧热词训练集。沿用仓库的 1 秒重铸、口水词检查、分块及训练校验代码。无模型推理，不改动输入 JSONL 或 WAV。
 
+**从旧版升级**　等正在写同一目录的旧进程退出后更新代码，继续使用原来的 `--root`。若原来已经完成 clean，只需执行下方第 2、5、6 步。新版需要重读旧 train 一次，另建 `index/hints_v2.sqlite3`。prepare、build、clean 已完成的分片可以复用。旧版的干预词清单、混合结果和缓存均保留，训练请使用新版 `v2/final/`。
+
 ## 运行
 
 在宿主机更新代码并进入挂载了以上数据的容器。构建使用 Python 3.10+、orjson、soundfile，非 16 kHz 音频还需要 scipy。
@@ -38,10 +40,10 @@ python3 -u train_pipeline/run.py prepare \
 
 ~~~bash
 python3 -u train_pipeline/run.py index
-cat datasets/1230/train_pipeline/index/summary.json
+cat datasets/1230/train_pipeline/index/summary_v2.json
 ~~~
 
-从旧 train 的 user 轮提取 `Entity Reference: …\n<audio>`，同时记录完整录音路径、时间区间和用于比对的上下文。每组指一个旧提示轮，包括所有干扰词。旧 system 中提到词表不计为提示。SQLite 只索引含提示的录音，读取位置与索引在同一个事务提交。
+从旧 train 的 user 轮提取 `Entity Reference: …\n<audio>`，记录完整录音路径、各连续说话段的比对文本、词语出现的字符位置和旧提示区间。每组指一个旧提示轮，包括所有干扰词。旧 system 中提到词表不计为提示。SQLite 只索引含提示的录音，读取位置与索引在同一个事务提交。
 
 ### 3. 重铸 1 秒数据
 
@@ -66,27 +68,36 @@ head -n 3 datasets/1230/train_pipeline/filler_edits.jsonl
 
 ~~~bash
 python3 -u train_pipeline/run.py entities
-cat datasets/1230/train_pipeline/report.md
-head -n 3 datasets/1230/train_pipeline/migration.jsonl
+cat datasets/1230/train_pipeline/v2/report.md
+head -n 3 datasets/1230/train_pipeline/v2/migration.jsonl
 ~~~
 
 所有行采用 `ENTITY_SPEAKER_DIGITS`。只迁移旧 user 的提示，保留新 assistant 的 WAIT、DIRECT、正文和说话人切换。历史翻译替换 `history_intervention` 不参与迁移。
 
-1. 先核对完整 WAV 路径、切片起止时间、输入时长、切换段和对应回复。区分完全一致、标点空白差异及保守口水词差异。
-2. 首轮不匹配时，只有在旧轮确实出现的词表项才可用于重新定位。限同一连续说话段，检查前后各最多 4 个上下文字符和新旧提交轮起点相差不超过 2 秒。词横跨新轮时放在首个出字片段。多组指向同一轮时按原顺序合并去重，保留干扰词。
-3. 重复路径、目标不唯一、裁剪掉的区间、缺少可靠依据等仅跳过相应提示。原样保留的新录音仍参与训练。全路径不符时不按 WAV 文件名猜测。
+1. 按完整 WAV 路径唯一匹配录音。分别拼接新旧 DIRECT 正文，遇到 SPK_CHANGE 重新起段，WAIT 不占字符。旧提示轮与一个词的任何部分重合时，记录完整词的位置。按原协议用英文逗号加空格分隔词表。
+2. 在同一段内按正文位置找回词语。比较时忽略大小写、排版、常用停顿标点和部分带停顿的犹豫音，另验实际词形和边界，避免把 P2 对到 P20。全文一致或新版仅保留前缀时按字符区间定位重复词。正文有改动时核对左右上下文，重名时扩大范围，仍无法区分目标轮就跳过。出字时间差超过 2 秒也能迁移。
+3. 同一词跨轮时只在首次出字轮放完整提示。不同词落到多轮时拆分原词表，多个词表落到同一轮时按原顺序合并去重。嵌套短词跟随最长词。原组中未在对应旧正文命中的项作为干扰词，按原顺序轮流分给各个成功目标轮，每项只分配一次。原组全部为干扰项或旧轮是 WAIT 时，只允许相同音频区间、切换段和相符回复的原位迁移。
+4. 只有一部分真词能定位时仍迁移成功的部分。找不到的真词、被裁掉的真词不会再作为干扰词注入。跳过提示不影响保留对应的新录音。
 
-`migration.jsonl` 记录每个成功定位到唯一录音的旧提示组的结果，`new_turn` 是 **mix 前**的轮次。未找到路径和重复路径另存 `unmatched_paths.jsonl`。迁移成功率以旧提示组数为分母，不等同于最终带热词的轮次占比。建议查看 `relocated`、`missing_audio`、`outside_cut`、`ambiguous` 等数量。
+例如旧第 8 轮一次输出「华为 Mate 60 Pro 和华为云」，词表为「华为 Mate 60 Pro, 华为云, 云盘」。新第 2 轮输出「华为」，第 3 轮 WAIT，第 4 轮「Mate 60 Pro 和」，第 5 轮「华为云」。第 2 轮会收到「华为 Mate 60 Pro, 云盘」，第 5 轮收到「华为云」，第 3、4 轮不重复注入。
+
+`v2/migration.jsonl` 中 `moves` 每项对应一组旧提示。`new_turns` 列出所有目标轮，单目标时也保留 `new_turn`。轮号从 1 开始，均为 **mix 前**的轮次。`terms` 给出各命中词的比对位置（段内归一化字符区间，左闭右开）、首末轮和相对旧提示轮起点的偏移毫秒数。`split` 表示整组拆到多轮，`partial` 表示仅找回部分命中。`v2/unmatched_paths.jsonl` 另存路径缺失和重复。旧提示组迁移率包含部分成功和原位保留的干扰提示，逐词定位统计仅覆盖路径唯一匹配的录音。
+
+抽查前 3 组拆分或部分迁移结果。
+
+~~~bash
+grep -m 3 -E '"status":"(split|partial)"' datasets/1230/train_pipeline/v2/migration.jsonl
+~~~
 
 ### 6. 全局分层抽样、混合和预检
 
 ~~~bash
 python3 -u train_pipeline/run.py mix
-cat datasets/1230/train_pipeline/report.md
-cat datasets/1230/train_pipeline/final/train.jsonl.preflight.json
+cat datasets/1230/train_pipeline/v2/report.md
+cat datasets/1230/train_pipeline/v2/final/train.jsonl.preflight.json
 ~~~
 
-按有效录音总数的 2% 向下取整，在可合并录音中按全 WAIT、普通、带提示三类分配名额，可选行不足时只取可选行。普通和全 WAIT 合并 2–8 秒，带提示上限 5 秒。保留尾部不足一秒的块、换人、短等待及补发轮。每行核查最终 Prompt、热词、协议、音频文件头、监督范围及切片连续性，不逐段解码。完成后一次发布 `final/`。
+按有效录音总数的 2% 向下取整，在可合并录音中按全 WAIT、普通、带提示三类分配名额，可选行不足时只取可选行。普通和全 WAIT 合并 2–8 秒，带提示上限 5 秒。保留尾部不足一秒的块、换人、短等待及补发轮。每行核查最终 Prompt、热词、协议、音频文件头、监督范围及切片连续性，不逐段解码。完成后一次发布 `v2/final/`。下表相对路径以 `datasets/1230/train_pipeline/v2/` 为基准。
 
 | 文件 | 用途 |
 |---|---|
@@ -105,10 +116,10 @@ cd /data/yb/Code/OmniCommit/Fourth
 python3 -u train_pipeline/run.py cache \
   --model /data/shc/pretrained_models/Qwen3-Omni-30B-A3B-Instruct \
   --workers 32
-cat datasets/1230/train_pipeline/final/train.cache/fourth_cache.json
+cat datasets/1230/train_pipeline/v2/final/train.cache/fourth_cache.json
 ~~~
 
-复用原缓存器，统计长度上限 4096，打乱种子 42。确认 rows、over_limit 和 entity_probe_verified。训练数据参数使用 `datasets/1230/train_pipeline/final/train.cache`。请勿混入旧缓存或 1 秒分片的 turns 索引。
+复用原缓存器，统计长度上限 4096，打乱种子 42。确认 rows、over_limit 和 entity_probe_verified。训练数据参数使用 `datasets/1230/train_pipeline/v2/final/train.cache`。请勿混入旧缓存或 1 秒分片的 turns 索引。
 
 ## 中断与恢复
 

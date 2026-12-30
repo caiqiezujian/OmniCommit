@@ -16,7 +16,9 @@ import orjson
 
 BLOCK_BYTES = 8 << 20
 COMMIT_BLOCKS = 8
-INDEX_VERSION = 1
+# v1 lacks the speaker text and offsets needed to relocate hints.
+INDEX_VERSION = 2
+DB_NAME = f"hints_v{INDEX_VERSION}.sqlite3"
 
 
 def _identity(source):
@@ -107,7 +109,7 @@ def build_index(source: Path, output: Path, workers: int = 32) -> dict:
     identity = _identity(source)
     size = identity[2]
     output.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(output / "hints.sqlite3")) as conn:
+    with closing(sqlite3.connect(output / DB_NAME)) as conn:
         pos, rows, hint_rows, hint_turns = _progress(conn, identity)
         print(f"[旧词表] 复用 {rows:,} 行，读取 {source}", flush=True)
         next_log = rows + 50000
@@ -162,7 +164,10 @@ def _reader(db, pid):
         meta = conn.execute(
             "SELECT source,pos,hint_turns FROM progress WHERE id=1"
         ).fetchone()
-        if not meta or not meta[2] or orjson.loads(meta[0])[2] != meta[1]:
+        identity = orjson.loads(meta[0]) if meta else None
+        if identity and identity[0] != INDEX_VERSION:
+            raise ValueError("旧词表索引版本不符，请重新执行 index")
+        if not identity or not meta[2] or identity[2] != meta[1]:
             raise ValueError("旧词表索引尚未完成")
     except Exception:
         conn.close()

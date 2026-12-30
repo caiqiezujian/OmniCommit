@@ -1,4 +1,4 @@
-"""Reattach old user hints without importing old targets or guessing from filenames."""
+"""Project old entity occurrences onto the first emitting turns of the new transcript."""
 
 from __future__ import annotations
 
@@ -16,9 +16,11 @@ from fourth_asr.training_prompt import (
     audio_user_prefix,
 )
 
-MAX_SHIFT_SECONDS = 2
-CONTEXT = 4
 UNSPACED = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f]")
+# Only for the comparison coordinates. Each actual term, including numbers and
+# separators, must also occur verbatim in BOTH underlying transcripts.
+HESITATION = re.compile(r"(?:呃+|(?<!\w)(?:u+m+|u+h+m*|erm+))(?=[ \t]*[,，])")
+EXACT = {"exact", "punctuation", "filler"}
 
 
 def _word_extension(edge, outside):
@@ -35,50 +37,83 @@ def _word_extension(edge, outside):
     )
 
 
-def _canonical(text):
-    """Collapse layout without changing 'a part' to 'apart' or '1 2' to '12'."""
-    offsets = []
-    previous = -1
-    for i, ch in enumerate(text):
-        if ch.isspace():
-            continue
-        if previous >= 0 and i > previous + 1:
-            left = text[previous]
-            if (
-                left.isalnum()
-                and ch.isalnum()
-                and not (UNSPACED.match(left) or UNSPACED.match(ch))
-            ):
-                offsets.append(i - 1)
-        offsets.append(i)
-        previous = i
-    return "".join(" " if text[i].isspace() else text[i] for i in offsets), offsets
+def _terms(user):
+    return list(
+        dict.fromkeys(
+            s.strip()
+            for s in user[len(ENTITY_PREFIX) : -len("\n<audio>")].split(", ")
+            if s.strip()
+        )
+    )
 
 
-def _context(text):
-    return _canonical(PAUSES.sub("", text))[0]
+def _layout(text):
+    """Map characters back to raw positions. Keep lexical spaces (a part != apart)."""
+    positions = [i for i, c in enumerate(text) if not c.isspace()]
+    gaps = set()
+    for k, (a, b) in enumerate(zip(positions, positions[1:]), 1):
+        if (
+            b > a + 1
+            and text[a].isalnum()
+            and text[b].isalnum()
+            and not (UNSPACED.match(text[a]) or UNSPACED.match(text[b]))
+        ):
+            gaps.add(k)
+    return "".join(text[i] for i in positions), positions, gaps
 
 
 class _Run:
-    """Characters in one uninterrupted speaker/language run and their emission turns."""
+    """One uninterrupted speaker/language run, regardless of intervening WAITs."""
 
     def __init__(self, parts):
         self.raw = "".join(text for _, text in parts)
-        self.body, self.offsets = _canonical(self.raw)
+        self.body, self.offsets, self.gaps = _layout(self.raw)
         owners = [t for t, text in parts for _ in text]
         self.owners = [owners[i] for i in self.offsets]
+        self.turns = set(self.owners)
+        ignored = {
+            i
+            for pattern in (PAUSES, HESITATION)
+            for m in pattern.finditer(self.raw)
+            for i in range(*m.span())
+        }
+        chars = []
+        self.positions = [0]
+        for i in self.offsets:
+            if i not in ignored:
+                chars.append(self.raw[i])
+            self.positions.append(len(chars))
+        self.text = "".join(chars)
+        self._hits = {}
 
     def hits(self, term):
-        start = self.body.find(term)
-        while start >= 0:
-            end = start + len(term)
-            left = self.raw[: self.offsets[start]]
-            right = self.raw[self.offsets[end - 1] + 1 :]
-            if not _word_extension(term[0], left[-1:-3:-1]) and not _word_extension(
-                term[-1], right
+        if term not in self._hits:
+            self._hits[term] = list(self._find(term))
+        return self._hits[term]
+
+    def _find(self, term):
+        needle, _, spaces = _layout(term)
+        if not any(c.isalnum() for c in needle):
+            return
+        a = self.body.find(needle)
+        while a >= 0:
+            b = a + len(needle)
+            first, last = self.offsets[a], self.offsets[b - 1]
+            # E.g. "Mate 60" / "Pro" may lack the space at that chunk boundary.
+            # Never insert a missing space in the middle of a lexical token.
+            if (
+                not _word_extension(
+                    needle[0], self.raw[max(0, first - 2) : first][::-1]
+                )
+                and not _word_extension(needle[-1], self.raw[last + 1 : last + 3])
+                and all(i - a in spaces for i in self.gaps if a < i < b)
+                and all(
+                    a + i in self.gaps or self.owners[a + i - 1] != self.owners[a + i]
+                    for i in spaces
+                )
             ):
-                yield (start, end, _context(left)[-CONTEXT:], _context(right)[:CONTEXT])
-            start = self.body.find(term, start + 1)
+                yield a, b
+            a = self.body.find(needle, a + 1)
 
 
 def _timeline(row, path):
@@ -106,36 +141,40 @@ def _timeline(row, path):
 
 
 def _anchors(user, turn, runs):
-    # Only a listed term actually emitted in this old turn may locate it. Negatives
-    # remain in the original user string, but never vote for the new position.
-    terms = {
-        _canonical(s.casefold())[0]
-        for s in user[len(ENTITY_PREFIX) : -len("\n<audio>")].split(", ")
-    }
+    # Only occurrences overlapping the hinted old answer are positives. The
+    # remaining entries cannot vote for a location, even if spoken elsewhere.
+    terms = [s.casefold() for s in _terms(user)]
     for speaker, run in enumerate(runs):
-        if turn not in run.owners:
+        if turn not in run.turns:
             continue
-        spans = {}
-        for term in sorted(terms):
-            if not any(c.isalnum() for c in term):
+        spans = defaultdict(list)
+        for i, term in enumerate(terms):
+            for a, b in run.hits(term):
+                spans[a, b].append(i)
+        for a, b in sorted(spans):
+            if turn not in run.owners[a:b]:
                 continue
-            for a, b, left, right in run.hits(term):
-                if turn in run.owners[a:b]:
-                    spans[a, b] = {
-                        "speaker": speaker,
-                        "term": term,
-                        "left": left,
-                        "right": right,
-                        "cross": run.owners[a] != run.owners[b - 1],
+            # Nested aliases such as P2 within Ascend P2 travel with the full name.
+            # Include aliases emitted in a *different* old turn of this occurrence.
+            if any(x <= a and y >= b and (a, b) != (x, y) for x, y in spans):
+                continue
+            yield {
+                "speaker": speaker,
+                "term": spans[a, b][0],
+                "ids": sorted(
+                    {
+                        i
+                        for (x, y), ids in spans.items()
+                        if a <= x and y <= b
+                        for i in ids
                     }
-        for (a, b), anchor in spans.items():
-            # If both "Ascend P2" and "P2" are in the same list, use the longer match.
-            if not any(x <= a and y >= b and (a, b) != (x, y) for x, y in spans):
-                yield anchor
+                ),
+                "span": [run.positions[a], run.positions[b]],
+            }
 
 
 def extract_old(row):
-    """Compact per-hint evidence. No audio reads, interpolation, or old prompt copying."""
+    """Store old comparison text once per recording, never copy it into new targets."""
     hints = []
     for t in range(1, len(row["audios"]) + 1):
         user = row["messages"][2 * t - 1]
@@ -164,78 +203,193 @@ def extract_old(row):
             clean=clean.get(t),
             anchors=list(_anchors(hint["user"], t, runs)),
         )
-    return {"path": path, "hints": hints, "history": "history_intervention" in row}
+    return {
+        "path": path,
+        "hints": hints,
+        "runs": [r.text for r in runs],
+        "history": "history_intervention" in row,
+    }
 
 
-def _relocate(hint, runs, times):
-    if not hint["anchors"]:
-        return None, "no_anchor"
-    targets = set()
-    for anchor in hint["anchors"]:
-        speaker, term = anchor["speaker"], anchor["term"]
-        if speaker >= len(runs):
-            return None, "speaker_changed"
-        run = runs[speaker]
-        candidates = set()
-        reason = "term_missing"
-        for start, _, left, right in run.hits(term):
-            t = run.owners[start]
-            if abs(times[t - 1][0] - hint["audio"][0]) > MAX_SHIFT_SECONDS:
-                reason = "too_far"
-                continue
-            # A short word alone is too weak to justify a new location.
-            if sum(c.isalnum() for c in term + anchor["left"] + anchor["right"]) < 3:
-                reason = "weak_anchor"
-                continue
-            if not left.endswith(anchor["left"]) or not right.startswith(
-                anchor["right"]
-            ):
-                reason = "context_changed"
-                continue
-            candidates.add(t)
-        if not candidates:
-            return None, reason
-        targets.update(candidates)
-        if len(targets) > 1:
-            return None, "ambiguous"
-    return targets.pop(), "relocated"
+def _project(anchor, term, old, runs, same_origin):
+    """Match a specific old occurrence. Never use submission time as a veto or tie-break."""
+    k = anchor["speaker"]
+    if k >= len(runs):
+        return None, "speaker_changed"
+    if not same_origin[k]:
+        return None, "speaker_changed"
+    run = runs[k]
+    before = old["runs"][k]
+    after = run.text
+    a, b = anchor["span"]
+    if a == b:
+        return None, "weak_anchor"
+    candidates = []
+    for x, y in run.hits(term.casefold()):
+        lo, hi = run.positions[x], run.positions[y]
+        if before[a:b] == after[lo:hi]:
+            candidates.append((lo, hi, run.owners[x], run.owners[y - 1]))
+    if not candidates:
+        return None, "term_missing"
+
+    if before.startswith(after):
+        # Whole transcript or retained prefix: offsets disambiguate repeats even
+        # if the old and new audio turns happen to contain identical replies.
+        if b > len(after):
+            return None, "outside_cut"
+        candidates = [c for c in candidates if c[:2] == (a, b)]
+        mode = "position"
+    else:
+        # When the transcript changed, require both available flanks, growing
+        # them on repeats. Never jump to a different mention just because it
+        # is closer in seconds. Identical target turns require only one hint.
+        mode = "context"
+        if sum(c.isalnum() for c in before[max(0, a - 4) : b + 4]) < 3:
+            return None, "weak_anchor"
+        width = 4
+        while True:
+            start = max(0, a - width)
+            left, right = before[start:a], before[b : b + width]
+            # If an occurrence disappeared, the remaining hit can be unique
+            # in the new transcript yet belong to a different *old* mention.
+            context = before[start : b + width]
+            unique_old = before.find(context) == before.rfind(context)
+            choices = [
+                c
+                for c in candidates
+                if after[: c[0]].endswith(left) and after[c[1] :].startswith(right)
+            ]
+            if not choices:
+                return None, "context_changed" if width == 4 else "ambiguous"
+            candidates = choices
+            if unique_old and len({c[2] for c in candidates}) == 1:
+                break
+            if width >= len(before):
+                return None, "ambiguous"
+            width *= 2
+    if not candidates:
+        return None, "context_changed"
+    if len({c[2] for c in candidates}) != 1:
+        return None, "ambiguous"
+    return candidates[0], mode
 
 
-def _locate(hint, row, lookup, times, speakers, runs):
+def _same_turn(hint, row, lookup, speakers):
     t = lookup.get(tuple(hint["audio"]))
     if t and speakers[t - 1] == hint["speaker"]:
         status = match(hint, row["messages"][2 * t]["content"])
-        if status in ("exact", "punctuation", "filler") and not any(
-            a["cross"] for a in hint["anchors"]
-        ):
+        if status in EXACT:
             return t, status
-    if hint["audio"][1] > times[-1][1] + 1e-8:
-        return None, "outside_cut"
-    return _relocate(hint, runs, times)
+    return None, None
+
+
+def _place(hint, old, row, times, speakers, runs, lookup, same_origin):
+    """One old prompt can create several new prompts, or retain only some positives."""
+    outcome = {"old_turn": hint["turn"], "new_turn": None, "new_turns": [], "terms": []}
+
+    def finish(status, users=None):
+        users = users or {}
+        turns = sorted(users)
+        outcome.update(
+            status=status,
+            new_turns=turns,
+            new_turn=turns[0] if len(turns) == 1 else None,
+        )
+        return outcome, users
+
+    if old["history"] or "history_intervention" in row:
+        return finish("history_intervention")
+    same, exact = _same_turn(hint, row, lookup, speakers)
+    if not hint["anchors"]:
+        # Negative-only and WAIT hints have no lexical location. Keep the old
+        # exact-match policy; no speculative shifts to unrelated spoken words.
+        if not same:
+            return finish(
+                "outside_cut" if hint["audio"][1] > times[-1][1] + 1e-8 else "no_anchor"
+            )
+        if row["messages"][2 * same - 1]["content"] != "<audio>":
+            return finish("existing_hint")
+        return finish(exact, {same: hint["user"]})
+
+    words = _terms(hint["user"])
+    positive = set()
+    assigned = defaultdict(set)
+    failed = []
+    for anchor in hint["anchors"]:
+        positive.update(anchor["ids"])
+        term = words[anchor["term"]]
+        point, reason = _project(anchor, term, old, runs, same_origin)
+        entry = {
+            "term": term,
+            "run": anchor["speaker"],
+            "old_span": anchor["span"],
+        }
+        outcome["terms"].append(entry)
+        if point and row["messages"][2 * point[2] - 1]["content"] != "<audio>":
+            point, reason = None, "existing_hint"
+        entry["status"] = reason
+        if not point:
+            failed.append(reason)
+            continue
+        lo, hi, t, last = point
+        assigned[t].update(anchor["ids"])
+        entry.update(
+            new_turn=t,
+            end_turn=last,
+            new_span=[lo, hi],
+            shift_ms=round(1000 * (times[t - 1][0] - hint["audio"][0])),
+        )
+    if not assigned:
+        return finish(failed[0])
+
+    # Keep distractors exactly once per source group, distributed in source
+    # order. Never reclassify a lost/trimmed positive as a distractor.
+    targets = sorted(assigned)
+    for j, i in enumerate(i for i in range(len(words)) if i not in positive):
+        assigned[targets[j % len(targets)]].add(i)
+    users = {}
+    for t, ids in assigned.items():
+        items = dict.fromkeys(words[i] for i in sorted(ids))
+        users[t] = ENTITY_PREFIX + ", ".join(items) + "\n<audio>"
+    if failed:
+        return finish("partial", users)
+    if len(users) > 1:
+        return finish("split", users)
+    return finish(exact if same in users else "relocated", users)
+
+
+def _origins(old_runs, runs):
+    # Identical/trimmed transcript with moved SPK_CHANGE markers: a run
+    # number alone could now point to another speaker saying the same words.
+    current = [r.text for r in runs]
+    prefix = "".join(old_runs).startswith("".join(current))
+    same = []
+    offset = 0
+    for before, after in zip(old_runs, current):
+        same.append(offset == 0 if prefix or len(old_runs) != len(current) else True)
+        offset += len(before) - len(after)
+    return same
 
 
 def inject(row, old):
-    """Modify only new user messages. Return one outcome for each old hint group."""
+    """Modify only user references after planning all old groups independently."""
     path = source_path(row)
     if path != old["path"]:
         raise ValueError("新旧热词录音路径不符")
     times, speakers, runs = _timeline(row, path)
     lookup = {tuple(bounds): t for t, bounds in enumerate(times, 1)}
+    same_origin = _origins(old["runs"], runs)
     by_turn = defaultdict(list)
     outcomes = []
-    messages = row["messages"]
     for hint in old["hints"]:
-        if old["history"] or "history_intervention" in row:
-            t, status = None, "history_intervention"
-        else:
-            t, status = _locate(hint, row, lookup, times, speakers, runs)
-        if t and messages[2 * t - 1]["content"] != "<audio>":
-            t, status = None, "existing_hint"
-        if t:
-            by_turn[t].append({"role": "user", "content": hint["user"]})
-        outcomes.append({"old_turn": hint["turn"], "new_turn": t, "status": status})
+        outcome, users = _place(
+            hint, old, row, times, speakers, runs, lookup, same_origin
+        )
+        outcomes.append(outcome)
+        for t, content in users.items():
+            by_turn[t].append({"role": "user", "content": content})
     for t, users in by_turn.items():
-        messages[2 * t - 1]["content"] = merged_user(users, ENTITY_SPEAKER_DIGITS)[
-            "content"
-        ]
+        row["messages"][2 * t - 1]["content"] = merged_user(
+            users, ENTITY_SPEAKER_DIGITS
+        )["content"]
     return outcomes

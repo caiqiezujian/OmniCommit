@@ -13,6 +13,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent / "Data-Scripts")]
 import entity_index as index
+from entity_match import extract_old
 
 from fourth_asr.chunk_refs import encode_chunk_ref
 from fourth_asr.protocol import DIRECT
@@ -35,18 +36,19 @@ def test_two_process_index_matches_one_process(tmp_path, monkeypatch):
                 ],
             }
             stream.write(json.dumps(row, ensure_ascii=False).encode() + b"\n")
+    expected_last = json.loads(json.dumps(extract_old(row)))
     monkeypatch.setattr(index, "BLOCK_BYTES", 255)
     results = []
     for workers in (1, 2):
         dest = tmp_path / str(workers)
         stats = index.build_index(src, dest, workers)
-        with closing(sqlite3.connect(dest / "hints.sqlite3")) as db:
+        with closing(sqlite3.connect(dest / index.DB_NAME)) as db:
             records = db.execute(
                 "SELECT line,path,n,hints FROM old ORDER BY line"
             ).fetchall()
         assert stats["old_rows"] == stats["old_hint_rows"] == 5
         assert records[1] == (2, "/test/2.wav", 2, None)
-        assert json.loads(records[0][3])["hints"][0]["anchors"][0]["term"] == "云端"
+        assert json.loads(records[-1][3]) == expected_last
         results.append((stats, records))
     assert results[0] == results[1]
 
@@ -66,7 +68,7 @@ def old_train(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(index, "BLOCK_BYTES", 77)
     dest = tmp_path / "index"
-    db = dest / "hints.sqlite3"
+    db = dest / index.DB_NAME
     yield tmp_path / "train.jsonl", dest, db, calls
     if index._reader.cache_info().currsize:
         index._reader(db, os.getpid()).close()
@@ -76,6 +78,27 @@ def old_train(tmp_path, monkeypatch):
 def _row(path, n=1):
     user = "Entity Reference: 词表\n<audio>" if n else "Entity Reference list"
     return json.dumps({"path": path, "n": n, "user": user}, ensure_ascii=False).encode()
+
+
+def test_v2_reindexes_beside_complete_v1(old_train, monkeypatch):
+    src, dest, db, calls = old_train
+    path = "/one.wav"
+    src.write_bytes(_row(path))
+    legacy = dest / "hints.sqlite3"
+    with monkeypatch.context() as v1:
+        v1.setattr(index, "INDEX_VERSION", 1)
+        v1.setattr(index, "DB_NAME", legacy.name)
+        index.build_index(src, dest, 1)
+    original = legacy.read_bytes()
+    calls.clear()
+
+    assert db.name == "hints_v2.sqlite3"
+    with pytest.raises(ValueError, match="索引版本"):
+        index.lookup(legacy, path)
+    assert index.build_index(src, dest, 1)["old_hint_rows"] == 1
+    assert calls == [path]
+    assert index.lookup(db, path)[0] == 1
+    assert legacy.read_bytes() == original
 
 
 def test_resume_and_ambiguity(old_train):
@@ -133,6 +156,10 @@ def test_failed_transaction_retries_whole_group(old_train, monkeypatch):
         index.build_index(src, dest, 1)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT count(*) FROM old").fetchone()[0] == 2
+        source, pos, rows = conn.execute(
+            "SELECT source,pos,rows FROM progress"
+        ).fetchone()
+        assert (json.loads(source)[0], pos, rows) == (2, len(lines[0]) * 2, 2)
     with pytest.raises(ValueError, match="尚未完成"):
         index.lookup(db, paths[0])
     monkeypatch.setattr(module, "extract_old", real)

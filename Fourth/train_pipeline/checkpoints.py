@@ -146,8 +146,13 @@ def ordered(func, jobs, workers):
         yield from mix.ordered(pool, func, jobs, workers)
 
 
+def stage_root(root, name):
+    """Reuse the base shards and isolate the revised entity migration."""
+    return root / "v2" if name == "entities" else root
+
+
 def _run_part(root, name, part):
-    folder = root / name / part["id"]
+    folder = stage_root(root, name) / name / part["id"]
     with new_dir(folder) as dest:
         counts = getattr(stages, name)(root, part, dest)
         expected = part["rows"] if name == "build" else part["kept"]
@@ -162,7 +167,7 @@ def _run_part(root, name, part):
 
 def stage(root, name, parts, workers, *, run):
     """Resume only published jobs. Never skip a half-written shard."""
-    folder = root / name
+    folder = stage_root(root, name) / name
     todo = []
     total = Counter()
     for part in parts:

@@ -11,7 +11,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent / "Data-Scripts")]
 import sources
 
 from fourth_asr.chunk_refs import decode_chunk_ref
-from fourth_asr.protocol import WAIT
+from fourth_asr.protocol import DIRECT, WAIT
 from fourth_asr.sft_checks import read_tokens, validate_row
 from fourth_asr.training_prompt import ENTITY_SPEAKER_DIGITS
 
@@ -45,7 +45,12 @@ def _write(path, rows):
 def test_full_recipe_and_resume(tmp_path):
     # Exactly three mergeable recordings, one per class. At 2% of 150 all
     # three must be selected, independent of the seed and the worker count.
-    entity = _sample(tmp_path / "entity.wav", "看一下 Ascend P2。", 730, 8)
+    chunks = ["看一下 Asc", "end P2 和", "华为云。"]
+    entity = _sample(tmp_path / "entity.wav", "".join(chunks), 2730, 8)
+    entity["output"]["segments"] = [{"source_text": "<zh><spk1>" + s} for s in chunks]
+    entity["timestamps"] = [
+        {"start_ms": i * 1000, "end_ms": i * 1000 + 730} for i in range(len(chunks))
+    ]
     plain = _sample(tmp_path / "plain.wav", "呃，我们出发。", 850, 8)
     trim = _sample(tmp_path / "trim.wav", "保留这一句。", 1600, 4)
     trim["edge_triage"] = {
@@ -62,9 +67,15 @@ def test_full_recipe_and_resume(tmp_path):
     raw, _, error = sources.convert("main", json.dumps(entity).encode(), 1, tmp_path)
     assert error is None
     old = json.loads(raw)
-    hint = "Entity Reference: Ascend P2, Ascend P3\n<audio>"
     old["messages"][0]["content"] = ENTITY_SPEAKER_DIGITS
-    old["messages"][1]["content"] = hint
+    # A single delayed group now spans several live turns; check placement
+    # before and after stitching, including preservation of the distractor.
+    for t in (1, 2, 3):
+        old["messages"][2 * t]["content"] = WAIT
+    old["messages"][13]["content"] = (
+        "Entity Reference: Ascend P2, Ascend P3, 华为云\n<audio>"
+    )
+    old["messages"][14]["content"] = DIRECT + "".join(chunks)
     first = {
         "术语": "甲",
         "句子": "呃，甲。",
@@ -103,15 +114,34 @@ def test_full_recipe_and_resume(tmp_path):
         "13",
     ]
     subprocess.run(command, check=True, timeout=120)
-    final = root / "final"
+    v2 = root / "v2"
+    final = v2 / "final"
     train = final / "train.jsonl"
     snapshot = train.read_bytes()
     mtime = train.stat().st_mtime_ns
     rows = [json.loads(raw) for raw in snapshot.splitlines()]
     tokens = read_tokens(final / "train.jsonl.tokens.txt")
     assert len(rows) == 150
-    assert (root / "report.md").stat().st_size
-    assert json.loads((final / "train.jsonl.preflight.json").read_bytes())
+    assert (root / "index/hints_v2.sqlite3").stat().st_size
+    assert (root / "index/summary_v2.json").stat().st_size
+    assert (v2 / "report.md").stat().st_size
+    move = json.loads((v2 / "migration.jsonl").read_bytes())["moves"][0]
+    assert move["status"] == "split" and move["new_turns"] == [1, 3]
+    stats = json.loads((v2 / "summary.json").read_bytes())["entities"]
+    assert (
+        stats["migrated_turns"]
+        == stats["split_groups"]
+        == stats["cross_turn_occurrences"]
+        == 1
+    )
+    assert (
+        stats["matched_occurrences"]
+        == stats["over_two_seconds"]
+        == stats["output_hint_turns"]
+        == 2
+    )
+    preflight = json.loads((final / "train.jsonl.preflight.json").read_bytes())
+    assert preflight["source"] == str(train)
     assert (final / "origins.jsonl").stat().st_size
     mixed, replies, hints = {}, {}, []
     for row in rows:
@@ -130,8 +160,19 @@ def test_full_recipe_and_resume(tmp_path):
                 hints.append((name, msg["content"]))
     assert set(mixed) == {"entity", "plain", "silence"}
     assert 2 <= mixed["entity"] <= 5
-    assert hints == [("entity", hint)]
-    assert "Ascend P2" in replies["entity"] and "Ascend P3" not in replies["entity"]
+    assert all(name == "entity" for name, _ in hints)
+    assert [
+        term
+        for _, hint in hints
+        for term in hint.removeprefix("Entity Reference: ")
+        .removesuffix("\n<audio>")
+        .split(", ")
+    ] == ["Ascend P2", "Ascend P3", "华为云"]
+    for turn, ref in enumerate(map(decode_chunk_ref, rows[0]["audios"]), 1):
+        hint = rows[0]["messages"][2 * turn - 1]["content"]
+        assert ("Ascend P2" in hint) == (ref["start"] == 0)
+        assert ("华为云" in hint) == (ref["start"] <= 2 < ref["end"])
+    assert replies["entity"].replace(DIRECT, "").replace(WAIT, "") == "".join(chunks)
     assert "呃" not in replies["plain"] and "我们出发" in replies["plain"]
     assert "呃，甲" in replies["old"] and "呃，乙" in replies["new"]
     assert replies["silence"] and not replies["silence"].replace(WAIT, "")
@@ -223,8 +264,20 @@ def test_separate_commands_resume_partial_mix_and_count_duplicates_once(tmp_path
     cli("build")
     assert first_part.stat().st_mtime_ns == mtime
     cli("clean")
+    # Legacy migration, assembly and published output must all be ignored in place.
+    legacy = [
+        root / "entities/000000/done.json",
+        root / ".assembling/progress.json",
+        root / "final/train.jsonl",
+    ]
+    for path in legacy:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'{"version":1}\n')
+    v2 = root / "v2"
     cli("entities")
-    stats = json.loads((root / "summary.json").read_bytes())["entities"]
+    assert (v2 / "entities/000000/done.json").is_file()
+    assert (v2 / "unmatched_paths.jsonl").stat().st_size
+    stats = json.loads((v2 / "summary.json").read_bytes())["entities"]
     assert (
         stats["status_duplicate_new"]
         == stats["status_missing_audio"]
@@ -234,17 +287,17 @@ def test_separate_commands_resume_partial_mix_and_count_duplicates_once(tmp_path
     assert stats["status_duplicate_old"] == 2
     wav.rename(hidden)
     cli("mix", success=False)
-    assert not (root / "final").exists()
-    partial = root / ".assembling"
+    assert not (v2 / "final").exists()
+    partial = v2 / ".assembling"
     assert json.loads((partial / "progress.json").read_bytes())["done"] == 1
     # A crash can leave a suffix on just one of the two streams.
     with (partial / "train.jsonl").open("ab") as f:
         f.write(b'{"uncommitted":')
     hidden.rename(wav)
     cli("all")
-    rows = [
-        json.loads(r) for r in (root / "final/train.jsonl").read_bytes().splitlines()
-    ]
+    for path in legacy:
+        assert path.read_bytes() == b'{"version":1}\n'
+    rows = [json.loads(r) for r in (v2 / "final/train.jsonl").read_bytes().splitlines()]
     assert len(rows) == 6
     assert rows[0]["messages"][1]["content"] == "<audio>"
     assert (
@@ -258,4 +311,4 @@ def test_separate_commands_resume_partial_mix_and_count_duplicates_once(tmp_path
         )
         == 1
     )
-    assert len((root / "final/origins.jsonl").read_bytes().splitlines()) == 6
+    assert len((v2 / "final/origins.jsonl").read_bytes().splitlines()) == 6

@@ -57,8 +57,8 @@ def reconcile(root, parts):
             hits.update(map(int, stream))
     duplicates = [key for key, n in hits.items() if n > 1]
     counts = Counter()
-    db = root / "index/hints.sqlite3"
-    tmp = root / "missing.partial"
+    db = root / "index" / entity_index.DB_NAME
+    tmp = cp.stage_root(root, "entities") / "missing.partial"
     with (
         closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as con,
         tmp.open("wb") as log,
@@ -80,7 +80,7 @@ def reconcile(root, parts):
                     {"old_line": old_line, "path": path, "hints": n, "status": reason}
                 )
             )
-    tmp.replace(root / "unmatched_paths.jsonl")
+    tmp.replace(tmp.with_name("unmatched_paths.jsonl"))
     cp.save(root / "clean/duplicates.json", duplicates)
     return counts
 
@@ -104,7 +104,9 @@ def report(root, report):
         "",
         "## 旧词表迁移",
         "",
-        f"旧集 {old:,} 组，迁移 {e['migrated_turns']:,} 组（{e['migrated_turns'] / old:.2%}），其中移位找回 {e['status_relocated']:,} 组。未迁移 {old - e['migrated_turns']:,} 组。",
+        f"旧集 {old:,} 组，至少迁移一部分 {e['migrated_turns']:,} 组（{e['migrated_turns'] / old:.2%}），其中部分成功 {e['status_partial']:,} 组。未迁移 {old - e['migrated_turns']:,} 组。",
+        f"拆到多轮 {e['split_groups']:,} 组。唯一匹配录音内，原提示轮命中正文 {e['occurrences']:,} 处，新正文定位成功 {e['matched_occurrences']:,} 处。其中跨轮词 {e['cross_turn_occurrences']:,} 处，首次输出距旧提示超过 2 秒 {e['over_two_seconds']:,} 处。",
+        "每个提示轮按一组统计。纯干扰提示不计入正文命中，同一位置的嵌套词随最长词计一次。partial 组可能同时属于多轮拆分。",
         f"混合分块前 {e['output_hint_rows']:,} 条录音的 {e['output_hint_turns']:,} 轮带词表。多个旧词表可合并到同一轮。未匹配提示不影响对应新录音的保留。",
         "",
         "| 迁移结果 | 旧提示组数 |",
@@ -114,6 +116,12 @@ def report(root, report):
             for key, value in sorted(outcomes.items(), key=lambda x: -x[1])
         ),
     ]
+    text.extend(["", "| 逐词定位结果 | 出现次数 |", "|---|---:|"])
+    text.extend(
+        f"| {key[5:]} | {value:,} |"
+        for key, value in sorted(e.items())
+        if key.startswith("term_")
+    )
     if "final" in report:
         final = report["final"]
         f = final["counts"]
@@ -144,8 +152,10 @@ def run(args):
     if args.stage == "prepare":
         return
     stats = {"sources": cp.read(root / "prepare/plan.json")["sources"]}
-    db = root / "index/hints.sqlite3"
-    info = root / "index/summary.json"
+    out = cp.stage_root(root, "entities")
+    out.mkdir(exist_ok=True)
+    db = root / "index" / entity_index.DB_NAME
+    info = db.with_name("summary_v2.json")
     if info.exists():
         saved = cp.read(info)
         cp.require_files(db.parent, {db.name: saved["identity"]})
@@ -166,18 +176,18 @@ def run(args):
         stats[name] = counts
         cp.verify_inputs(recipe)
         if name == "clean":
-            if perform or not (root / "clean/unmatched.json").is_file():
+            if perform or not (out / "unmatched.json").is_file():
                 missing = reconcile(root, parts)
-                cp.save(root / "clean/unmatched.json", missing)
+                cp.save(out / "unmatched.json", missing)
             else:
-                missing = cp.read(root / "clean/unmatched.json")
+                missing = cp.read(out / "unmatched.json")
         if name == "entities":
             counts.update(missing)
-            if not (root / "final").exists():
-                report(root, stats)
+            if not (out / "final").exists():
+                report(out, stats)
             print(
                 f"[热词] 迁移 {counts['migrated_turns']:,}/{stats['index']['old_hint_turns']:,} 组，"
-                f"移位找回 {counts['status_relocated']:,} 组，报告 {root / 'report.md'}",
+                f"拆到多轮 {counts['split_groups']:,} 组，部分成功 {counts['status_partial']:,} 组，报告 {out / 'report.md'}",
                 flush=True,
             )
         if perform:
@@ -186,23 +196,24 @@ def run(args):
                 "clean": ("edits.jsonl", "filler_edits.jsonl"),
                 "entities": ("migration.jsonl", "migration.jsonl"),
             }[name]
-            if not (root / dest).exists():
-                collect(root, parts, name, src, dest)
-            cp.save(root / name / "summary.json", counts)
+            target = cp.stage_root(root, name)
+            if not (target / dest).exists():
+                collect(target, parts, name, src, dest)
+            cp.save(target / name / "summary.json", counts)
             print(f"[{name} 完成] {dict(counts)}", flush=True)
         if name == args.stage:
             return
     stats["final"] = finish.publish(
         root, parts, recipe, args.workers, stats["entities"]
     )
-    report(root, stats)
+    report(out, stats)
     print(
-        f"[完成] {stats['final']['counts']['rows']:,} 行，{root / 'final/train.jsonl'}，报告 {root / 'report.md'}"
+        f"[完成] {stats['final']['counts']['rows']:,} 行，{out / 'final/train.jsonl'}，报告 {out / 'report.md'}"
     )
 
 
 def cache(args):
-    folder = args.root / "final"
+    folder = cp.stage_root(args.root, "entities") / "final"
     train = folder / "train.jsonl"
     out = folder / "train.cache"
     report = cp.read(folder / "summary.json")

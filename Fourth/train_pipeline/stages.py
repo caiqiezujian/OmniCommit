@@ -18,7 +18,7 @@ from fourth_asr.protocol import WAIT
 from fourth_asr.sft_fillers import inspect_row
 from fourth_asr.training_prompt import ENTITY_SPEAKER_DIGITS
 
-SUCCESS = {"exact", "punctuation", "filler", "relocated"}
+SUCCESS = entity_match.EXACT | {"relocated", "split", "partial"}
 
 
 def line(obj):
@@ -87,7 +87,7 @@ def inspect_fillers(row, meta, stats):
 def clean(root, part, stage):
     """Store sparse edits. Count matches before injection to detect duplicate new paths."""
     folder = root / "build" / part["id"]
-    db = root / "index/hints.sqlite3"
+    db = root / "index" / entity_index.DB_NAME
     stats = Counter()
     with (
         (folder / "train.jsonl").open("rb") as train,
@@ -170,9 +170,20 @@ def _inject(row, hit, stats, log, train_line, duplicates):
     for outcome in results:
         status = outcome["status"]
         stats["status_" + status] += 1
-        if status in SUCCESS:
+        turns = outcome["new_turns"]
+        if bool(turns) != (status in SUCCESS):
+            raise ValueError(f"旧训练集第 {old_line} 行迁移状态与目标轮次不一致")
+        if turns:
             stats["migrated_turns"] += 1
-            targets.add(outcome["new_turn"])
+            stats["split_groups"] += len(turns) > 1
+            targets.update(turns)
+        for term in outcome["terms"]:
+            stats["occurrences"] += 1
+            stats["term_" + term["status"]] += 1
+            if "new_turn" in term:
+                stats["matched_occurrences"] += 1
+                stats["cross_turn_occurrences"] += term["new_turn"] != term["end_turn"]
+                stats["over_two_seconds"] += abs(term["shift_ms"]) > 2000
     log.write(line({"old_line": old_line, "train_line": train_line, "moves": results}))
     users = [
         [t, row["messages"][2 * t - 1]["content"]] for t in sorted(mix.hint_turns(row))
@@ -184,7 +195,7 @@ def _inject(row, hit, stats, log, train_line, duplicates):
 
 def entities(root, part, stage):
     stats = Counter()
-    db = root / "index/hints.sqlite3"
+    db = root / "index" / entity_index.DB_NAME
     duplicates = set(orjson.loads((root / "clean/duplicates.json").read_bytes()))
     with (
         (root / "build" / part["id"] / "train.jsonl").open("rb") as train,

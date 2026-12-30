@@ -14,7 +14,15 @@ from tempfile import TemporaryDirectory
 import mix_chunk_lengths as mix
 import orjson
 import recast_1s
-from checkpoints import identity, ordered, read, require_files, save, verify_inputs
+from checkpoints import (
+    identity,
+    ordered,
+    read,
+    require_files,
+    save,
+    stage_root,
+    verify_inputs,
+)
 from stages import line, overlay
 
 from fourth_asr.sft_checks import validate_row
@@ -25,9 +33,10 @@ FILES = ("train.jsonl", "origins.jsonl")
 
 def sample(root, parts, recipe):
     eligible = {k: array("Q") for k in mix.KINDS}
+    entities = stage_root(root, "entities") / "entities"
     total = 0
     for part in parts:
-        classes = (root / "entities" / part["id"] / "classes.bin").read_bytes()
+        classes = (entities / part["id"] / "classes.bin").read_bytes()
         if len(classes) != part["kept"]:
             raise ValueError(f"{part['id']} 分类与录音数不符")
         for tag in classes:
@@ -68,7 +77,7 @@ def _merge(row, seed, counts):
 
 def render(root, part, dest, selected, seed):
     base = root / "build" / part["id"]
-    patch = root / "entities" / part["id"] / "patches.jsonl"
+    patch = stage_root(root, "entities") / "entities" / part["id"] / "patches.jsonl"
     counts, first = Counter(), {}
     dest.mkdir()
     with (
@@ -198,13 +207,14 @@ def _assemble(root, parts, recipe, workers, stage, selected, plan):
 
 
 def publish(root, parts, recipe, workers, entity_counts):
-    output = root / "final"
+    folder = stage_root(root, "entities")
+    output = folder / "final"
     if output.exists():
         result = read(output / "summary.json")
         require_files(output, result["files"])
         print("[mix] 已完成，复用最终训练集", flush=True)
         return result
-    stage = root / ".assembling"
+    stage = folder / ".assembling"
     stage.mkdir(exist_ok=True)
     selected, plan = sample(root, parts, recipe)
     stats, first = _assemble(root, parts, recipe, workers, stage, selected, plan)

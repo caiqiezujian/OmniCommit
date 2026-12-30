@@ -50,6 +50,7 @@ def _compare(old, new, expected, changes):
         untouched["messages"][2 * t - 1]["content"] = _hint(words)
     assert new == untouched
     validate_row(new)
+    return outcomes
 
 
 def test_exact_preserves_negative_hints_and_never_imports_targets():
@@ -81,7 +82,124 @@ def test_cross_turn_entity_starts_at_first_new_fragment():
     terms = "P2, Ascend P2, Ascend P3"
     old = _row(["我想介绍", " Ascend", " P2 的用法。"], {3: terms})
     new = _row(["我想介绍 Asc", None, "end P2 的用法。"])
-    _compare(old, new, [(3, 1, "relocated")], {1: terms})
+    result = _compare(old, new, [(3, 1, "relocated")], {1: terms})
+    assert result[0]["terms"][0]["term"] == "Ascend P2"
+
+
+def test_nested_alias_cannot_reappear_as_distractor_after_trim():
+    old = _row(["介绍华为云和 Ascend", " P2 方案"], {1: "华为云, Ascend P2, P2, 测试"})
+    new = _row(["介绍华为云和 Ascend"])
+    _compare(old, new, [(1, 1, "partial")], {1: "华为云, 测试"})
+
+
+def test_edited_and_trimmed_transcript_cannot_reassign_a_removed_repeat():
+    phrase = "今天使用华为云。"
+    old = _row(["原文" + phrase, phrase], {2: "华为云"})
+    _compare(old, _row(["原稿" + phrase]), [(2, None, "ambiguous")], {})
+    old = _row(["主题", SPK_CHANGE + phrase, SPK_CHANGE + phrase], {2: "华为云"})
+    new = _row(["主题" + phrase, SPK_CHANGE + phrase])
+    _compare(old, new, [(2, None, "speaker_changed")], {})
+
+
+def test_context_recovers_valid_repeat_despite_edits_far_from_it():
+    old = _row(
+        ["原文第一条提到华为云", "第二条也提到华为云，准备上线。"], {2: "华为云"}
+    )
+    new = _row(["原稿第一条提到华为云第二条", "也提到", None, "华为云，准备上线。"])
+    result = _compare(old, new, [(2, 4, "relocated")], {4: "华为云"})
+    assert result[0]["terms"][0]["status"] == "context"
+
+
+def test_long_shift_across_waits_and_missing_space_at_chunk_boundary():
+    terms = "华为 Mate 60 Pro, Mate 50"
+    old = _row(
+        ["我们今天介绍的是", *([None] * 7), "华为 Mate 60 Pro 这款手机。"], {9: terms}
+    )
+    new = _row(
+        ["我们今天", "介绍的是华为", None, "Mate 60", "Pro 这款手机。", *([None] * 4)]
+    )
+    result = _compare(old, new, [(9, 2, "relocated")], {2: terms})
+    first = result[0]["terms"][0]
+    assert first["status"] == "position" and first["shift_ms"] == -7000
+    assert (first["new_turn"], first["end_turn"]) == (2, 5)
+
+
+def test_split_list_across_turns_and_share_distractors_only_once():
+    old = _row(["华为云和黑后", None], {1: "华为云, 云盘, 黑后, 酒, 树莓, 树莓"})
+    new = _row(["华为云", "和黑后"])
+    outcomes = _compare(
+        old, new, [(1, None, "split")], {1: "华为云, 云盘, 树莓", 2: "黑后, 酒"}
+    )
+    assert outcomes[0]["new_turns"] == [1, 2]
+    assert [r["new_turn"] for r in outcomes[0]["terms"]] == [1, 2]
+
+
+def test_split_partial_and_merge_multiword_and_single_word_hints():
+    old = _row(
+        ["呃，华为云和 Ascend P2，", "在深圳。"],
+        {1: "华为云, Ascend P2, P3", 2: "深圳, P3"},
+    )
+    new = _row(["华为", "云和 Asc", None, "end P2，在深圳。"])
+    _compare(
+        old,
+        new,
+        [(1, None, "split"), (2, 4, "relocated")],
+        {1: "华为云, P3", 2: "Ascend P2", 4: "深圳, P3"},
+    )
+    old = _row(["介绍华为云和黑后。"], {1: "华为云, 黑后, 云盘"})
+    outcomes = _compare(
+        old, _row(["介绍华为云"]), [(1, 1, "partial")], {1: "华为云, 云盘"}
+    )
+    assert [e["status"] for e in outcomes[0]["terms"]] == ["position", "term_missing"]
+
+
+def test_transcript_position_beats_identical_reply_and_time_for_repeats():
+    x = "你好华为云"
+    old = _row([x, x, None, x, x], {2: "华为云"})
+    new = _row([x + x, x, None, None, x])
+    _compare(old, new, [(2, 1, "relocated")], {1: "华为云"})
+    old = _row([x, x], {2: "华为云"})
+    _compare(old, _row([x, None]), [(2, None, "outside_cut")], {})
+    old = _row([x + x], {1: "华为云, 测试"})
+    _compare(old, _row([x, x]), [(1, None, "split")], {1: "华为云, 测试", 2: "华为云"})
+
+
+def test_two_speakers_in_one_old_turn_split_but_never_crossed():
+    old = _row(["华为云" + SPK_CHANGE + "黑后"], {1: "华为云, 黑后"})
+    _compare(
+        old,
+        _row(["华为云", None, SPK_CHANGE + "黑后"]),
+        [(1, None, "split")],
+        {1: "华为云", 3: "黑后"},
+    )
+    # A term split by a speaker boundary cannot serve as a positive.
+    _compare(
+        _row(["介绍华为云"], {1: "华为云"}),
+        _row(["介绍华为", SPK_CHANGE + "云"]),
+        [(1, None, "term_missing")],
+        {},
+    )
+
+
+def test_shift_only_does_not_imply_trim():
+    _compare(
+        _row(["夏天", "喝香槟。"], {2: "香槟"}),
+        _row(["夏天喝香槟。"]),
+        [(2, 1, "relocated")],
+        {1: "香槟"},
+    )
+    _compare(
+        _row(["华为云", None, None, None], {1: "华为云"}),
+        _row([None, None, None, "华为云"]),
+        [(1, 4, "relocated")],
+        {4: "华为云"},
+    )
+    _compare(
+        _row(["华为"], {1: "华为"}),
+        _row([None, "华为"]),
+        [(1, 2, "relocated")],
+        {2: "华为"},
+    )
 
 
 def test_unchanged_first_word_cannot_restore_a_cross_turn_term_after_tail_trim():
@@ -112,10 +230,7 @@ def test_context_selects_only_unambiguous_hit_and_respects_switches():
     [
         (["讲华为云"], [None, "讲华为云，讲华为云"], 1, "华为云", "relocated"),
         (["华为云", None], [None, "华为云。", "华为云。"], 1, "华为云", "ambiguous"),
-        (["华为云和黑后", None], ["华为云", "和黑后"], 1, "华为云, 黑后", "ambiguous"),
         (["夜间开会", None], [None, "夜间开会"], 1, "香槟", "no_anchor"),
-        (["夏天", "喝香槟。"], ["夏天喝香槟。"], 2, "香槟", "outside_cut"),
-        (["华为云"], [None, None, None, "华为云"], 1, "华为云", "too_far"),
         (["开会用华为云"], [None, "散场用华为云"], 1, "华为云", "context_changed"),
         (["测试 P2"], [None, "测试 P20"], 1, "P2", "term_missing"),
         (["a part"], [None, "a part"], 1, "apart", "no_anchor"),
@@ -132,7 +247,7 @@ def test_context_selects_only_unambiguous_hit_and_respects_switches():
             "华为云",
             "term_missing",
         ),
-        (["华为"], [None, "华为"], 1, "华为", "weak_anchor"),
+        (["华为"], [None, "华为发布"], 1, "华为", "weak_anchor"),
     ],
 )
 def test_conservative_relocation(before, after, turn, terms, status):
