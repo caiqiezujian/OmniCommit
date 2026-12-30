@@ -228,7 +228,7 @@ def publish(root, parts, recipe, workers, entity_counts):
     return seal(stage, output, stats, first, plan)
 
 
-def seal(stage, output, stats, first, plan, *, silence=None):
+def seal(stage, output, stats, first, plan, *, silence=None, backfill=None):
     """Publish a matching pair of JSONLs, token files and packing preflight."""
     size, mtime = identity(stage / "train.jsonl")
     save(
@@ -265,6 +265,9 @@ def seal(stage, output, stats, first, plan, *, silence=None):
         result["silence"] = silence
         result["files"]["report.md"] = identity(stage / "report.md")
         result["files"]["duplicates.jsonl"] = identity(stage / "duplicates.jsonl")
+    if backfill is not None:
+        result["backfill"] = backfill
+        result["files"]["backfill.jsonl"] = identity(stage / "backfill.jsonl")
     save(stage / "summary.json", result)
     stage.rename(output)
     return result

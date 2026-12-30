@@ -20,6 +20,7 @@ FOURTH = HERE.parent
 sys.path[:0] = [str(HERE), str(FOURTH), str(FOURTH / "Data-Scripts")]
 
 import append_silence
+import backfill
 import checkpoints as cp
 import entity_index
 import finish
@@ -147,6 +148,9 @@ def run(args):
     if args.stage == "append-silence":
         append_silence.append(root, args.silence or SILENCE, args.workers)
         return
+    if args.stage == "backfill":
+        backfill.run(root, args.input, args.workers)
+        return
     if args.stage == "cache":
         cache(args)
         return
@@ -218,7 +222,14 @@ def run(args):
 def cache(args):
     parent = cp.stage_root(args.root, "entities")
     folder = parent / (append_silence.OUTPUT if args.with_silence else "final")
-    if not args.with_silence and (parent / append_silence.OUTPUT).exists():
+    if args.with_hints:
+        folder = parent / backfill.OUTPUT
+    elif (parent / backfill.OUTPUT).exists():
+        print(
+            "[提示] 本次缓存不含第三批回填。使用回填版请运行 cache --with-hints。",
+            flush=True,
+        )
+    elif not args.with_silence and (parent / append_silence.OUTPUT).exists():
         print(
             "[提示] 本次缓存原始 final，不包含追加的静音。缓存追加版请使用 cache --with-silence。",
             flush=True,
@@ -269,14 +280,25 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("stage", choices=(*STEPS, "all", "append-silence", "cache"))
+    parser.add_argument(
+        "stage", choices=(*STEPS, "all", "append-silence", "backfill", "cache")
+    )
+    parser.add_argument(
+        "--input", type=Path, help="backfill 使用的第三批加好干预词的 train.jsonl"
+    )
     parser.add_argument(
         "--silence",
         type=Path,
         help=f"append-silence 使用的全 WAIT 清单，默认为 {SILENCE}",
     )
-    parser.add_argument(
+    cache_source = parser.add_mutually_exclusive_group()
+    cache_source.add_argument(
         "--with-silence", action="store_true", help="cache 使用已追加静音的训练集"
+    )
+    cache_source.add_argument(
+        "--with-hints",
+        action="store_true",
+        help="cache 使用追加静音并回填第三批热词的训练集",
     )
     parser.add_argument(
         "--root",
@@ -300,10 +322,12 @@ def main(argv=None):
         default=Path("/data/shc/pretrained_models/Qwen3-Omni-30B-A3B-Instruct"),
     )
     args = parser.parse_args(argv)
+    if (args.stage == "backfill") != (args.input is not None):
+        parser.error("仅 backfill 必须提供 --input 第三批加好干预词的 train.jsonl")
     if args.silence and args.stage != "append-silence":
         parser.error("--silence 仅用于 append-silence")
-    if args.with_silence and args.stage != "cache":
-        parser.error("--with-silence 仅用于 cache")
+    if (args.with_silence or args.with_hints) and args.stage != "cache":
+        parser.error("--with-silence 和 --with-hints 仅用于 cache")
     if not 1 <= args.workers <= 32 or (
         args.shard_rows is not None and args.shard_rows < 1
     ):

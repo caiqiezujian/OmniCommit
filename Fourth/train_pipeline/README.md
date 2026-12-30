@@ -124,9 +124,36 @@ cat datasets/1230/train_pipeline/v2/final_with_silence/report.md
 - 以去重后合计录音数的 2% 向下取整，扣除已经混合的条数，只在新增静音里补齐。沿用原种子和 2–8 秒合并规则，不足一秒的尾块单独保留。可合并行不足时，报告会列出缺额。新增来源在 `origins.jsonl` 中标为 `silence`。
 - 重跑同一条命令可续跑。静音预检或原文件复制中断时会重做准备，准备完成后按静音分片续写。完成后重复运行直接复用，输入有变动时停止，避免重复追加。
 
+### 6.2 回填第三批干预词
+
+先完成 6.1。保留之前 `export_new_data.sh` 导出的 `datasets/1230/train_pipeline/v2/new_data/mapping.jsonl` 即可，原始子集 train 可以已被加词版替换。只需把 `--input` 改成容器内第三批**完整的**加词后文件路径，包含这一批中未加词的录音。使用默认目录时运行
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u train_pipeline/run.py backfill \
+  --input "/填写容器内加好干预词的第三批路径/train.jsonl" \
+  --workers 32
+cat datasets/1230/train_pipeline/v2/final_with_hints/report.md
+~~~
+
+- 脚本按 `mapping.jsonl` 的原始训练行号核对 `final_with_silence/origins.jsonl` 中的第三批来源、批内行号和 Mix 宽度。加词文件可以乱序，按完整音频路径一一匹配，并逐轮比较音频引用、角色、答案及结束标记。以本次实际导出的第三批为准，不追加录音。
+- 只将音频 user 轮提供的有效 `Entity Reference: 词一, 词二\n<audio>` 写回同一轮。这里的 `\n` 表示换行。只提供 `<audio>` 时保留这一轮原有提示。沿用主集的最新 system 指令、音频、WAIT、DIRECT、说话人、去尾和全部 Mix。即使原先选中的 6–8 秒块现在有了热词，也保留原宽度。`summary.json` 的 `mix.quotas` 仍为抽样当时的分组。
+- 32 进程检查第三批训练格式及音频头。未回填行原样复制，沿用之前的预检。核对整批覆盖，发现重复、缺失、分块或正文变化、无有效修改时停止发布。新预检更新带词行数、轮数、样例字节偏移及文件信息。原数据和缓存不动，请预留一份新 train 和索引的磁盘空间。
+- 新目录 `v2/final_with_hints/` 包含 `train.jsonl`、`origins.jsonl`、`train.jsonl.preflight.json`、token 文件、`summary.json` 和 `report.md`。`backfill.jsonl` 记录第三批的输入行、子集行、原 train 行和修改的 user 轮。核对阶段中断后重新核对，写出阶段按断点恢复。输入未变化时重复运行原命令即可，不会重复注入。
+
 ### 7. 单独构建训练缓存
 
 在已有 ms-swift 3.x 训练环境执行，确保模型和数据在相同绝对路径可读。这里使用 Hugging Face 基座。若训练基座不同，请修改 `--model`。
+
+**已追加静音且已回填第三批的版本**用下面的命令构建新缓存。训练时选择 `datasets/1230/train_pipeline/v2/final_with_hints/train.cache`。下面的三种版本按需选一种。
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u train_pipeline/run.py cache --with-hints --workers 32
+cat datasets/1230/train_pipeline/v2/final_with_hints/train.cache/fourth_cache.json
+~~~
+
+**原始 final 版本**不含单独追加的静音和第三批回填。
 
 ~~~bash
 cd /data/yb/Code/OmniCommit/Fourth
