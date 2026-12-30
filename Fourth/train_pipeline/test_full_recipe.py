@@ -1,6 +1,7 @@
 """Run the full CPU recipe on small WAVs across multiple checkpoint boundaries."""
 
 import json
+import os
 import subprocess
 import sys
 import wave
@@ -42,6 +43,17 @@ def _write(path, rows):
     return str(path)
 
 
+def test_default_term_manifests():
+    help_text = subprocess.check_output(
+        [sys.executable, "-B", str(HERE / "run.py"), "--help"],
+        env={**os.environ, "COLUMNS": "4096", "PYTHONIOENCODING": "utf-8"},
+        encoding="utf-8",
+        timeout=30,
+    )
+    for relative in ("1221/TTS.timestamps.jsonl", "1224/merged.timestamps_v2.jsonl"):
+        assert str(HERE.parent / "datasets" / relative) in help_text
+
+
 def test_full_recipe_and_resume(tmp_path):
     # Exactly three mergeable recordings, one per class. At 2% of 150 all
     # three must be selected, independent of the seed and the worker count.
@@ -59,11 +71,13 @@ def test_full_recipe_and_resume(tmp_path):
         "keep_blocks": 1,
         "keep_audio_ms": [0, 1600],
     }
+    paired = _sample(tmp_path / "1230/new_data/paired.wav", "已经出发。", 850)
+    paired.update(source_batch="1230/new_data", source_batch_line=7)
     main = tmp_path / "timestamps.jsonl"
     others = [
-        _sample(tmp_path / f"ordinary{i}.wav", "已经到达。", 900) for i in range(144)
+        _sample(tmp_path / f"ordinary{i}.wav", "已经到达。", 900) for i in range(142)
     ]
-    _write(main, [entity, plain, trim, *others])
+    _write(main, [entity, plain, trim, paired, *others])
     raw, _, error = sources.convert("main", json.dumps(entity).encode(), 1, tmp_path)
     assert error is None
     old = json.loads(raw)
@@ -79,16 +93,31 @@ def test_full_recipe_and_resume(tmp_path):
     first = {
         "术语": "甲",
         "句子": "呃，甲。",
-        "audio": _wav(tmp_path / "old.wav"),
+        "audio": _wav(tmp_path / "TTS-terms-2/audio/old.wav"),
         "timestamps": [{"start_ms": 0, "end_ms": 850, "text": "呃，甲。"}],
     }
     second = {
         "term": "乙",
         "text": "呃，乙。",
         "split_text": "呃，乙。",
-        "audio": _wav(tmp_path / "new.wav"),
+        "audio": _wav(tmp_path / "entity_yb_tts/audio/new.wav"),
         "timestamps": [{"start_ms": 0, "end_ms": 850, "text": "呃，乙。"}],
     }
+    # The two old recordings of 乙 are superseded. Their WAVs need not exist.
+    replaced = [
+        {
+            "术语": " 乙 ",
+            "句子": second["text"],
+            "timestamps": second["timestamps"],
+            "audio": str(tmp_path / f"replaced{i}.wav"),
+        }
+        for i in range(2)
+    ]
+    another = dict(second, audio=_wav(tmp_path / "entity_yb_tts/audio/another.wav"))
+    first_path = tmp_path / "1221/TTS.timestamps.jsonl"
+    second_path = tmp_path / "1224/merged.timestamps_v2.jsonl"
+    first_path.parent.mkdir()
+    second_path.parent.mkdir()
     _wav(tmp_path / "residual/silence.wav", 8)
     root = tmp_path / "out"
     command = [
@@ -101,9 +130,9 @@ def test_full_recipe_and_resume(tmp_path):
         "--timestamps",
         str(main),
         "--tts1",
-        _write(tmp_path / "first.jsonl", [first]),
+        _write(first_path, [first, *replaced]),
         "--tts2",
-        _write(tmp_path / "second.jsonl", [second]),
+        _write(second_path, [second, another]),
         "--residual",
         str(tmp_path / "residual"),
         "--old-train",
@@ -127,7 +156,16 @@ def test_full_recipe_and_resume(tmp_path):
     assert (v2 / "report.md").stat().st_size
     move = json.loads((v2 / "migration.jsonl").read_bytes())["moves"][0]
     assert move["status"] == "split" and move["new_turns"] == [1, 3]
-    stats = json.loads((v2 / "summary.json").read_bytes())["entities"]
+    summary = json.loads((v2 / "summary.json").read_bytes())
+    assert summary["sources"]["tts1_replaced"] == 2
+    assert (
+        summary["sources"]["shared_terms"]
+        == summary["sources"]["first_only_terms"]
+        == 1
+    )
+    assert summary["build"]["paired"] == summary["build"]["tts1"] == 1
+    assert summary["build"]["tts2"] == 2
+    stats = summary["entities"]
     assert (
         stats["migrated_turns"]
         == stats["split_groups"]
@@ -142,7 +180,20 @@ def test_full_recipe_and_resume(tmp_path):
     )
     preflight = json.loads((final / "train.jsonl.preflight.json").read_bytes())
     assert preflight["source"] == str(train)
-    assert (final / "origins.jsonl").stat().st_size
+    origins = [
+        json.loads(line) for line in (final / "origins.jsonl").read_bytes().splitlines()
+    ]
+    assert [o["train_line"] for o in origins] == list(range(1, 151))
+    assert [
+        (o["train_line"], o["source_batch_line"])
+        for o in origins
+        if o.get("source_batch") == "1230/new_data"
+    ] == [(4, 7)]
+    assert [
+        (o["terms_batch"], o["term"], o["source_line"])
+        for o in origins
+        if o["source"] == "terms"
+    ] == [(1, "甲", 1), (2, "乙", 1), (2, "乙", 2)]
     mixed, replies, hints = {}, {}, []
     for row in rows:
         validate_row(row, tokens, check_headers=True)
@@ -175,6 +226,7 @@ def test_full_recipe_and_resume(tmp_path):
     assert replies["entity"].replace(DIRECT, "").replace(WAIT, "") == "".join(chunks)
     assert "呃" not in replies["plain"] and "我们出发" in replies["plain"]
     assert "呃，甲" in replies["old"] and "呃，乙" in replies["new"]
+    assert "呃，乙" in replies["another"] and "已经出发" in replies["paired"]
     assert replies["silence"] and not replies["silence"].replace(WAIT, "")
     subprocess.run(command, check=True, timeout=120)
     assert train.stat().st_mtime_ns == mtime

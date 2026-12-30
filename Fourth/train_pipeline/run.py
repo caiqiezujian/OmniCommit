@@ -29,9 +29,7 @@ from bc_realign.resegment import exclusive
 DATA = FOURTH / "datasets"
 DEFAULTS = {
     "timestamps": DATA / "1230/timestamp_punctuated/timestamped.jsonl",
-    "tts1": Path(
-        "/data/data_process/yb/multilingual_asr/data/TTS-terms-2/timestamped.jsonl"
-    ),
+    "tts1": DATA / "1221/TTS.timestamps.jsonl",
     "tts2": DATA / "1224/merged.timestamps_v2.jsonl",
     "residual": DATA / "sft90_gspo10_1128/residual_20000/audio",
     "old_train": DATA / "1224/sft_entity/train.jsonl",
@@ -97,8 +95,8 @@ def report(root, report):
     text = [
         "# Fourth 训练数据构建",
         "",
-        f"主集保留 {b['main']:,} 行，其中去尾 {b['trim_tail']:,} 行、新批次 {b['paired']:,} 行。主集拒收 {b['rejected']:,} 行。",
-        f"第一批术语 {b['tts1']:,} 行，第二批术语 {b['tts2']:,} 行，全 WAIT 残差 {b['residual']:,} 行。",
+        f"主集保留 {b['main']:,} 行，其中去尾 {b['trim_tail']:,} 行，已含 1230/new_data {b['paired']:,} 行。主集拒收 {b['rejected']:,} 行。",
+        f"第一批独有 {aux['first_only_terms']:,} 个术语，保留 {b['tts1']:,} 行。第二批保留 {b['tts2']:,} 行。全 WAIT 残差 {b['residual']:,} 行。",
         f"第二批覆盖 {aux['shared_terms']:,} 个共同术语，替换第一批 {aux['tts1_replaced']:,} 行。两批分别排除尖括号正文 {aux['tts1_filtered']:,} 和 {aux['tts2_filtered']:,} 行。",
         f"主集清理 {c['changed_turns']:,} 轮口水词，其中 {c['to_wait']:,} 轮改为 WAIT。",
         "",

@@ -53,7 +53,7 @@ def build(root, part, stage):
             stats["trim_tail"] += (info.get("edge_triage") or {}).get(
                 "action"
             ) == "trim_tail"
-            stats["paired"] += bool(info.get("source_batch"))
+            stats["paired"] += info.get("source_batch") == "1230/new_data"
         if stats["input"] != part["rows"] or src.tell() != part["stop"]:
             raise ValueError(f"{source} 分片长度发生变化")
     return stats

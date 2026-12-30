@@ -1,8 +1,10 @@
 # 1230 全量训练集构建
 
-在 `Fourth` 下运行。使用已经应用换语种标点的全量清单、两批单人术语 TTS、原有去人声 WAV 和 **mix 前**的旧热词训练集。沿用仓库的 1 秒重铸、口水词检查、分块及训练校验代码。无模型推理，不改动输入 JSONL 或 WAV。
+在 `Fourth` 下运行。使用已经应用换语种标点的全量清单、两批单人术语 TTS、原有去人声 WAV 和 **mix 前**的旧热词训练集。`1230/new_data` 已在主集中，按 `source_batch` 标记统计，不再单独追加。旧 train 只用于提取干预词。无模型推理，不改动输入 JSONL 或 WAV。
 
-**从旧版升级**　等正在写同一目录的旧进程退出后更新代码，继续使用原来的 `--root`。若原来已经完成 clean，只需执行下方第 2、5、6 步。新版需要重读旧 train 一次，另建 `index/hints_v2.sqlite3`。prepare、build、clean 已完成的分片可以复用。旧版的干预词清单、混合结果和缓存均保留，训练请使用新版 `v2/final/`。
+**更换第一批清单**　第一批默认读取 `datasets/1221/TTS.timestamps.jsonl`，原有 WAV 绝对路径不变。旧任务若未生成 `recipe.json`，直接按下面命令运行。已有断点会记住原来的输入路径。若路径不同，每步加 `--root datasets/1230/train_pipeline_tts` 从头构建，并相应替换下文查看结果的目录。无需删除旧任务。
+
+如果所有输入均未变动，只升级干预词迁移逻辑，已经完成 clean 的任务可沿用原目录，执行第 2、5、6 步。新索引为 `index/hints_v2.sqlite3`，训练使用 `v2/final/`。
 
 ## 运行
 
@@ -27,7 +29,7 @@ python3 -u train_pipeline/run.py all --workers 32
 ~~~bash
 python3 -u train_pipeline/run.py prepare \
   --timestamps datasets/1230/timestamp_punctuated/timestamped.jsonl \
-  --tts1 /data/data_process/yb/multilingual_asr/data/TTS-terms-2/timestamped.jsonl \
+  --tts1 datasets/1221/TTS.timestamps.jsonl \
   --tts2 datasets/1224/merged.timestamps_v2.jsonl \
   --residual datasets/sft90_gspo10_1128/residual_20000/audio \
   --old-train datasets/1224/sft_entity/train.jsonl \

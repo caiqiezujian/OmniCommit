@@ -110,6 +110,7 @@ def _split(path, source, rows):
 
 def prepare(root, recipe, workers):
     files = {k: Path(v) for k, v in recipe["paths"].items()}
+    print(f"[术语] 第一批 {files['tts1']}，第二批 {files['tts2']}", flush=True)
     folder = root / "prepare"
     if not folder.exists():
         with new_dir(folder) as dest:
@@ -135,7 +136,18 @@ def prepare(root, recipe, workers):
         orig = files["timestamps" if name == "main" else name]
         path = orig if name == "main" else folder / f"{name}.jsonl"
         parts.append(dict(job, id=f"{number:06d}", path=path, audio_root=orig.parent))
-    print(f"[准备] 共 {len(parts):,} 片，辅助数据 {manifest['sources']}", flush=True)
+    aux = manifest["sources"]
+    print(
+        f"[术语] 第一批独有 {aux['first_only_terms']:,} 个术语，保留 {aux['tts1']:,} 行。"
+        f"重合 {aux['shared_terms']:,} 个术语，替换第一批 {aux['tts1_replaced']:,} 行。"
+        f"第二批合格录音全部保留 {aux['tts2']:,} 行。",
+        flush=True,
+    )
+    print(
+        f"[准备] 共 {len(parts):,} 片，去人声 {aux['residual']:,} 行。"
+        f"第一、二批分别过滤尖括号正文 {aux['tts1_filtered']:,}、{aux['tts2_filtered']:,} 行。",
+        flush=True,
+    )
     return parts
 
 
