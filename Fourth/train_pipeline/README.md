@@ -109,6 +109,21 @@ cat datasets/1230/train_pipeline/v2/final/train.jsonl.preflight.json
 | `final/train.jsonl.preflight.json` | 训练预检及首个热词和普通样例的字节偏移 |
 | `report.md`、`summary.json` | 分来源、清理、迁移和混合统计 |
 
+### 6.1 向已完成的训练集追加独立静音
+
+`all` 已包含去人声的 residual 数据。另有单独构建的静音清单时，在 `Fourth` 下执行一次下面的命令，无需重跑前六步。默认使用 `datasets/sft90_gspo10_1128/train.silence.1000ms.jsonl`，其他位置可用 `--silence` 指定。自定义过 `--root` 时继续使用相同的目录。
+
+~~~bash
+python3 -u train_pipeline/run.py append-silence --workers 32
+cat datasets/1230/train_pipeline/v2/final_with_silence/report.md
+~~~
+
+结果在 `v2/final_with_silence/`。请为新 train、来源索引和追加的静音预留磁盘空间。脚本读取并原样复制 `v2/final/` 中的 train 和 origins，核对原 Prompt、行号和混合数量，保留第三批行号、干预、原有 Mix 和去尾范围。第三批单独导出后新增的提示仍需另行回填。
+
+- 只接受 1 秒分块、全 WAIT、无干预的静音清单，检查音频头、边界和结束轮。追加行统一使用最新的 `ENTITY_SPEAKER_DIGITS`。按规范化后的完整音频路径去重，跳过的行写入 `duplicates.jsonl`。保留不同目录的同名录音。
+- 以去重后合计录音数的 2% 向下取整，扣除已经混合的条数，只在新增静音里补齐。沿用原种子和 2–8 秒合并规则，不足一秒的尾块单独保留。可合并行不足时，报告会列出缺额。新增来源在 `origins.jsonl` 中标为 `silence`。
+- 重跑同一条命令可续跑。静音预检或原文件复制中断时会重做准备，准备完成后按静音分片续写。完成后重复运行直接复用，输入有变动时停止，避免重复追加。
+
 ### 7. 单独构建训练缓存
 
 在已有 ms-swift 3.x 训练环境执行，确保模型和数据在相同绝对路径可读。这里使用 Hugging Face 基座。若训练基座不同，请修改 `--model`。
@@ -122,6 +137,12 @@ cat datasets/1230/train_pipeline/v2/final/train.cache/fourth_cache.json
 ~~~
 
 复用原缓存器，统计长度上限 4096，打乱种子 42。确认 rows、over_limit 和 entity_probe_verified。训练数据参数使用 `datasets/1230/train_pipeline/v2/final/train.cache`。请勿混入旧缓存或 1 秒分片的 turns 索引。
+
+**含独立静音的版本**使用下面这条命令替代上面的缓存命令。它读取 `v2/final_with_silence/train.jsonl`，缓存写到同目录的 `train.cache`。原版缓存不包含新增录音。
+
+~~~bash
+python3 -u train_pipeline/run.py cache --with-silence --workers 32
+~~~
 
 ## 中断与恢复
 

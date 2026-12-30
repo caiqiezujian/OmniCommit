@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 FOURTH = HERE.parent
 sys.path[:0] = [str(HERE), str(FOURTH), str(FOURTH / "Data-Scripts")]
 
+import append_silence
 import checkpoints as cp
 import entity_index
 import finish
@@ -27,6 +28,7 @@ import stages
 from bc_realign.resegment import exclusive
 
 DATA = FOURTH / "datasets"
+SILENCE = DATA / "sft90_gspo10_1128/train.silence.1000ms.jsonl"
 DEFAULTS = {
     "timestamps": DATA / "1230/timestamp_punctuated/timestamped.jsonl",
     "tts1": DATA / "1221/TTS.timestamps.jsonl",
@@ -142,6 +144,9 @@ def report(root, report):
 
 def run(args):
     root = args.root
+    if args.stage == "append-silence":
+        append_silence.append(root, args.silence or SILENCE, args.workers)
+        return
     if args.stage == "cache":
         cache(args)
         return
@@ -211,7 +216,13 @@ def run(args):
 
 
 def cache(args):
-    folder = cp.stage_root(args.root, "entities") / "final"
+    parent = cp.stage_root(args.root, "entities")
+    folder = parent / (append_silence.OUTPUT if args.with_silence else "final")
+    if not args.with_silence and (parent / append_silence.OUTPUT).exists():
+        print(
+            "[提示] 本次缓存原始 final，不包含追加的静音。缓存追加版请使用 cache --with-silence。",
+            flush=True,
+        )
     train = folder / "train.jsonl"
     out = folder / "train.cache"
     report = cp.read(folder / "summary.json")
@@ -258,7 +269,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("stage", choices=(*STEPS, "all", "cache"))
+    parser.add_argument("stage", choices=(*STEPS, "all", "append-silence", "cache"))
+    parser.add_argument(
+        "--silence",
+        type=Path,
+        help=f"append-silence 使用的全 WAIT 清单，默认为 {SILENCE}",
+    )
+    parser.add_argument(
+        "--with-silence", action="store_true", help="cache 使用已追加静音的训练集"
+    )
     parser.add_argument(
         "--root",
         type=Path,
@@ -281,6 +300,10 @@ def main(argv=None):
         default=Path("/data/shc/pretrained_models/Qwen3-Omni-30B-A3B-Instruct"),
     )
     args = parser.parse_args(argv)
+    if args.silence and args.stage != "append-silence":
+        parser.error("--silence 仅用于 append-silence")
+    if args.with_silence and args.stage != "cache":
+        parser.error("--with-silence 仅用于 cache")
     if not 1 <= args.workers <= 32 or (
         args.shard_rows is not None and args.shard_rows < 1
     ):

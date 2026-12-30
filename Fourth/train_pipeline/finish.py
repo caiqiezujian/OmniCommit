@@ -57,7 +57,7 @@ def sample(root, parts, recipe):
     }
 
 
-def _merge(row, seed, counts):
+def merge_recording(row, seed, counts):
     hints = mix.hint_turns(row)
     widths = mix.group_widths(
         mix.full_seconds(row),
@@ -106,7 +106,7 @@ def render(root, part, dest, selected, seed):
             origin["train_line"] = n
             try:
                 if n in selected:
-                    row, origin["mix_widths"] = _merge(row, seed + n, counts)
+                    row, origin["mix_widths"] = merge_recording(row, seed + n, counts)
                 if row["messages"][0]["content"] != ENTITY_SPEAKER_DIGITS:
                     raise ValueError("system prompt 不匹配")
                 validate_row(row, recast_1s.POLICY.tokens, check_headers=True)
@@ -133,18 +133,19 @@ def render(root, part, dest, selected, seed):
     return dest, counts, first
 
 
-def _assemble(root, parts, recipe, workers, stage, selected, plan):
+def assemble(
+    root, parts, workers, stage, selected, plan, *, renderer=render, prefix=None
+):
     """Commit file offsets only after flushing BOTH streams, never append twice."""
     progress = stage / "progress.json"
+    base = prefix or {"ends": dict.fromkeys(FILES, 0), "counts": {}, "first": {}}
     if not progress.exists():
         save(
             progress,
             {
                 "done": 0,
                 "plan": plan,
-                "ends": dict.fromkeys(FILES, 0),
-                "counts": {},
-                "first": {},
+                **base,
             },
         )
     state = read(progress)
@@ -152,9 +153,8 @@ def _assemble(root, parts, recipe, workers, stage, selected, plan):
         raise ValueError("mix 断点抽样方案不匹配")
     done = state["done"]
     stats = Counter(state["counts"])
-    if not 0 <= done <= len(parts) or stats["rows"] != sum(
-        p["kept"] for p in parts[:done]
-    ):
+    expected = base["counts"].get("rows", 0) + sum(p["kept"] for p in parts[:done])
+    if not 0 <= done <= len(parts) or stats["rows"] != expected:
         raise ValueError("mix 断点行数与源分片不一致")
     print(f"[mix] 复用 {done}/{len(parts)} 片，按顺序写出并核查音频文件头", flush=True)
     with TemporaryDirectory(dir=root, prefix=".render-") as tmp, ExitStack() as stack:
@@ -165,7 +165,7 @@ def _assemble(root, parts, recipe, workers, stage, selected, plan):
                 raise ValueError(f"不接受软链接作为临时训练文件 {path}")
             stream = stack.enter_context(path.open("a+b"))
             end = state["ends"][name]
-            if stream.tell() < end:
+            if end < base["ends"][name] or stream.tell() < end:
                 raise ValueError(f"已保存的训练文件不完整 {name}")
             if stream.tell() != end:
                 stream.truncate(end)
@@ -177,12 +177,12 @@ def _assemble(root, parts, recipe, workers, stage, selected, plan):
                 p,
                 Path(tmp) / p["id"],
                 selected.intersection(range(p["base"] + 1, p["base"] + p["kept"] + 1)),
-                recipe["seed"],
+                plan["seed"],
             )
             for p in parts[done:]
         )
         for index, (dest, delta, first) in enumerate(
-            ordered(render, jobs, workers), done + 1
+            ordered(renderer, jobs, workers), done + 1
         ):
             for kind, pos in first.items():
                 state["first"].setdefault(kind, dst["train.jsonl"].tell() + pos)
@@ -217,7 +217,7 @@ def publish(root, parts, recipe, workers, entity_counts):
     stage = folder / ".assembling"
     stage.mkdir(exist_ok=True)
     selected, plan = sample(root, parts, recipe)
-    stats, first = _assemble(root, parts, recipe, workers, stage, selected, plan)
+    stats, first = assemble(root, parts, workers, stage, selected, plan)
     if (
         stats["rows"] != entity_counts["rows"]
         or stats["mixed"] != len(selected)
@@ -225,6 +225,11 @@ def publish(root, parts, recipe, workers, entity_counts):
     ):
         raise ValueError("最终训练集的录音数、混合行数或热词行数与计划不符")
     verify_inputs(recipe)
+    return seal(stage, output, stats, first, plan)
+
+
+def seal(stage, output, stats, first, plan, *, silence=None):
+    """Publish a matching pair of JSONLs, token files and packing preflight."""
     size, mtime = identity(stage / "train.jsonl")
     save(
         stage / "train.jsonl.preflight.json",
@@ -233,7 +238,7 @@ def publish(root, parts, recipe, workers, entity_counts):
             "source_size": size,
             "source_mtime_ns": mtime,
             "rows": stats["rows"],
-            "updated": 0,
+            "updated": stats.get("silence_prompt_updates", 0),
             "entity_rows": stats["entity_rows"],
             "entity_turns": stats["entity_turns"],
             "audio_check": "headers",
@@ -256,6 +261,10 @@ def publish(root, parts, recipe, workers, entity_counts):
             )
         },
     }
+    if silence is not None:
+        result["silence"] = silence
+        result["files"]["report.md"] = identity(stage / "report.md")
+        result["files"]["duplicates.jsonl"] = identity(stage / "duplicates.jsonl")
     save(stage / "summary.json", result)
     stage.rename(output)
     return result

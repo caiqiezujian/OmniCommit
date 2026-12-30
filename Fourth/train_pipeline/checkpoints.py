@@ -80,7 +80,7 @@ def verify_inputs(recipe):
         raise ValueError("处理期间输入文件发生变化，未发布结果")
 
 
-def _split(path, source, rows):
+def split_parts(path, source, rows):
     with path.open("rb", buffering=4 << 20) as stream:
         start = count = 0
         for raw in stream:
@@ -120,7 +120,7 @@ def prepare(root, recipe, workers):
             jobs = []
             for name in ("main", "tts1", "tts2", "residual"):
                 path = files["timestamps"] if name == "main" else dest / f"{name}.jsonl"
-                jobs.extend(_split(path, name, recipe["shard_rows"]))
+                jobs.extend(split_parts(path, name, recipe["shard_rows"]))
             verify_inputs(recipe)
             manifest = {
                 "sources": aux,
