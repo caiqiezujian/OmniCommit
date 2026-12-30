@@ -115,3 +115,7 @@ head -n 80 Fourth/datasets/1224/timestamp_audit/review_rejudge/report.md
 这四份仅覆盖原待复核子集。抽查后可将前两份作为原可用集的增量，后续使用支持 `edge_triage.keep_audio_ms` 的 recast。不要把根目录的判定文件交给 SFT。
 
 报告 `report.md` 与 `summary.json` 含四类数量、按语种分布、原原因与新去向、数字差异消除情况。`examples.md` 和 `examples.jsonl` 按动作、语种及最终原因抽样，包含原行号和转录对照。仅看终端时可以直接复制上方命令显示的报告内容。
+
+### 用 Qwen 27B 复核规则仍无法确定的记录
+
+上一步带上 `--export-timestamps` 后，可按 [Qwen 文本复核命令](qwen_review.md) 处理剩余待复核子集。仅使用已保存的首尾转录，试跑分片在全量推理时自动复用。
