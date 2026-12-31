@@ -171,6 +171,27 @@ cat datasets/1230/train_pipeline/v2/final/train.cache/fourth_cache.json
 python3 -u train_pipeline/run.py cache --with-silence --workers 32
 ~~~
 
+## 训练期间只读统计输出 Token
+
+在建缓存的环境里运行，使用 orjson 和 tokenizers。默认读取
+~~~text
+datasets/1230/train_pipeline/v2/final_with_hints/train.jsonl
+~~~
+
+~~~bash
+cd /data/yb/Code/OmniCommit/Fourth
+python3 -u train_pipeline/token_stats.py --workers 32
+cat datasets/1230/train_pipeline/v2/token_stats/report.md
+~~~
+
+脚本从旁边的 train.cache/fourth_cache.json 获取 hf_model，检查来源路径、大小、修改时间、协议词表和行数。只用本地 tokenizer.json。若移动过文件或目录，可用 --model 指定建缓存时的 Hugging Face 模型目录。--train 和 --output-dir 可指定其他输入及独立输出目录。
+
+每轮单独分词，保留空格。分母为 assistant 输出中受监督的正文（含标点）、WAIT、DIRECT 和全部 SPK_CHANGE。结束轮 WAIT 计入总数并单列。排除 ChatML 包装、用户热词、音频和历史干预中屏蔽的正文。原始 JSONL 按行全量统计，包含缓存中标为超长的行。
+
+report.md 和 summary.json 列出四类占比、含切换的录音及轮次、紧跟 DIRECT 和轮内的切换次数。对总数 T 和切换标签数 C，只把切换权重调为 w 时，切换的权重份额为 wC / (T + (w − 1)C)。模拟不改训练参数，实际效果需看漏报和误报等验证指标。
+
+脚本使用低 CPU 优先级，不打开音频或加载模型权重。与训练共用磁盘时，若训练数据加载变慢，可降低 --workers 或停止统计。
+
 ## 中断与恢复
 
 构建期间不要改输入 JSONL、WAV 或目录结构。校验路径、大小和修改时间，未逐个计算 WAV 的哈希。准备阶段中断会重新准备，旧词表索引按事务续跑。build、clean、entities 默认每 2048 行一片，完成的分片会复用。口水词和提示只保存差异，最后写出时应用。mix 按已写完的有序分片和两个输出文件的偏移量恢复，未提交的尾部会被截掉。重跑原步骤或执行 `python3 -u train_pipeline/run.py all` 即可，进程数可改。cache 是独立步骤，完整缓存可复用，未完成的缓存按原缓存器重新生成。
