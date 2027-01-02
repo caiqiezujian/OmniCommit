@@ -22,8 +22,8 @@ done
 [[ "$(tr ',' '\n' <<< "$gpu_ids" | sort -nu | wc -l)" -eq 8 ]] || die "GPU 编号重复"
 [[ "$micro" == 1 || "$micro" == 2 ]] || die "micro batch 仅支持 1 或 2"
 case "$mode" in
-  pilot) schedule=(--train_iters 3 --global_batch_size 64 --save_interval 3 --log_interval 1) ;;
-  full) schedule=(--max_epochs 1 --global_batch_size 2560 --save_interval 50 --log_interval 5) ;;
+  pilot) global_batch=64; schedule=(--train_iters 3 --save_interval 3 --log_interval 1) ;;
+  full) global_batch=2992; schedule=(--max_epochs 1 --save_interval 50 --log_interval 5) ;;
   *) die "请选择 pilot 或 full" ;;
 esac
 [[ -d "$model" && -d "$cache" ]] || die "需要 MCore 基座目录及现成的 train.cache"
@@ -48,6 +48,7 @@ python3 "$here/check_sft.py" "$cache/check.jsonl" --rows 2 --tokens-file "$cache
 mkdir -p -- "$(dirname -- "$out")"
 mkdir -- "$out"
 echo "[exp3] $mode | GPUs=$gpu_ids | cache=$cache | output=$out"
+echo "[exp3] micro_batch_size=$micro | global_batch_size=$global_batch"
 # freeze_aligner limits LoRA targets. Full audio projections are explicit modules_to_save.
 python3 -m torch.distributed.run \
   --nproc_per_node 8 --nnodes 1 --master_port "${EXP3_MASTER_PORT:-29683}" \
@@ -63,7 +64,7 @@ python3 -m torch.distributed.run \
   --load_from_cache_file false --split_dataset_ratio 0 --expert_model_parallel_size 2 \
   --moe_permute_fusion true --moe_grouped_gemm true \
   --moe_shared_expert_overlap true --moe_aux_loss_coeff 1e-3 \
-  --micro_batch_size "$micro" "${schedule[@]}" \
+  --micro_batch_size "$micro" --global_batch_size "$global_batch" "${schedule[@]}" \
   --recompute_granularity full --recompute_method uniform --recompute_num_layers 1 \
   --finetune true --cross_entropy_loss_fusion false \
   --lr 1e-4 --lr_warmup_fraction 0.05 --min_lr 1e-5 \

@@ -100,12 +100,13 @@ def test_cache_recipe(work, mode):
         "--padding_free": "true",
         "--split_dataset_ratio": "0",
         "--micro_batch_size": "1" if pilot else "2",
-        "--global_batch_size": "64" if pilot else "2560",
+        "--global_batch_size": "64" if pilot else "2992",
         "--save_interval": "3" if pilot else "50",
         ("--train_iters" if pilot else "--max_epochs"): "3" if pilot else "1",
     }
     for key, value in expected.items():
         assert train.count(key) == 1 and flags[key] == value, key
+    assert f"global_batch_size={flags['--global_batch_size']}" in run.stdout
     start = train.index("--modules_to_save") + 1
     assert train[start : start + 4] == [
         "word_embeddings",

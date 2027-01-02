@@ -2,7 +2,7 @@
 
 在原来的八卡 Megatron-SWIFT 3.x 训练环境中运行。等基线训练释放 GPU 后再启动。两次启动都读取原始 MCore 基座及同一个 Fourth 缓存，不继承试跑权重，也不改基线脚本。每次指定新的输出目录。
 
-## 试跑
+## 试跑（可选）
 
 ~~~bash
 cd /data/yb/Code/OmniCommit/Fourth
@@ -15,7 +15,7 @@ bash SFT-Scripts/train_sft_exp3.sh pilot \
 cat /data/yb/Code/OmniCommit/output/sft-1230-exp3-pilot/exp3_verified.json
 ~~~
 
-试跑只走 3 个优化步，global batch 为 64。准备阶段仍需读取缓存长度、计算 packing 方案并加载模型。看到日志「[exp3] 验证通过」且脚本正常结束后再启动正式训练。关注以下信号。
+试跑只走 3 个优化步，global batch 为 64。准备阶段仍需读取缓存长度、计算 packing 方案并加载模型。也可以直接启动正式训练，首次保存时会自动验证。试跑时关注以下信号。
 
 - checkpoint 应为 checkpoint-3，first_save_change_tokens 应大于零，first_save_loss_errors 应为零。
 - projector_peak_grad_norms 记录保存进程上两层权重的梯度范数峰值。程序检查梯度有限且非零、权重确实更新，并逐项比对导出的音频投影张量与内存中的值。
@@ -25,17 +25,18 @@ cat /data/yb/Code/OmniCommit/output/sft-1230-exp3-pilot/exp3_verified.json
 
 ~~~bash
 cd /data/yb/Code/OmniCommit/Fourth
+git pull --ff-only origin main
 mkdir -p logs
 nohup bash SFT-Scripts/train_sft_exp3.sh full \
   /data/yb/models/qwen3_omni_mcore_3.12.1 \
   /data/yb/Code/OmniCommit/Fourth/datasets/1230/train_pipeline/v2/final_with_hints/train.cache \
-  /data/yb/Code/OmniCommit/output/sft-1230-exp3-full \
+  /data/yb/Code/OmniCommit/output/sft-1230-exp3-full-bs2992 \
   --gpu-ids 0,1,2,3,4,5,6,7 \
-  > logs/train_sft_1230_exp3.log 2>&1 < /dev/null &
-tail -f logs/train_sft_1230_exp3.log
+  > logs/train_sft_1230_exp3_bs2992.log 2>&1 < /dev/null &
+tail -f logs/train_sft_1230_exp3_bs2992.log
 ~~~
 
-正式训练 1 个 epoch，global batch 2560，每 50 步保存。两种模式都使用 4096 packing、FlashAttention、micro batch 2、EP 2、学习率 1e-4。显存不足时把两条启动命令都加上 --micro-batch-size 1，全局 batch 不变。默认端口 29683，可通过 EXP3_MASTER_PORT 更改。
+正式训练 1 个 epoch，global batch 2992（16 × 187），每 50 步保存。两种模式都使用 4096 packing、FlashAttention、micro batch 2、EP 2、学习率 1e-4。显存不足时可在启动命令中加上 --micro-batch-size 1，全局 batch 不变。默认端口 29683，可通过 EXP3_MASTER_PORT 更改。
 
 ## 实现与复核范围
 
